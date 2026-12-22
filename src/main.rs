@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use cryptosneaker::app::CryptoSneakerApp;
+use ciphersneaker::app::CipherSneakerApp;
 
 fn main() -> eframe::Result {
     let vault_dir = std::env::args_os()
@@ -17,15 +17,15 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("CryptoSneaker")
+            .with_title("CipherSneaker")
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "CryptoSneaker",
+        "CipherSneaker",
         options,
-        Box::new(move |cc| Ok(Box::new(CryptoSneakerApp::new(cc, vault_dir)))),
+        Box::new(move |cc| Ok(Box::new(CipherSneakerApp::new(cc, vault_dir)))),
     )
 }

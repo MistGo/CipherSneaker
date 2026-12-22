@@ -6,5 +6,5 @@
 *.key
 .vault-config.json
 .vault-state.json
-.cryptosneaker-mount.lock
-.cryptosneaker-tree.index
+.ciphersneaker-mount.lock
+.ciphersneaker-tree.index

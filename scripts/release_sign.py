@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ed25519 release signing for CryptoSneaker using OpenSSH ssh-keygen.
+"""Ed25519 release signing for CipherSneaker using OpenSSH ssh-keygen.
 
 Usage:
     python scripts/release_sign.py keygen <private-key-path>
@@ -20,8 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-NAMESPACE = "cryptosneaker"
-SIGNER_IDENTITY = "release@cryptosneaker"
+NAMESPACE = "ciphersneaker"
+SIGNER_IDENTITY = "release@ciphersneaker"
 
 
 def ssh_keygen() -> str:
@@ -44,7 +44,7 @@ def command_keygen(key_path: Path) -> int:
             "-f",
             str(key_path),
             "-C",
-            "CryptoSneaker release signing",
+            "CipherSneaker release signing",
         ]
     )
 

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 const SETTINGS: &str = "settings.json";
 const MANIFEST: &str = "snapshot.cs";
 const RECEIPT: &str = "last-test.cs";
-const INVENTORY: &str = ".cryptosneaker-inventory";
+const INVENTORY: &str = ".ciphersneaker-inventory";
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 type Hash = [u8; 32];
@@ -150,8 +150,8 @@ pub(crate) fn unseal<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(decoded.plaintext()).map_err(err)
 }
 
-const INDEX_KEY: &[u8] = b"CryptoSneaker/backup/index/v1";
-const TEST_KEY: &[u8] = b"CryptoSneaker/backup/test/v1";
+const INDEX_KEY: &[u8] = b"CipherSneaker/backup/index/v1";
+const TEST_KEY: &[u8] = b"CipherSneaker/backup/test/v1";
 
 fn payload(i: usize) -> String {
     format!("{i:08x}.bin")
@@ -253,7 +253,7 @@ fn staged<T>(
     if parent.join(MANIFEST).try_exists().map_err(err)? {
         return Err("Choose a parent folder outside an existing snapshot.".into());
     }
-    let stage = parent.join(format!(".cryptosneaker-{}.partial", unique()?));
+    let stage = parent.join(format!(".ciphersneaker-{}.partial", unique()?));
     fs::create_dir(&stage).map_err(err)?;
     let result = work(&stage).and_then(|value| {
         if let Some(target) = publish {
@@ -363,7 +363,7 @@ pub(crate) fn create(
     }
     space(parent, bytes)?;
     let created = now()?;
-    let target = parent.join(format!("CryptoSneaker-{created}-{}.csbackup", unique()?));
+    let target = parent.join(format!("CipherSneaker-{created}-{}.csbackup", unique()?));
     staged(parent, Some(&target), |stage| {
         let settings_path = stage.join(SETTINGS);
         config.save(&settings_path).map_err(err)?;
@@ -479,7 +479,7 @@ pub(crate) fn recover(
         },
     )?;
     if action == Action::Restore {
-        return Ok(format!("{summary} restored. Open CryptoSneaker.exe \"{}\" with the credentials from this snapshot.",target.display()));
+        return Ok(format!("{summary} restored. Open CipherSneaker.exe \"{}\" with the credentials from this snapshot.",target.display()));
     }
     let time = now()?;
     if last_test(root, &key, manifest).is_err()

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Append a CryptoSneaker integrity trailer to a built executable.
+"""Append a CipherSneaker integrity trailer to a built executable.
 
 Usage:
-    python scripts/seal_exe.py target/release/CryptoSneaker.exe
+    python scripts/seal_exe.py target/release/CipherSneaker.exe
 
 Trailer format: b"CSH25601" + SHA-256(prefix). Windows ignores this PE overlay,
 so the sealed executable stays runnable. Run this after every release build.

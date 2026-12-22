@@ -16,7 +16,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const BASELINE: &str = ".cryptosneaker-inventory";
+const BASELINE: &str = ".ciphersneaker-inventory";
 
 #[derive(Serialize, Deserialize)]
 struct Inventory {
@@ -68,7 +68,7 @@ pub(crate) struct Report {
 
 pub(crate) fn inventory_key(key: &MasterKey) -> Result<MasterKey, MountError> {
     Ok(MasterKey::from_secret(
-        key.derive_subkey(None, b"CryptoSneaker/inventory/v1")?,
+        key.derive_subkey(None, b"CipherSneaker/inventory/v1")?,
     ))
 }
 
@@ -234,7 +234,7 @@ pub(crate) fn scan(
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         if !vf::has_vault_extension(&entry.path()) {
-            if name.starts_with(".cryptosneaker-") && name.ends_with(".tmp") {
+            if name.starts_with(".ciphersneaker-") && name.ends_with(".tmp") {
                 report
                     .issues
                     .push(format!("Temporary file left in place: {name}"));

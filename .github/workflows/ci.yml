@@ -30,4 +30,4 @@ jobs:
       - name: Release build
         run: cargo build --release
       - name: Seal executable
-        run: python scripts/seal_exe.py target/release/CryptoSneaker.exe
+        run: python scripts/seal_exe.py target/release/CipherSneaker.exe

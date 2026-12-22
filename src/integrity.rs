@@ -1,4 +1,4 @@
-//! Self-integrity check for the `CryptoSneaker.exe` binary.
+//! Self-integrity check for the `CipherSneaker.exe` binary.
 //!
 //! After a release build, `scripts/seal_exe.py` appends a 40-byte trailer to
 //! the executable:
@@ -239,7 +239,7 @@ mod tests {
     fn temp_file(payload: &[u8]) -> std::path::PathBuf {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cryptosneaker-integrity-{}-{id}.bin",
+            "ciphersneaker-integrity-{}-{id}.bin",
             std::process::id()
         ));
         fs::write(&path, payload).unwrap();

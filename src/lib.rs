@@ -1,4 +1,4 @@
-//! CryptoSneaker — portable encrypted vault with screen-capture protection for
+//! CipherSneaker — portable encrypted vault with screen-capture protection for
 //! Windows 10/11.
 //!
 //! # Modules
@@ -20,7 +20,7 @@
 //!   detection.
 //!
 //! On Windows, `app` and `ui` provide the `eframe` desktop application and the
-//! `CryptoSneaker` binary entry point.
+//! `CipherSneaker` binary entry point.
 
 #[cfg(windows)]
 pub mod app;

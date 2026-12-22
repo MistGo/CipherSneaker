@@ -129,6 +129,6 @@ impl AttemptState {
         if serialized.len() as u64 > MAX_STATE_FILE_BYTES {
             return Err(AuthError::ConfigEncodingFailed);
         }
-        atomic_write(&path, &serialized, ".cryptosneaker-state-")
+        atomic_write(&path, &serialized, ".ciphersneaker-state-")
     }
 }

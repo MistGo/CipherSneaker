@@ -665,7 +665,7 @@ unsafe extern "system" fn cb_get_volume_info(
         VolumeLabelLength: 0,
         VolumeLabel: [0u16; 32],
     };
-    let label = to_wide("CryptoSneaker");
+    let label = to_wide("CipherSneaker");
     let length = label.len().min(32);
     info.VolumeLabel[..length].copy_from_slice(&label[..length]);
     info.VolumeLabelLength = (length * 2) as u16;
@@ -1285,7 +1285,7 @@ fn make_volume_params(now_unix: u64) -> FspFsctlVolumeParams {
         Reserved32: [0; 1],
         Reserved64: [0; 2],
     };
-    let name = to_wide("CryptoSneaker");
+    let name = to_wide("CipherSneaker");
     let length = name.len().min(params.FileSystemName.len());
     params.FileSystemName[..length].copy_from_slice(&name[..length]);
     params

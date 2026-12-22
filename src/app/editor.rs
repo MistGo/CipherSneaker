@@ -33,7 +33,7 @@ impl TextEditorState {
     }
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     /// Opens the internal editor for a new text file.
     pub fn open_new_editor(&mut self) {
         if self.daily.read_only() {
@@ -247,7 +247,7 @@ mod tests {
         }
 
         let unique = format!(
-            "cryptosneaker-editor-test-{}-{}",
+            "ciphersneaker-editor-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -279,7 +279,7 @@ mod tests {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".cryptosneaker-")));
+            .starts_with(".ciphersneaker-")));
 
         // Only UTF-8-valid text is accepted by the editor loader path.
         let binary_path = base.join("bin.vault");

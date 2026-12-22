@@ -11,7 +11,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const JOURNAL: &str = ".cryptosneaker-move";
+const JOURNAL: &str = ".ciphersneaker-move";
 const LIMIT: u64 = 64 * 1024 * 1024;
 type Hash = [u8; 32];
 
@@ -71,7 +71,7 @@ impl Record {
 
 fn journal_key(key: &MasterKey) -> Result<MasterKey, MountError> {
     Ok(MasterKey::from_secret(
-        key.derive_subkey(None, b"CryptoSneaker/move-journal/v1")?,
+        key.derive_subkey(None, b"CipherSneaker/move-journal/v1")?,
     ))
 }
 

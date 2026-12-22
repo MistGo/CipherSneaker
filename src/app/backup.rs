@@ -12,7 +12,7 @@ pub(crate) struct BackupUi {
     auth: Credentials,
 }
 
-impl super::CryptoSneakerApp {
+impl super::CipherSneakerApp {
     pub(crate) fn backup_panel(&mut self, ui: &mut egui::Ui) {
         use super::jobs::Output;
         use rfd::FileDialog;

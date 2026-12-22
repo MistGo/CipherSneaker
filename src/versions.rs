@@ -63,7 +63,7 @@ fn digest(path: &Path) -> Result<Option<Hash>> {
 
 fn subkey(key: &MasterKey, id: &str) -> Result<MasterKey> {
     Ok(MasterKey::from_secret(
-        key.derive_subkey(None, format!("CryptoSneaker/versions/v1/{id}").as_bytes())
+        key.derive_subkey(None, format!("CipherSneaker/versions/v1/{id}").as_bytes())
             .map_err(Error::other)?,
     ))
 }

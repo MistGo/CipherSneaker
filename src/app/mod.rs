@@ -1,4 +1,4 @@
-//! Application state and workflows for the CryptoSneaker desktop application.
+//! Application state and workflows for the CipherSneaker desktop application.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -319,8 +319,8 @@ impl TotpSettingsUiState {
     }
 }
 
-/// The CryptoSneaker application.
-pub struct CryptoSneakerApp {
+/// The CipherSneaker application.
+pub struct CipherSneakerApp {
     /// Vault directory (current working directory or CLI path).
     pub vault_dir: PathBuf,
     /// Loaded vault settings.
@@ -390,7 +390,7 @@ pub struct CryptoSneakerApp {
     last_refresh: Instant,
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     /// Creates the application and loads the vault settings from `vault_dir`.
     #[must_use]
     pub fn new(cc: &CreationContext<'_>, vault_dir: PathBuf) -> Self {
@@ -732,7 +732,7 @@ impl CryptoSneakerApp {
     }
 }
 
-impl Drop for CryptoSneakerApp {
+impl Drop for CipherSneakerApp {
     fn drop(&mut self) {
         self.save_daily();
         self.clear_private();
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn text_viewer_pages_large_files_and_sniffs_unknown_extensions() {
         let unique = format!(
-            "cryptosneaker-pages-test-{}-{}",
+            "ciphersneaker-pages-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

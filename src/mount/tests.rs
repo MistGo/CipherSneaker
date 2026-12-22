@@ -22,7 +22,7 @@ impl TestDir {
     fn new(label: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cryptosneaker-mount-test-{label}-{}-{id}",
+            "ciphersneaker-mount-test-{label}-{}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create test vault dir");
@@ -840,7 +840,7 @@ fn recovery_refuses_wrong_key_changed_files_and_torn_journal() {
     assert!(transaction::recover(&dir.path, &master_key()).is_err());
     assert_eq!(fs::read(&new).unwrap(), b"unexpected");
     fs::write(&new, b"expected").unwrap();
-    fs::write(dir.path.join(".cryptosneaker-move"), b"torn").unwrap();
+    fs::write(dir.path.join(".ciphersneaker-move"), b"torn").unwrap();
     assert!(transaction::recover(&dir.path, &master_key()).is_err());
     assert_eq!(fs::read(&old).unwrap(), b"original");
 }
@@ -880,7 +880,7 @@ fn doctor_distinguishes_payload_damage_and_missing_files_without_modification() 
     assert_eq!(run(false).invalid, 1);
     fs::remove_file(file).unwrap();
     assert_eq!(run(true).missing, 1);
-    fs::write(dir.path.join(".cryptosneaker-inventory"), b"damaged").unwrap();
+    fs::write(dir.path.join(".ciphersneaker-inventory"), b"damaged").unwrap();
     assert_eq!(run(true).invalid, 1);
 }
 

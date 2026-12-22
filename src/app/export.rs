@@ -6,7 +6,7 @@ use super::*;
 use crate::storage::Progress;
 use crate::vault_format::create_temp_file_near;
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     /// Stream one verified file or a complete tree to a new destination.
     pub fn export_entry(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index).cloned() else {
@@ -189,7 +189,7 @@ pub(super) fn export_directory_entries(
     let mut random = [0u8; 16];
     crypto::fill_random(&mut random).map_err(|e| e.to_string())?;
     let stage = stage_parent.join(format!(
-        ".cryptosneaker-export-{:032x}.tmp",
+        ".ciphersneaker-export-{:032x}.tmp",
         u128::from_le_bytes(random)
     ));
     fs::create_dir(&stage).map_err(|e| e.to_string())?;

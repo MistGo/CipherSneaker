@@ -1,4 +1,4 @@
-use super::{format_size, format_timestamp, unix_timestamp_now, CryptoSneakerApp};
+use super::{format_size, format_timestamp, unix_timestamp_now, CipherSneakerApp};
 use crate::versions::{self, Status};
 use eframe::egui;
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ pub(crate) struct Panel {
     preview: Option<(usize, Zeroizing<String>)>,
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(crate) fn scan_recovery(&mut self, manual: bool) {
         let Some(key) = self.master_key.as_ref() else {
             return;

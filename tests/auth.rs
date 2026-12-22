@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cryptosneaker::auth::{
+use ciphersneaker::auth::{
     attempt_delay_secs, current_unix_time, AttemptState, AuthError, Keyfile, QrMatrix,
     RecoveryCode, TotpProvisioning, VaultConfig, VaultSetup, CONFIG_VERSION, FREE_FAILED_ATTEMPTS,
     KEYFILE_LEN, MAX_ATTEMPT_DELAY_SECS, MIN_PASSWORD_LEN, RECOVERY_CODE_CHARS, TOTP_ACCOUNT,
     TOTP_ISSUER, VAULT_STATE_FILE,
 };
-use cryptosneaker::crypto::KdfParams;
+use ciphersneaker::crypto::KdfParams;
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -25,7 +25,7 @@ impl TestDir {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "cryptosneaker-auth-test-{label}-{}-{nanos}-{id}",
+            "ciphersneaker-auth-test-{label}-{}-{nanos}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create test directory");
@@ -122,7 +122,7 @@ fn assert_no_temp_files(directory: &Path) {
     for entry in fs::read_dir(directory).expect("read test directory") {
         let name = entry.expect("directory entry").file_name();
         assert!(
-            !name.to_string_lossy().starts_with(".cryptosneaker-config-"),
+            !name.to_string_lossy().starts_with(".ciphersneaker-config-"),
             "leftover config temp file: {}",
             name.to_string_lossy()
         );
@@ -144,9 +144,9 @@ fn setup_totp_qr_recovery_and_unlock_flow() {
     let recovery_debug = format!("{:?}", setup.recovery_code());
 
     assert_eq!(secret_base32.len(), 32);
-    assert!(uri.starts_with("otpauth://totp/CryptoSneaker:vault?"));
+    assert!(uri.starts_with("otpauth://totp/CipherSneaker:vault?"));
     assert!(uri.contains(&format!("secret={secret_base32}")));
-    assert!(uri.contains("issuer=CryptoSneaker"));
+    assert!(uri.contains("issuer=CipherSneaker"));
     assert_eq!(recovery_code.len(), RECOVERY_CODE_CHARS + 5);
     assert_eq!(
         RecoveryCode::parse(&recovery_code).unwrap().as_str().len(),

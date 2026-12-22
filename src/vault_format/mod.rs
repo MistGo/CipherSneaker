@@ -484,7 +484,7 @@ impl fmt::Display for VaultError {
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::Crypto(error) => write!(formatter, "cryptographic error: {error}"),
             Self::InvalidMagic => {
-                formatter.write_str("not a CryptoSneaker vault: invalid magic bytes")
+                formatter.write_str("not a CipherSneaker vault: invalid magic bytes")
             }
             Self::UnsupportedCipherSuite(suite) => {
                 write!(formatter, "unsupported cipher suite: {suite}")

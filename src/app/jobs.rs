@@ -71,7 +71,7 @@ impl Drop for Job {
     }
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(super) fn begin_job(
         &mut self,
         label: &'static str,

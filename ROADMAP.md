@@ -1,4 +1,4 @@
-# CryptoSneaker Roadmap (pre-1.0)
+# CipherSneaker Roadmap (pre-1.0)
 
 There are no stable releases yet. Until 1.0 the container format, configuration
 schema and internal APIs may change. The first stable release will declare the

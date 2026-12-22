@@ -1,6 +1,6 @@
 use super::*;
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     /// Called once before every UI pass to process background events and
     /// auto-lock rules.
     pub fn tick(&mut self) {

@@ -216,7 +216,7 @@ impl VaultConfig {
         if serialized.len() as u64 > MAX_CONFIG_FILE_BYTES {
             return Err(AuthError::ConfigEncodingFailed);
         }
-        atomic_write(path, &serialized, ".cryptosneaker-config-")
+        atomic_write(path, &serialized, ".ciphersneaker-config-")
     }
 
     /// Saves the settings to `directory/.vault-config.json`.

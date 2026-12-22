@@ -3,8 +3,8 @@ use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cryptosneaker::crypto::MasterKey;
-use cryptosneaker::vault_format::{
+use ciphersneaker::crypto::MasterKey;
+use ciphersneaker::vault_format::{
     decrypt_bytes, decrypt_bytes_range, decrypt_file, decrypt_file_range, decrypt_to_writer,
     encrypt_bytes, encrypt_bytes_with_options, encrypt_bytes_with_report, encrypt_directory_marker,
     encrypt_file, encrypt_file_with_options, encrypt_reader, guess_mime_type, has_vault_extension,
@@ -28,7 +28,7 @@ impl TestDir {
     fn new(label: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cryptosneaker-vault-test-{label}-{}-{id}",
+            "ciphersneaker-vault-test-{label}-{}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create test directory");
@@ -983,7 +983,7 @@ fn file_encryption_is_atomic_and_roundtrips() {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".cryptosneaker-")
+            .starts_with(".ciphersneaker-")
     }));
 
     let decrypted = decrypt_file(&master, &destination).unwrap();
@@ -1305,7 +1305,7 @@ fn directory_metadata_and_markers_roundtrip() {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".cryptosneaker-")
+            .starts_with(".ciphersneaker-")
     }));
     let layout = parse_layout(&fs::read(&marker_path).unwrap());
     assert!(layout.blocks.is_empty());

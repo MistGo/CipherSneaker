@@ -86,7 +86,7 @@ pub(super) struct Preview {
     pub(super) conflicts: Vec<String>,
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(super) fn preview_import(&mut self, paths: Vec<PathBuf>) {
         if self.daily.busy()
             || self.viewer.is_some()
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn recursive_directory_import_preserves_tree_and_empty_folders() {
         let unique = format!(
-            "cryptosneaker-import-test-{}-{}",
+            "ciphersneaker-import-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn import_options_ttl_expiry_and_purge_work() {
         let unique = format!(
-            "cryptosneaker-options-test-{}-{}",
+            "ciphersneaker-options-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn confirmed_source_deletion_overwrites_files_and_removes_folders() {
         let unique = format!(
-            "cryptosneaker-source-delete-test-{}-{}",
+            "ciphersneaker-source-delete-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

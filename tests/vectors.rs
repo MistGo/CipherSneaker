@@ -3,8 +3,8 @@
 //! production writer using only the public cryptographic primitives and the
 //! specification in `FORMAT.md`.
 
-use cryptosneaker::crypto::{derive_file_keys, seal, MasterKey};
-use cryptosneaker::vault_format::{
+use ciphersneaker::crypto::{derive_file_keys, seal, MasterKey};
+use ciphersneaker::vault_format::{
     decrypt_bytes, VaultError, VaultMetadata, BLOCK_PLAIN_SIZE, FIXED_PREFIX_LEN,
     FOOTER_FIXED_PLAINTEXT_LEN, FOOTER_LENGTH_LEN, HEADER_LENGTH_LEN, MAGIC, SUITE_ID_LEN,
 };
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 const EXPECTED_CONTAINER_LEN: usize = 70_413;
 const EXPECTED_CONTAINER_SHA256: &str =
-    "a0321e8b4417d3b3401e12d953bac1bf22fe04a7d53f506352470be9e72b36f0";
+    "b069f9d3b06eb543bad4f382b0655b11e4ad52f7dabcc8a64b1b662716c46b9e";
 
 fn vector_plaintext(length: usize) -> Vec<u8> {
     (0..length)

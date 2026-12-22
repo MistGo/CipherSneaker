@@ -1,4 +1,4 @@
-use cryptosneaker::crypto::{
+use ciphersneaker::crypto::{
     derive_file_keys, derive_password_key, derive_subkey, fill_random, open, seal, CryptoError,
     KdfParams, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, MAX_KDF_MEMORY_KIB,
 };

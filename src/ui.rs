@@ -1,4 +1,4 @@
-//! `eframe`/`egui` user interface for CryptoSneaker.
+//! `eframe`/`egui` user interface for CipherSneaker.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 use crate::app::daily::{Daily, Mode};
 use crate::app::{
-    format_size, has_outer_whitespace, sanitize_password_field, CryptoSneakerApp, Screen,
+    format_size, has_outer_whitespace, sanitize_password_field, CipherSneakerApp, Screen,
     SetupStep, VaultEntry, ViewerContent,
 };
 use crate::integrity::IntegrityStatus;
@@ -22,7 +22,7 @@ const RED: Color32 = Color32::from_rgb(185, 28, 28);
 const GREY: Color32 = Color32::from_rgb(63, 63, 70);
 const DARK_BG: Color32 = Color32::from_rgb(24, 24, 28);
 
-impl eframe::App for CryptoSneakerApp {
+impl eframe::App for CipherSneakerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.flush_pending {
             self.finish_pending_save();
@@ -53,7 +53,7 @@ impl eframe::App for CryptoSneakerApp {
             return;
         }
 
-        egui::Panel::top("CryptoSneaker_security_bar")
+        egui::Panel::top("CipherSneaker_security_bar")
             .frame(egui::Frame::new().fill(DARK_BG).inner_margin(8.0))
             .show(ui, |ui| {
                 self.security_bar(ui);
@@ -102,7 +102,7 @@ impl eframe::App for CryptoSneakerApp {
     }
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(crate) fn show_again(&mut self) {
         if let Some(monitor) = &self.monitor {
             monitor.acknowledge_screenshot();
@@ -246,7 +246,7 @@ impl CryptoSneakerApp {
             .inner_margin(24.0)
             .show(ui, |ui| {
                 ui.heading("🚨 Executable integrity check failed");
-                ui.label("The CryptoSneaker executable was modified after it was sealed with scripts/seal_exe.py.");
+                ui.label("The CipherSneaker executable was modified after it was sealed with scripts/seal_exe.py.");
                 ui.label(format!("Integrity status: {}", self.integrity));
                 ui.add_space(8.0);
                 ui.label("The application refuses to unlock any vault in this state. Replace the executable with a trusted copy.");
@@ -514,7 +514,7 @@ impl CryptoSneakerApp {
 
     fn setup_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("CryptoSneaker ? Create your vault");
+            ui.heading("CipherSneaker ? Create your vault");
             ui.label(format!("Vault folder: {}", self.vault_dir.display()));
             ui.add_space(6.0);
             self.setup_step_indicator(ui);
@@ -804,7 +804,7 @@ impl CryptoSneakerApp {
                     }
                     RecoveryAction::Save => {
                         if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("CryptoSneaker-recovery.txt")
+                            .set_file_name("CipherSneaker-recovery.txt")
                             .save_file()
                         {
                             match write_recovery_file(&path, &code) {
@@ -857,7 +857,7 @@ impl CryptoSneakerApp {
             }
 
             let retry_after = self.lock_retry_after_seconds();
-            ui.heading("CryptoSneaker — Vault locked");
+            ui.heading("CipherSneaker — Vault locked");
             ui.horizontal_wrapped(|ui|{
                 ui.radio_value(&mut self.daily.mode,Mode::Internal,"Built-in explorer");
                 ui.radio_value(&mut self.daily.mode,Mode::Read,"Read-only drive");
@@ -1253,7 +1253,7 @@ impl CryptoSneakerApp {
                     }
                     RecoveryAction::Save => {
                         if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("CryptoSneaker-recovery.txt")
+                            .set_file_name("CipherSneaker-recovery.txt")
                             .save_file()
                         {
                             match write_recovery_file(&path, &code) {
@@ -1513,9 +1513,9 @@ impl CryptoSneakerApp {
                         .iter()
                         .any(|entry| entry.disk_path == pending && entry.metadata.is_directory);
                     if is_directory {
-                        ui.label("Delete this directory, its contents and their version histories permanently? CryptoSneaker overwrites each container with zeros before unlinking (best effort on SSDs).");
+                        ui.label("Delete this directory, its contents and their version histories permanently? CipherSneaker overwrites each container with zeros before unlinking (best effort on SSDs).");
                     } else {
-                        ui.label("Delete this file and its version history permanently? CryptoSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
+                        ui.label("Delete this file and its version history permanently? CipherSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
                     }
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new("Overwrite and delete").strong()).clicked() {
@@ -1599,7 +1599,7 @@ fn draw_keyboard_warnings(ui: &mut egui::Ui) {
 
 fn write_recovery_file(path: &Path, code: &str) -> std::io::Result<()> {
     let contents = format!(
-        "CryptoSneaker recovery code\n\
+        "CipherSneaker recovery code\n\
          ============================\n\n\
          {code}\n\n\
          Keep this file offline and private.\n\

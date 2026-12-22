@@ -115,7 +115,7 @@ impl Doctor {
                 if ui.button("Save as JSON...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("JSON", &["json"])
-                        .set_file_name("CryptoSneaker-diagnostics.json")
+                        .set_file_name("CipherSneaker-diagnostics.json")
                         .save_file()
                     {
                         self.message = match save_preview(&path, preview) {

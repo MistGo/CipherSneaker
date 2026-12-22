@@ -36,7 +36,7 @@ use crate::vault_format::{
 /// Default debounce delay for dirty files.
 pub const DEFAULT_FLUSH_DELAY: Duration = Duration::from_millis(300);
 /// Lock file name inside the vault directory.
-pub const MOUNT_LOCK_FILE: &str = ".cryptosneaker-mount.lock";
+pub const MOUNT_LOCK_FILE: &str = ".ciphersneaker-mount.lock";
 /// Root directory node id.
 pub const ROOT_NODE_ID: NodeId = 1;
 
@@ -1221,7 +1221,7 @@ fn write_atomic_container(destination: &Path, bytes: &[u8]) -> Result<(), MountE
     for _ in 0..16 {
         let mut random = [0u8; 10];
         crypto::fill_random(&mut random)?;
-        let mut name = String::from(".cryptosneaker-mount-");
+        let mut name = String::from(".ciphersneaker-mount-");
         for byte in random {
             name.push(char::from(HEX[usize::from(byte >> 4)]));
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -1273,7 +1273,7 @@ pub struct VaultLock {
 }
 
 impl VaultLock {
-    /// Acquires `.cryptosneaker-mount.lock` in `vault_dir`.
+    /// Acquires `.ciphersneaker-mount.lock` in `vault_dir`.
     ///
     /// # Errors
     ///
@@ -1362,7 +1362,7 @@ impl FlushWorker {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
-            .name("cryptosneaker-flush".to_owned())
+            .name("ciphersneaker-flush".to_owned())
             .spawn(move || loop {
                 let (lock, condvar) = &*worker_stop;
                 let guard = match lock.lock() {

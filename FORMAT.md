@@ -39,9 +39,9 @@ Per-file keys are derived from the vault master key with HKDF-SHA256:
 
 * HKDF salt: the 16-byte file salt from the prefix.
 * HKDF `info`: ASCII label followed by the 2-byte suite ID:
-  * `cryptosneaker/v1/file/header-key` + suite ID — header key;
-  * `cryptosneaker/v1/file/block-key` + suite ID — block key;
-  * `cryptosneaker/v1/file/footer-key` + suite ID — footer key.
+  * `ciphersneaker/v1/file/header-key` + suite ID — header key;
+  * `ciphersneaker/v1/file/block-key` + suite ID — block key;
+  * `ciphersneaker/v1/file/footer-key` + suite ID — footer key.
 * Keys are 32 bytes and are zeroized on drop.
 
 ## Encrypted header
@@ -160,7 +160,7 @@ u64 offset[block_count]      (container-relative offset of each block record)
   Ranges past EOF are truncated to EOF; `offset > original_size` is
   `InvalidRange`.
 * **Atomic file write:** encrypt to a unique temporary file
-  (`.cryptosneaker-<random>.tmp`) in the destination directory, `flush`,
+  (`.ciphersneaker-<random>.tmp`) in the destination directory, `flush`,
   `sync_all`, then rename. Existing destinations are never overwritten.
 * **Directory markers:** encrypted with `encrypt_directory_marker`; zero blocks,
   same header/footer layout.
@@ -209,7 +209,7 @@ Expected result:
 
 - container length: **70,413 bytes**
 - container SHA-256:
-  `a0321e8b4417d3b3401e12d953bac1bf22fe04a7d53f506352470be9e72b36f0`
+  `b069f9d3b06eb543bad4f382b0655b11e4ad52f7dabcc8a64b1b662716c46b9e`
 
 Any change to this digest is a format break and must be accompanied by a new
 format version. This candidate becomes format version 1 when the first stable

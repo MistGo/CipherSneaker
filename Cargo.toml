@@ -1,18 +1,18 @@
 [package]
-name = "cryptosneaker"
+name = "ciphersneaker"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "CryptoSneaker: portable encrypted vault with screen-capture protection for Windows 10/11"
+description = "CipherSneaker: portable encrypted vault with screen-capture protection for Windows 10/11"
 license = "MIT"
 publish = false
 
 [lib]
-name = "cryptosneaker"
+name = "ciphersneaker"
 path = "src/lib.rs"
 
 [[bin]]
-name = "CryptoSneaker"
+name = "CipherSneaker"
 path = "src/main.rs"
 
 [dependencies]

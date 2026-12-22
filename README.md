@@ -1,9 +1,9 @@
-# CryptoSneaker
+# CipherSneaker
 
-CryptoSneaker is a portable encrypted vault for Windows 10/11. Files are stored
+CipherSneaker is a portable encrypted vault for Windows 10/11. Files are stored
 as encrypted `.vault` containers with encrypted names and metadata, and can be
 read without writing decrypted copies to disk. The application is a single
-`CryptoSneaker.exe`; it needs no browser engine, WebView2 or Chromium.
+`CipherSneaker.exe`; it needs no browser engine, WebView2 or Chromium.
 
 > **Pre-release status.** No stable release exists yet. Formats and APIs may
 > change until 1.0. The first stable release will freeze the block container
@@ -40,7 +40,7 @@ read without writing decrypted copies to disk. The application is a single
   lock, case-insensitive paths keeping stored parent casing, move transactions
   and normal/forced unmount. Requires `winfsp-x64.dll`; without it the portable
   viewer and explorer still work.
-- **Notes, favorites and private clipboard.** Encrypted `.cryptosneaker-notes`
+- **Notes, favorites and private clipboard.** Encrypted `.ciphersneaker-notes`
   stores Secure Notes (Markdown preview, autosaved drafts, 10 checkpoints per
   note) and favorites. Text copied through the app uses the Windows clipboard
   exclusion format and is cleared after 30 seconds if the clipboard sequence
@@ -117,7 +117,7 @@ key, recovery code or failed-attempt state.
 
 ### Windows protection
 
-- `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` hides the CryptoSneaker
+- `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` hides the CipherSneaker
   window from software screenshots and screen recording.
 - The background monitor checks `PrintScreen` and clipboard image formats
   (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, `PNG`) every **100 ms**, and scans
@@ -139,7 +139,7 @@ key, recovery code or failed-attempt state.
   previous content, verify and sync the draft ciphertext, then rename into
   place. Crash Recovery classifies leftover journals as Completed, Interrupted,
   Recoverable, Expired or Conflict and never replays over a changed file.
-- Tree moves use an encrypted `.cryptosneaker-move` journal with separate key
+- Tree moves use an encrypted `.ciphersneaker-move` journal with separate key
   derivation and SHA-256 digests; recovery either finishes cleanup or rolls back
   partial copies. Conflicts block normal access; Vault Doctor shows the plan.
 - Backups include `.vault-config.json`, notes, inventories and history archives;
@@ -157,10 +157,10 @@ key, recovery code or failed-attempt state.
 | `.vault-state.json` | Failed-attempt counter and last failure time |
 | `.csversions-*` | Encrypted per-document version archive (names, dates, prior ciphertext) |
 | `.cswrite-*`, `.csdraft-*` | Document save journal and verified draft ciphertext |
-| `.cryptosneaker-move` | Encrypted move transaction journal |
-| `.cryptosneaker-notes` | Encrypted Secure Notes and favorites |
-| `.cryptosneaker-inventory` | Encrypted Vault Doctor baseline |
-| `.cryptosneaker-mount.lock` | Active session lock |
+| `.ciphersneaker-move` | Encrypted move transaction journal |
+| `.ciphersneaker-notes` | Encrypted Secure Notes and favorites |
+| `.ciphersneaker-inventory` | Encrypted Vault Doctor baseline |
+| `.ciphersneaker-mount.lock` | Active session lock |
 | `*.csbackup/` | Backup generations (usually stored on another disk) |
 
 ## Project layout
@@ -195,10 +195,10 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo doc --no-deps
 cargo build --release --locked --offline
-python scripts\seal_exe.py target\release\CryptoSneaker.exe
+python scripts\seal_exe.py target\release\CipherSneaker.exe
 ```
 
-The release build produces `target\release\CryptoSneaker.exe`; run
+The release build produces `target\release\CipherSneaker.exe`; run
 `seal_exe.py` after every release build. Windows ignores the appended PE
 trailer, and the sealed executable stays runnable. When WinFsp 2.x is installed,
 `cargo test` also runs a real-drive roundtrip test (file I/O, Unicode names,

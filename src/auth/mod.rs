@@ -3,7 +3,7 @@
 //!
 //! # Key model
 //!
-//! CryptoSneaker does not use the password directly as the file-encryption key.
+//! CipherSneaker does not use the password directly as the file-encryption key.
 //! Instead:
 //!
 //! 1. A random 256-bit [`MasterKey`] is generated when the vault is created.
@@ -73,7 +73,7 @@ pub const TOTP_STEP_SECONDS: u64 = 30;
 pub const TOTP_SKEW_STEPS: u16 = 1;
 
 /// TOTP issuer shown by authenticator applications.
-pub const TOTP_ISSUER: &str = "CryptoSneaker";
+pub const TOTP_ISSUER: &str = "CipherSneaker";
 
 /// TOTP account name shown by authenticator applications.
 pub const TOTP_ACCOUNT: &str = "vault";
@@ -85,18 +85,18 @@ pub const MIN_PASSWORD_LEN: usize = 12;
 /// Maximum accepted vault settings file size (bytes).
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
-const AAD_WRAP_MASTER_PASSWORD: &[u8] = b"cryptosneaker/v1/config/wrap-master-key/password";
-const AAD_WRAP_MASTER_RECOVERY: &[u8] = b"cryptosneaker/v1/config/wrap-master-key/recovery";
-const AAD_TOTP_SECRET: &[u8] = b"cryptosneaker/v1/config/totp-secret";
+const AAD_WRAP_MASTER_PASSWORD: &[u8] = b"ciphersneaker/v1/config/wrap-master-key/password";
+const AAD_WRAP_MASTER_RECOVERY: &[u8] = b"ciphersneaker/v1/config/wrap-master-key/recovery";
+const AAD_TOTP_SECRET: &[u8] = b"ciphersneaker/v1/config/totp-secret";
 
 /// Failed unlock/recovery attempts that are allowed without any delay.
 pub const FREE_FAILED_ATTEMPTS: u32 = 4;
 /// Maximum delay between attempts, in seconds.
 pub const MAX_ATTEMPT_DELAY_SECS: u64 = 3_600;
 
-const INFO_PASSWORD_KEK: &[u8] = b"cryptosneaker/v1/config/password-kek";
-const INFO_RECOVERY_KEK: &[u8] = b"cryptosneaker/v1/config/recovery-kek";
-const INFO_TOTP_KEY: &[u8] = b"cryptosneaker/v1/config/totp-key";
+const INFO_PASSWORD_KEK: &[u8] = b"ciphersneaker/v1/config/password-kek";
+const INFO_RECOVERY_KEK: &[u8] = b"ciphersneaker/v1/config/recovery-kek";
+const INFO_TOTP_KEY: &[u8] = b"ciphersneaker/v1/config/totp-key";
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const QR_QUIET_ZONE_MODULES: usize = 4;

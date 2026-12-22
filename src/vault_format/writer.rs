@@ -242,7 +242,7 @@ pub(crate) fn create_temp_file_near(
         let mut random = [0u8; 12];
         crypto::fill_random(&mut random)?;
 
-        let mut name = String::from(".cryptosneaker-");
+        let mut name = String::from(".ciphersneaker-");
         for byte in random {
             name.push(char::from(HEX[usize::from(byte >> 4)]));
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));

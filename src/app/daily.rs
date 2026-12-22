@@ -1,6 +1,6 @@
 use super::{
     format_size, format_timestamp, import::Preview, unix_timestamp_now,
-    validate_new_password_input, win_security, CryptoSneakerApp,
+    validate_new_password_input, win_security, CipherSneakerApp,
 };
 use crate::storage::backup;
 use crate::{auth::Keyfile, crypto::MasterKey};
@@ -13,8 +13,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) const FILE: &str = ".cryptosneaker-notes";
-pub(crate) const LABEL: &[u8] = b"CryptoSneaker/notebook/v1";
+pub(crate) const FILE: &str = ".ciphersneaker-notes";
+pub(crate) const LABEL: &[u8] = b"CipherSneaker/notebook/v1";
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(crate) enum Mode {
     #[default]
@@ -100,7 +100,7 @@ impl Daily {
     }
 }
 
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(super) fn load_daily(&mut self) {
         let Some(key) = self.master_key.as_ref() else {
             return;
@@ -262,7 +262,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
         }
     }
 }
-impl CryptoSneakerApp {
+impl CipherSneakerApp {
     pub(crate) fn daily_panel(&mut self, ui: &mut egui::Ui) -> bool {
         if self.mount.is_some() {
             return false;
