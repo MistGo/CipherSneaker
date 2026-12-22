@@ -78,7 +78,21 @@ pub const MIN_PASSWORD_LEN: usize = 12;
 
 /// Number of pointer events required before the setup entropy collector can
 /// produce a seed.
-pub const ENTROPY_EVENTS_REQUIRED: usize = 256;
+pub const ENTROPY_EVENTS_REQUIRED: usize = 512;
+
+/// Number of columns in the pointer-entropy coverage grid.
+pub const ENTROPY_ZONE_COLUMNS: usize = 4;
+
+/// Number of rows in the pointer-entropy coverage grid.
+pub const ENTROPY_ZONE_ROWS: usize = 3;
+
+/// Number of grid zones that must be visited (out of 12).
+pub const ENTROPY_ZONES_REQUIRED: usize = 11;
+
+/// Number of direction reversals required while moving the pointer.
+pub const ENTROPY_DIRECTION_CHANGES_REQUIRED: usize = 36;
+
+const ENTROPY_MIN_STEP: f32 = 0.004;
 
 /// Maximum accepted vault settings file size (bytes).
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
@@ -132,6 +146,9 @@ pub enum AuthError {
         /// Events required.
         required: usize,
     },
+    /// Enough raw events were collected, but the pointer movement did not
+    /// cover enough zones or change direction often enough.
+    EntropyNotDiverse,
     /// TOTP configuration was rejected by the TOTP library.
     TotpSetupFailed,
     /// The `otpauth://` URI could not be encoded as a QR code.
@@ -171,6 +188,9 @@ impl fmt::Display for AuthError {
             } => write!(
                 formatter,
                 "not enough entropy collected: {collected} of {required} events"
+            ),
+            Self::EntropyNotDiverse => formatter.write_str(
+                "entropy movement is not diverse enough: cover more of the box and change direction",
             ),
             Self::TotpSetupFailed => formatter.write_str("could not configure TOTP"),
             Self::QrEncodingFailed => formatter.write_str("could not build the TOTP QR code"),
@@ -1321,14 +1341,27 @@ impl fmt::Debug for VaultSetup {
 /// Collects pointer movements for the setup wizard and mixes them with the OS
 /// CSPRNG.
 ///
-/// Each event contributes `(x, y, timestamp_nanos)`. Coordinates are hashed
-/// as their IEEE-754 bit patterns, the timestamp as 128-bit nanoseconds. After
-/// at least [`ENTROPY_EVENTS_REQUIRED`] events, [`EntropyCollector::derive_seed`]
-/// finalizes the SHA-256 digest and passes it through HKDF-SHA256 with fresh
-/// OS random bytes as the HKDF salt.
+/// Coordinates passed to [`EntropyCollector::add_event`] are normalized to
+/// `0.0..=1.0` relative to the collection canvas. Each movement event
+/// contributes its coordinates and a 128-bit nanosecond timestamp to SHA-256.
+/// Completion requires three conditions at once:
+///
+/// * at least [`ENTROPY_EVENTS_REQUIRED`] movement events;
+/// * visits to at least [`ENTROPY_ZONES_REQUIRED`] of the 12 equal grid zones
+///   ([`ENTROPY_ZONE_COLUMNS`] × [`ENTROPY_ZONE_ROWS`]);
+/// * at least [`ENTROPY_DIRECTION_CHANGES_REQUIRED`] direction reversals
+///   (successive movement vectors with a negative dot product).
+///
+/// Progress is a weighted score: 50% events, 30% zone coverage, 20% direction
+/// reversals. Wiggling the mouse in one corner therefore stalls well below
+/// 100%.
 pub struct EntropyCollector {
     hasher: Sha256,
     events: usize,
+    visited_zones: u16,
+    direction_changes: usize,
+    last_point: Option<(f32, f32)>,
+    last_direction: Option<(f32, f32)>,
 }
 
 impl Default for EntropyCollector {
@@ -1343,22 +1376,68 @@ impl EntropyCollector {
     pub fn new() -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"cryptosneaker/v1/setup/pointer-entropy");
-        Self { hasher, events: 0 }
+        Self {
+            hasher,
+            events: 0,
+            visited_zones: 0,
+            direction_changes: 0,
+            last_point: None,
+            last_direction: None,
+        }
     }
 
-    /// Adds one pointer event. `timestamp_nanos` should be a monotonic
-    /// high-resolution timestamp in nanoseconds.
+    /// Adds one pointer event with normalized canvas coordinates in
+    /// `0.0..=1.0` and a monotonic nanosecond timestamp.
     pub fn add_event(&mut self, x: f32, y: f32, timestamp_nanos: u128) {
         self.hasher.update(x.to_bits().to_le_bytes());
         self.hasher.update(y.to_bits().to_le_bytes());
         self.hasher.update(timestamp_nanos.to_le_bytes());
+
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+
+        if let Some((last_x, last_y)) = self.last_point {
+            let dx = x - last_x;
+            let dy = y - last_y;
+            if dx * dx + dy * dy < ENTROPY_MIN_STEP * ENTROPY_MIN_STEP {
+                return;
+            }
+            if let Some((last_dx, last_dy)) = self.last_direction {
+                if last_dx * dx + last_dy * dy < 0.0 {
+                    self.direction_changes = self.direction_changes.saturating_add(1);
+                }
+            }
+            self.last_direction = Some((dx, dy));
+        }
+
+        let column = ((x.clamp(0.0, 0.999_999) * ENTROPY_ZONE_COLUMNS as f32) as usize)
+            .min(ENTROPY_ZONE_COLUMNS - 1);
+        let row = ((y.clamp(0.0, 0.999_999) * ENTROPY_ZONE_ROWS as f32) as usize)
+            .min(ENTROPY_ZONE_ROWS - 1);
+        let zone = row * ENTROPY_ZONE_COLUMNS + column;
+        self.visited_zones |= 1u16 << zone;
+
+        self.last_point = Some((x, y));
         self.events = self.events.saturating_add(1);
     }
 
-    /// Number of events collected so far.
+    /// Number of movement events counted so far.
     #[must_use]
     pub fn events(&self) -> usize {
         self.events
+    }
+
+    /// Number of grid zones visited so far.
+    #[must_use]
+    pub fn zones_visited(&self) -> usize {
+        self.visited_zones.count_ones() as usize
+    }
+
+    /// Number of direction reversals detected so far.
+    #[must_use]
+    pub fn direction_changes(&self) -> usize {
+        self.direction_changes
     }
 
     /// Number of events required before a seed can be derived.
@@ -1367,16 +1446,44 @@ impl EntropyCollector {
         ENTROPY_EVENTS_REQUIRED
     }
 
-    /// Completion fraction in `0.0..=1.0`.
+    /// Number of grid zones required.
     #[must_use]
-    pub fn progress(&self) -> f32 {
-        (self.events as f32 / ENTROPY_EVENTS_REQUIRED as f32).min(1.0)
+    pub const fn required_zones(&self) -> usize {
+        ENTROPY_ZONES_REQUIRED
     }
 
-    /// Returns `true` once enough events have been collected.
+    /// Number of direction reversals required.
+    #[must_use]
+    pub const fn required_direction_changes(&self) -> usize {
+        ENTROPY_DIRECTION_CHANGES_REQUIRED
+    }
+
+    /// Weighted completion fraction in `0.0..=1.0` (events, zones, turns).
+    #[must_use]
+    pub fn progress(&self) -> f32 {
+        if self.is_ready() {
+            return 1.0;
+        }
+        let events_score = (self.events as f32 / ENTROPY_EVENTS_REQUIRED as f32).min(1.0);
+        let zones_score = (self.zones_visited() as f32 / ENTROPY_ZONES_REQUIRED as f32).min(1.0);
+        let turns_score =
+            (self.direction_changes as f32 / ENTROPY_DIRECTION_CHANGES_REQUIRED as f32).min(1.0);
+        (0.5 * events_score + 0.3 * zones_score + 0.2 * turns_score).min(0.999)
+    }
+
+    /// Completion percentage in `0..=100`.
+    #[must_use]
+    pub fn progress_percent(&self) -> u32 {
+        (self.progress() * 100.0).round() as u32
+    }
+
+    /// Returns `true` once events, zone coverage and direction changes all
+    /// meet their minimums.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.events >= ENTROPY_EVENTS_REQUIRED
+            && self.zones_visited() >= ENTROPY_ZONES_REQUIRED
+            && self.direction_changes >= ENTROPY_DIRECTION_CHANGES_REQUIRED
     }
 
     /// Finalizes the collected events and mixes them with the OS CSPRNG into a
@@ -1385,14 +1492,19 @@ impl EntropyCollector {
     /// # Errors
     ///
     /// Returns [`AuthError::NotEnoughEntropy`] if fewer than
-    /// [`ENTROPY_EVENTS_REQUIRED`] events were collected, or a crypto error if
-    /// the OS CSPRNG or HKDF fails.
+    /// [`ENTROPY_EVENTS_REQUIRED`] movement events were collected,
+    /// [`AuthError::EntropyNotDiverse`] if the movement did not cover enough
+    /// zones or change direction often enough, or a crypto error if the OS
+    /// CSPRNG or HKDF fails.
     pub fn derive_seed(self) -> Result<SecretKey, AuthError> {
         if self.events < ENTROPY_EVENTS_REQUIRED {
             return Err(AuthError::NotEnoughEntropy {
                 collected: self.events,
                 required: ENTROPY_EVENTS_REQUIRED,
             });
+        }
+        if !self.is_ready() {
+            return Err(AuthError::EntropyNotDiverse);
         }
 
         let user_digest: [u8; 32] = self.hasher.finalize().into();

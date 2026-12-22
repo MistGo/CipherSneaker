@@ -50,15 +50,35 @@ fn cheap_params() -> KdfParams {
     KdfParams::new(1024, 1, 1).expect("valid cheap test parameters")
 }
 
+fn add_diverse_events(collector: &mut EntropyCollector, offset: u64) {
+    let mut index = 0usize;
+    let mut timestamp = 1_700_000_000_000_000_000u128 + u128::from(offset) * 1_000_000_000;
+    let mut state: u32 = 0x1234_5678 ^ (offset as u32);
+    while !collector.is_ready() || index < 32 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // Zigzag inside each of the 12 zones, cycling through zones.
+        let cell = (index / 5) % 12;
+        let column = cell % 4;
+        let row = cell / 4;
+        let step = index % 5;
+        let fx = if step.is_multiple_of(2) { 0.2 } else { 0.8 };
+        let fy = if step == 1 || step == 3 { 0.8 } else { 0.2 };
+        let jitter_x = ((state >> 8) & 0x3f) as f32 / 65_536.0;
+        let jitter_y = ((state >> 16) & 0x3f) as f32 / 65_536.0;
+        let x = ((column as f32 + fx) / 4.0 + jitter_x).clamp(0.001, 0.999);
+        let y = ((row as f32 + fy) / 3.0 + jitter_y).clamp(0.001, 0.999);
+        timestamp += 1_000_000 + u128::from(state & 0xff) * 1_000;
+        collector.add_event(x, y, timestamp);
+        index += 1;
+        if index > 10_000 {
+            break;
+        }
+    }
+}
+
 fn entropy_seed_with(offset: u64) -> SecretKey {
     let mut collector = EntropyCollector::new();
-    for index in 0..ENTROPY_EVENTS_REQUIRED {
-        collector.add_event(
-            index as f32 * 0.5 + offset as f32,
-            (index * 3) as f32 - offset as f32,
-            1_700_000_000_000_000_000u128 + u128::from(offset) * 1_000_000 + index as u128 * 12_345,
-        );
-    }
+    add_diverse_events(&mut collector, offset);
     collector.derive_seed().expect("derive entropy seed")
 }
 
@@ -142,35 +162,60 @@ fn assert_no_temp_files(directory: &Path) {
 }
 
 #[test]
-fn entropy_collector_requires_threshold_and_mixes_os_randomness() {
-    let mut collector = EntropyCollector::new();
+fn entropy_collector_requires_events_coverage_direction_and_os_randomness() {
+    let collector = EntropyCollector::new();
     assert_eq!(collector.events(), 0);
-    assert_eq!(collector.required_events(), 256);
+    assert_eq!(collector.required_events(), 512);
+    assert_eq!(collector.required_zones(), 11);
+    assert_eq!(collector.required_direction_changes(), 36);
     assert_eq!(collector.progress(), 0.0);
+    assert_eq!(collector.progress_percent(), 0);
     assert!(!collector.is_ready());
 
-    for index in 0..255usize {
-        collector.add_event(index as f32, index as f32 * 0.25, index as u128);
+    // Enough events, but all in one place: coverage stalls the progress and
+    // the seed is refused for lack of diversity.
+    let mut one_spot = EntropyCollector::new();
+    for index in 0..900usize {
+        let x = 0.20 + ((index % 2) as f32) * 0.02;
+        let y = 0.20 + ((index % 3) as f32) * 0.02;
+        one_spot.add_event(x, y, index as u128 * 1_000_000);
     }
-    assert_eq!(collector.events(), 255);
-    assert!(collector.progress() < 1.0);
-    assert!(!collector.is_ready());
+    assert!(one_spot.events() >= ENTROPY_EVENTS_REQUIRED);
+    assert_eq!(one_spot.zones_visited(), 1);
+    assert!(!one_spot.is_ready());
+    assert!(one_spot.progress() < 0.8);
     assert!(matches!(
-        collector.derive_seed(),
+        one_spot.derive_seed(),
+        Err(AuthError::EntropyNotDiverse)
+    ));
+
+    // Too few events, even with diverse movement.
+    let mut few = EntropyCollector::new();
+    for index in 0..100usize {
+        let x = (index % 8) as f32 / 7.0;
+        let y = (index % 3) as f32 / 2.0;
+        few.add_event(x, y, index as u128 * 1_000_000);
+    }
+    assert_eq!(few.events(), 100);
+    assert!(few.progress_percent() < 100);
+    assert!(matches!(
+        few.derive_seed(),
         Err(AuthError::NotEnoughEntropy {
-            collected: 255,
-            required: 256
+            collected: 100,
+            required: 512
         })
     ));
 
     let mut first = EntropyCollector::default();
     let mut second = EntropyCollector::new();
-    for index in 0..ENTROPY_EVENTS_REQUIRED {
-        first.add_event(index as f32, index as f32 * 0.5, index as u128);
-        second.add_event(index as f32, index as f32 * 0.5, index as u128);
-    }
+    add_diverse_events(&mut first, 0);
+    add_diverse_events(&mut second, 0);
+    assert!(first.events() >= ENTROPY_EVENTS_REQUIRED);
+    assert!(first.zones_visited() >= first.required_zones());
+    assert!(first.direction_changes() >= first.required_direction_changes());
     assert!(first.is_ready());
     assert_eq!(first.progress(), 1.0);
+    assert_eq!(first.progress_percent(), 100);
 
     let first_seed = first.derive_seed().unwrap();
     let second_seed = second.derive_seed().unwrap();

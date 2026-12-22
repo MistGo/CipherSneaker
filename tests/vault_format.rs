@@ -13,8 +13,8 @@ use cryptosneaker::vault_format::{
     guess_mime_type, has_vault_extension, metadata_for_path, read_metadata_from_bytes,
     read_metadata_from_file, secure_delete_file, unix_timestamp_now, VaultError, VaultMetadata,
     CHUNK_LENGTH_LEN, FILE_SALT_LEN, FIXED_PREFIX_LEN, HEADER_AAD_LEN, HEADER_LENGTH_LEN,
-    HEADER_NONCE_LEN, MAGIC, MAX_ENCRYPTED_HEADER_LEN, MAX_VAULT_PLAINTEXT_SIZE,
-    STREAM_CHUNK_CIPHER_SIZE, STREAM_CHUNK_PLAIN_SIZE, STREAM_NONCE_LEN,
+    HEADER_NONCE_LEN, MAGIC, MAGIC_V1, MAGIC_V2, MAX_ENCRYPTED_HEADER_LEN,
+    MAX_VAULT_PLAINTEXT_SIZE, STREAM_CHUNK_CIPHER_SIZE, STREAM_CHUNK_PLAIN_SIZE, STREAM_NONCE_LEN,
 };
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +53,23 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
         .collect()
+}
+
+/// Deterministic high-entropy bytes that Zstandard cannot compress.
+fn incompressible(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut output = Vec::with_capacity(len);
+    while output.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        for byte in state.to_le_bytes() {
+            if output.len() < len {
+                output.push(byte);
+            }
+        }
+    }
+    output
 }
 
 fn metadata(name: &str, size: u64) -> VaultMetadata {
@@ -180,7 +197,9 @@ impl Write for ShortWriter {
 
 #[test]
 fn format_constants_match_the_specification() {
-    assert_eq!(MAGIC, *b"VAULT\x00\x01\x00");
+    assert_eq!(MAGIC_V1, *b"VAULT\x00\x01\x00");
+    assert_eq!(MAGIC_V2, *b"VAULT\x00\x02\x00");
+    assert_eq!(MAGIC, MAGIC_V2);
     assert_eq!(MAGIC.len(), 8);
     assert_eq!(FILE_SALT_LEN, 16);
     assert_eq!(HEADER_NONCE_LEN, 24);
@@ -202,16 +221,21 @@ fn empty_file_roundtrip_and_minimal_layout() {
     let container = encrypt_bytes(&master, &[], &meta).unwrap();
     let header_len = usize::from(read_u16_be(&container, 67));
     assert!(header_len >= AEAD_TAG_LEN);
-    assert_eq!(
-        container.len(),
-        FIXED_PREFIX_LEN + header_len + CHUNK_LENGTH_LEN + AEAD_TAG_LEN,
-        "empty file must contain exactly one empty final chunk"
-    );
+    assert_eq!(&container[..8], &MAGIC_V2);
 
     let (header_end, frames) = frame_ranges(&container);
     assert_eq!(header_end, FIXED_PREFIX_LEN + header_len);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(read_u32_be(&container, header_end), 16);
+    assert_eq!(
+        frames.len(),
+        1,
+        "empty file contains one final STREAM chunk with an empty Zstandard frame"
+    );
+    let cipher_length = read_u32_be(&container, header_end) as usize;
+    assert!((AEAD_TAG_LEN..=STREAM_CHUNK_CIPHER_SIZE).contains(&cipher_length));
+    assert_eq!(
+        container.len(),
+        FIXED_PREFIX_LEN + header_len + CHUNK_LENGTH_LEN + cipher_length
+    );
 
     assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
 
@@ -239,10 +263,9 @@ fn roundtrip_for_boundary_and_multi_chunk_sizes() {
         .unwrap();
 
         let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
+        assert_eq!(&container[..8], &MAGIC_V2);
         let (header_end, frames) = frame_ranges(&container);
-
-        let expected_chunks = size.div_ceil(STREAM_CHUNK_PLAIN_SIZE).max(1);
-        assert_eq!(frames.len(), expected_chunks, "chunk count for size {size}");
+        assert!(!frames.is_empty());
         for (frame_index, &(start, end)) in frames.iter().enumerate() {
             let cipher_len = read_u32_be(&container, start) as usize;
             assert_eq!(end - start, CHUNK_LENGTH_LEN + cipher_len);
@@ -271,10 +294,39 @@ fn roundtrip_for_boundary_and_multi_chunk_sizes() {
 }
 
 #[test]
+fn v2_body_is_zstd_compressed_and_incompressible_data_still_roundtrips() {
+    let master = master_key();
+
+    // Highly repetitive data must become much smaller than the plaintext.
+    let repetitive = vec![b'A'; 200_000];
+    let meta = metadata("repetitive.txt", repetitive.len() as u64);
+    let container = encrypt_bytes(&master, &repetitive, &meta).unwrap();
+    assert_eq!(&container[..8], &MAGIC_V2);
+    assert!(
+        container.len() < 20_000,
+        "repetitive data must shrink: {} bytes",
+        container.len()
+    );
+    let decrypted = decrypt_bytes(&master, &container).unwrap();
+    assert_eq!(decrypted.plaintext(), repetitive.as_slice());
+
+    // Incompressible data expands only by the Zstandard frame and STREAM
+    // overhead, spans several chunks and still roundtrips byte for byte.
+    let random = incompressible(200_000, 0x5eed);
+    let meta = metadata("random.bin", random.len() as u64);
+    let container = encrypt_bytes(&master, &random, &meta).unwrap();
+    let (_, frames) = frame_ranges(&container);
+    assert!(frames.len() >= 4);
+    assert!(container.len() > random.len());
+    let decrypted = decrypt_bytes(&master, &container).unwrap();
+    assert_eq!(decrypted.plaintext(), random.as_slice());
+}
+
+#[test]
 fn metadata_is_available_without_reading_the_body() {
     let directory = TestDir::new("header-only");
     let master = master_key();
-    let plaintext = pattern(150_000, 7);
+    let plaintext = incompressible(150_000, 7);
     let meta = metadata("long.bin", plaintext.len() as u64);
     let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
     let (header_end, frames) = frame_ranges(&container);
@@ -332,11 +384,11 @@ fn metadata_is_available_without_reading_the_body() {
 #[test]
 fn authenticated_tampering_is_rejected() {
     let master = master_key();
-    let plaintext = pattern(200_000, 3);
+    let plaintext = incompressible(200_000, 3);
     let meta = metadata("payload.bin", plaintext.len() as u64);
     let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
     let (header_end, frames) = frame_ranges(&container);
-    assert_eq!(frames.len(), 4);
+    assert!(frames.len() >= 3);
 
     // Magic.
     let mut bad = container.clone();
@@ -380,7 +432,8 @@ fn authenticated_tampering_is_rejected() {
 
     // Dropping the whole final frame turns the previous non-final chunk into
     // a candidate final chunk; the STREAM final flag check rejects it.
-    let without_final = &container[..frames[3].0];
+    let final_frame_start = frames.last().expect("at least one frame").0;
+    let without_final = &container[..final_frame_start];
     assert!(matches!(
         decrypt_bytes(&master, without_final),
         Err(VaultError::AuthenticationFailed)
@@ -566,7 +619,8 @@ fn forge_container_with_declared_size(
     assert!(encrypted_header_len <= MAX_ENCRYPTED_HEADER_LEN);
 
     let mut prefix = vec![0u8; FIXED_PREFIX_LEN];
-    prefix[..MAGIC.len()].copy_from_slice(&MAGIC);
+    // Legacy version 1 container: raw STREAM body without Zstandard.
+    prefix[..MAGIC.len()].copy_from_slice(&MAGIC_V1);
     crypto::fill_random(&mut prefix[8..24]).unwrap();
     crypto::fill_random(&mut prefix[24..48]).unwrap();
     crypto::fill_random(&mut prefix[48..67]).unwrap();
@@ -612,7 +666,7 @@ fn forge_container_with_declared_size(
 #[test]
 fn streaming_roundtrip_handles_short_reads_writes_and_interrupts() {
     let master = master_key();
-    let plaintext = pattern(300_000, 11);
+    let plaintext = incompressible(300_000, 11);
     let meta = metadata("streamed.bin", plaintext.len() as u64);
 
     let mut writer = ShortWriter::new(100);
@@ -625,10 +679,7 @@ fn streaming_roundtrip_handles_short_reads_writes_and_interrupts() {
     .unwrap();
     let container = writer.data;
     let (_, frames) = frame_ranges(&container);
-    assert_eq!(
-        frames.len(),
-        plaintext.len().div_ceil(STREAM_CHUNK_PLAIN_SIZE)
-    );
+    assert!(frames.len() >= 4);
 
     let mut decrypted_writer = ShortWriter::new(97);
     let decrypted_meta = decrypt_to_writer(

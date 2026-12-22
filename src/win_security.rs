@@ -26,6 +26,7 @@
 //! is not exhaustive. The monitor is a warning system; the primary screen
 //! protection is `WDA_EXCLUDEFROMCAPTURE` on the CryptoSneaker window itself.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -36,8 +37,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-use windows::core::{w, Error as WindowsError};
-use windows::Win32::Foundation::HWND;
+use windows::core::{w, Error as WindowsError, BOOL};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::Cryptography::{
     CryptProtectMemory, CryptUnprotectMemory, CRYPTPROTECTMEMORY_BLOCK_SIZE,
     CRYPTPROTECTMEMORY_SAME_PROCESS,
@@ -57,10 +59,12 @@ use windows::Win32::System::Threading::{
     ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, SetProcessMitigationPolicy,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_SNAPSHOT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
+    VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE,
 };
 use zeroize::Zeroize;
 
@@ -79,27 +83,21 @@ pub const CLIPBOARD_FORMAT_DIBV5: u32 = 17;
 /// Number of attempts to open the clipboard before giving up.
 pub const CLIPBOARD_OPEN_RETRIES: u32 = 5;
 
-/// Process name stems (lowercase, without `.exe`) treated as screen capture
-/// tools by the threat monitor.
-///
-/// The list is deliberately conservative: general-purpose chat or meeting
-/// applications are not included because they are not capture tools by
-/// themselves.
-pub const CAPTURE_PROCESS_STEMS: &[&str] = &[
+/// Process name stems (lowercase, without `.exe`) that are dedicated screen
+/// capture or recording tools. They are reported as dangerous whenever they
+/// are running, even if their window is hidden in the notification area,
+/// because they can capture the screen through global hotkeys.
+pub const DANGEROUS_CAPTURE_STEMS: &[&str] = &[
     "obs",
     "obs32",
     "obs64",
     "streamlabs",
-    "snippingtool",
-    "screenclippinghost",
     "sharex",
     "lightshot",
     "greenshot",
     "bdcam",
     "bdcam64",
     "bandicam",
-    "gamebar",
-    "gamebarftserver",
     "fraps",
     "dxtory",
     "snagitcapture",
@@ -111,7 +109,45 @@ pub const CAPTURE_PROCESS_STEMS: &[&str] = &[
     "faststonecapture",
     "icecreamscreenrecorder",
     "loom",
+    "screenrecorder",
 ];
+
+/// Windows built-in capture components. Some of them (notably
+/// `SnippingTool.exe` and `ScreenClippingHost.exe` on Windows 11) stay
+/// resident in the background after use and do not capture anything by
+/// themselves. They are reported only when they own a visible, non-cloaked
+/// top-level window (the Snipping Tool window or the screen clipping overlay).
+pub const MEDIUM_CAPTURE_STEMS: &[&str] = &[
+    "snippingtool",
+    "snippingtoolwin",
+    "screenclippinghost",
+    "screensnippingtool",
+    "gamebar",
+    "gamebarftserver",
+    "xboxgamebarwidgets",
+];
+
+/// Risk category of a running process for screen-capture purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProcessRisk {
+    /// Not a capture-related process, or a passive built-in component running
+    /// in the background without a visible window.
+    Harmless,
+    /// A Windows capture component with a visible window (for example, the
+    /// Snipping Tool or Game Bar overlay is open).
+    Medium,
+    /// A dedicated third-party capture or recording program.
+    Dangerous,
+}
+
+/// A running process detected by the threat monitor, with its risk category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCaptureApp {
+    /// Process file name as reported by Windows.
+    pub name: String,
+    /// Risk category.
+    pub risk: ProcessRisk,
+}
 
 const WINDOWS_PAGE_SIZE: usize = 4096;
 
@@ -233,6 +269,61 @@ pub fn print_screen_pressed() -> bool {
     // SAFETY: GetAsyncKeyState takes a virtual-key code and reads global key
     // state without pointers.
     unsafe { GetAsyncKeyState(i32::from(VK_SNAPSHOT.0)) < 0 }
+}
+
+/// Returns `true` when Caps Lock is currently toggled on.
+#[must_use]
+pub fn caps_lock_on() -> bool {
+    // SAFETY: GetKeyState takes a virtual-key code and reads the calling
+    // thread's key state; the low bit is the Caps Lock toggle state.
+    let state = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) };
+    (state as u16 & 0x0001) != 0
+}
+
+/// Returns a short code for the active keyboard layout language, for example
+/// `"EN"`, `"RU"` or `"DE"`. Returns `None` for layouts not in the small
+/// built-in table or when Windows reports no layout.
+#[must_use]
+pub fn keyboard_layout_code() -> Option<&'static str> {
+    // SAFETY: GetKeyboardLayout(0) queries the calling thread's active input
+    // locale and takes no pointers.
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let language_id = (hkl.0 as usize & 0x03ff) as u16;
+    match language_id {
+        0x01 => Some("AR"),
+        0x05 => Some("CS"),
+        0x06 => Some("DA"),
+        0x07 => Some("DE"),
+        0x09 => Some("EN"),
+        0x0a => Some("ES"),
+        0x0b => Some("FI"),
+        0x0c => Some("FR"),
+        0x0d => Some("HE"),
+        0x0e => Some("HU"),
+        0x10 => Some("IT"),
+        0x11 => Some("JA"),
+        0x12 => Some("KO"),
+        0x13 => Some("NL"),
+        0x14 => Some("NO"),
+        0x15 => Some("PL"),
+        0x16 => Some("PT"),
+        0x18 => Some("RO"),
+        0x19 => Some("RU"),
+        0x1b => Some("SK"),
+        0x1c => Some("SQ"),
+        0x1d => Some("SV"),
+        0x1e => Some("TH"),
+        0x1f => Some("TR"),
+        0x22 => Some("UK"),
+        0x23 => Some("BE"),
+        0x24 => Some("SL"),
+        0x25 => Some("ET"),
+        0x26 => Some("LV"),
+        0x27 => Some("LT"),
+        0x2a => Some("VI"),
+        0x39 => Some("HI"),
+        _ => None,
+    }
 }
 
 /// Image formats that the clipboard detector treats as a screenshot attempt.
@@ -568,45 +659,125 @@ pub fn apply_process_mitigations() -> ProcessMitigationReport {
     }
 }
 
-/// Returns `true` when `name` belongs to the built-in capture-tool list.
-///
-/// Matching is ASCII case-insensitive, accepts an optional `.exe` suffix, and
-/// ignores any directory prefix.
-#[must_use]
-pub fn is_capture_process_name(name: &str) -> bool {
+fn process_stem(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
     let lower = base.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    CAPTURE_PROCESS_STEMS.contains(&stem)
+    Some(lower.strip_suffix(".exe").unwrap_or(&lower).to_owned())
 }
 
-/// Refreshes the process list and returns the sorted, deduplicated names of
-/// running capture tools.
+/// Classifies a process name into the harmless / medium / dangerous
+/// categories.
 ///
+/// Matching is ASCII case-insensitive, accepts an optional `.exe` suffix, and
+/// ignores any directory prefix. `has_visible_window` matters only for the
+/// medium category: a background `SnippingTool.exe` or `ScreenClippingHost.exe`
+/// without a visible window is considered harmless.
+#[must_use]
+pub fn classify_process_name(name: &str, has_visible_window: bool) -> ProcessRisk {
+    let Some(stem) = process_stem(name) else {
+        return ProcessRisk::Harmless;
+    };
+    if DANGEROUS_CAPTURE_STEMS.contains(&stem.as_str()) {
+        return ProcessRisk::Dangerous;
+    }
+    if MEDIUM_CAPTURE_STEMS.contains(&stem.as_str()) && has_visible_window {
+        return ProcessRisk::Medium;
+    }
+    ProcessRisk::Harmless
+}
+
+/// Returns `true` when `name` is a capture-related process with a visible
+/// window (dangerous tools always match, medium tools match as if visible).
+#[must_use]
+pub fn is_capture_process_name(name: &str) -> bool {
+    classify_process_name(name, true) != ProcessRisk::Harmless
+}
+
+/// Enumerates process IDs that own a visible, non-cloaked top-level window.
+///
+/// Used to distinguish passive background Windows capture components from an
+/// actually opened Snipping Tool or Game Bar overlay.
+fn visible_window_process_ids() -> HashSet<u32> {
+    // SAFETY: `pids` lives on this stack frame for the duration of the
+    // synchronous EnumWindows call; the callback only inserts into it.
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: hwnd is provided by EnumWindows.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        // SAFETY: `cloaked` is a valid writable u32 and the size matches.
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid writable u32.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 {
+            // SAFETY: lparam is the pointer to the HashSet passed by
+            // `visible_window_process_ids` below.
+            let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+            pids.insert(pid);
+        }
+        BOOL(1)
+    }
+
+    let mut pids: HashSet<u32> = HashSet::new();
+    // SAFETY: the callback receives a pointer to `pids`, which outlives the
+    // call, and EnumWindows invokes it synchronously.
+    let _ = unsafe { EnumWindows(Some(enum_window), LPARAM((&raw mut pids) as isize)) };
+    pids
+}
+
+/// Refreshes the process list and returns detected capture processes sorted
+/// by risk (dangerous first) and name.
+///
+/// `visible_pids` contains process IDs with a visible top-level window, as
+/// returned by the monitor's window enumeration. Pass an empty set to treat
+/// passive Windows capture components as harmless background processes.
 /// Only minimal process information is refreshed, keeping the 1.5-second poll
 /// cheap.
-pub fn detect_capture_processes(system: &mut System) -> Vec<String> {
+pub fn detect_capture_processes(
+    system: &mut System,
+    visible_pids: &HashSet<u32>,
+) -> Vec<DetectedCaptureApp> {
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
-    let mut found: Vec<String> = system
+    let mut found: Vec<DetectedCaptureApp> = system
         .processes()
         .values()
         .filter_map(|process| {
-            let name = process.name().to_string_lossy();
-            if is_capture_process_name(&name) {
-                Some(name.into_owned())
-            } else {
-                None
-            }
+            let name = process.name().to_string_lossy().into_owned();
+            let visible = visible_pids.contains(&process.pid().as_u32());
+            let risk = classify_process_name(&name, visible);
+            (risk != ProcessRisk::Harmless).then_some(DetectedCaptureApp { name, risk })
         })
         .collect();
 
-    found.sort_by_key(|name| name.to_ascii_lowercase());
-    found.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    found.sort_by(|left, right| {
+        right.risk.cmp(&left.risk).then_with(|| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+        })
+    });
+    found.dedup_by(|left, right| {
+        left.risk == right.risk && left.name.eq_ignore_ascii_case(&right.name)
+    });
     found
 }
 
@@ -623,7 +794,7 @@ pub enum ScreenshotSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityEvent {
     /// The set of detected capture programs changed.
-    CaptureAppsChanged(Vec<String>),
+    CaptureAppsChanged(Vec<DetectedCaptureApp>),
     /// A screenshot attempt was detected and an attempt was made to clear the
     /// clipboard.
     ScreenshotDetected {
@@ -639,15 +810,17 @@ pub enum SecurityEvent {
 /// Snapshot of the current threat-monitor state for the security status bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityState {
-    capture_apps: Vec<String>,
+    capture_apps: Vec<DetectedCaptureApp>,
     screenshot_alert: Option<ScreenshotSource>,
     last_error: Option<String>,
 }
 
 impl SecurityState {
-    /// Running capture programs as of the last poll.
+    /// Capture-related processes detected during the last poll, sorted by
+    /// risk (dangerous first). Empty when only harmless background components
+    /// are running.
     #[must_use]
-    pub fn capture_apps(&self) -> &[String] {
+    pub fn capture_threats(&self) -> &[DetectedCaptureApp] {
         &self.capture_apps
     }
 
@@ -763,10 +936,11 @@ fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, st
             return;
         }
     };
-    let mut known_apps: Vec<String> = Vec::new();
+    let mut known_apps: Vec<DetectedCaptureApp> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
-        let apps = detect_capture_processes(&mut system);
+        let visible_pids = visible_window_process_ids();
+        let apps = detect_capture_processes(&mut system, &visible_pids);
         if apps != known_apps {
             known_apps = apps.clone();
             lock_state(state).capture_apps = apps.clone();
@@ -817,22 +991,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_process_matching_is_case_insensitive_and_path_aware() {
+    fn process_classification_separates_dangerous_medium_and_harmless() {
         for name in [
             "obs64.exe",
             "OBS64",
             "OBS64.EXE",
             r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
-            "SnippingTool.exe",
-            "ScreenClippingHost.exe",
             "ShareX.exe",
             "Lightshot.exe",
             "Greenshot.exe",
             "bdcam.exe",
-            "GameBar.exe",
             "/usr/bin/sharex.exe",
         ] {
-            assert!(is_capture_process_name(name), "{name} must match");
+            assert_eq!(
+                classify_process_name(name, false),
+                ProcessRisk::Dangerous,
+                "{name} is dangerous even without a visible window"
+            );
+            assert_eq!(classify_process_name(name, true), ProcessRisk::Dangerous);
+        }
+
+        for name in ["SnippingTool.exe", "ScreenClippingHost.exe", "GameBar.exe"] {
+            assert_eq!(
+                classify_process_name(name, false),
+                ProcessRisk::Harmless,
+                "background {name} must not raise a warning"
+            );
+            assert_eq!(
+                classify_process_name(name, true),
+                ProcessRisk::Medium,
+                "visible {name} must be reported as medium"
+            );
         }
 
         for name in [
@@ -845,6 +1034,7 @@ mod tests {
             "obs64.exe.bak",
             "myobs64.exe",
         ] {
+            assert_eq!(classify_process_name(name, true), ProcessRisk::Harmless);
             assert!(!is_capture_process_name(name), "{name} must not match");
         }
     }
@@ -899,13 +1089,33 @@ mod tests {
     #[test]
     fn process_scan_returns_sorted_unique_names() {
         let mut system = System::new().unwrap();
-        let names = detect_capture_processes(&mut system);
-        for pair in names.windows(2) {
-            let left = pair[0].to_ascii_lowercase();
-            let right = pair[1].to_ascii_lowercase();
-            assert!(left <= right, "process names must be sorted");
-            assert_ne!(left, right, "process names must be deduplicated");
+        let visible = HashSet::new();
+        let threats = detect_capture_processes(&mut system, &visible);
+        for pair in threats.windows(2) {
+            assert!(pair[0].risk >= pair[1].risk, "higher risk must sort first");
+            if pair[0].risk == pair[1].risk {
+                assert!(
+                    pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase(),
+                    "process names must be sorted within a risk category"
+                );
+                assert_ne!(
+                    pair[0].name.to_ascii_lowercase(),
+                    pair[1].name.to_ascii_lowercase(),
+                    "process names must be deduplicated"
+                );
+            }
         }
+        for threat in &threats {
+            assert_eq!(threat.risk, ProcessRisk::Dangerous);
+            assert!(classify_process_name(&threat.name, false) == ProcessRisk::Dangerous);
+        }
+    }
+
+    #[test]
+    fn keyboard_helpers_are_callable() {
+        let _ = caps_lock_on();
+        let _ = keyboard_layout_code();
+        let _ = visible_window_process_ids();
     }
 
     #[test]

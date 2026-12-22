@@ -1910,8 +1910,25 @@ mod tests {
 
     fn seed() -> crypto::SecretKey {
         let mut collector = EntropyCollector::new();
-        for index in 0..crate::auth::ENTROPY_EVENTS_REQUIRED {
-            collector.add_event(index as f32, index as f32 * 0.5, index as u128);
+        let mut index = 0usize;
+        while !collector.is_ready() || index < 32 {
+            let cell = (index / 5) % 12;
+            let column = cell % 4;
+            let row = cell / 4;
+            let step = index % 5;
+            let fx = if step.is_multiple_of(2) { 0.2 } else { 0.8 };
+            let fy = if step == 1 || step == 3 { 0.8 } else { 0.2 };
+            let x = (column as f32 + fx) / 4.0;
+            let y = (row as f32 + fy) / 3.0;
+            collector.add_event(
+                x.clamp(0.001, 0.999),
+                y.clamp(0.001, 0.999),
+                (index as u128 + 1) * 1_000_000,
+            );
+            index += 1;
+            if index > 10_000 {
+                break;
+            }
         }
         collector.derive_seed().unwrap()
     }

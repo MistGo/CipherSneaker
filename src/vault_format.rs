@@ -1,13 +1,19 @@
 //! Binary `.vault` container: authenticated header, STREAM-encrypted body,
 //! streaming file helpers and best-effort secure deletion.
 //!
-//! # Wire format (version 1)
+//! # Wire format
 //!
 //! All integers are big-endian.
 //!
+//! Version 2 (current writer, magic `VAULT\0\x02\0`) compresses the plaintext
+//! as a Zstandard frame stream **before** encrypting it. The compressed stream is
+//! split into 64 KiB blocks for STREAM encryption. Version 1
+//! (`VAULT\0\x01\0`) stores raw plaintext in the STREAM body and remains
+//! readable for backward compatibility.
+//!
 //! | Offset | Size | Field |
 //! |---:|---:|---|
-//! | 0 | 8 | Magic: `VAULT\0\x01\0` |
+//! | 0 | 8 | Magic: `VAULT\0\x02\0` (Zstandard) or `VAULT\0\x01\0` (raw v1) |
 //! | 8 | 16 | Random per-file salt for HKDF-SHA256 |
 //! | 24 | 24 | XChaCha20-Poly1305 nonce for the header |
 //! | 48 | 19 | Base nonce for the STREAM body cipher |
@@ -24,15 +30,18 @@
 //! cross-file splicing.
 //!
 //! `Chunk Length` counts the ciphertext including the 16-byte Poly1305 tag,
-//! so valid values are `16..=65552`. An empty file is encoded as a single
-//! final chunk containing only the tag.
+//! so valid values are `16..=65552`. The header JSON always describes the
+//! original plaintext size; for version 2 decompression is capped at that
+//! size, so a malicious compressed stream cannot expand without bound.
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::stream::{
@@ -46,8 +55,23 @@ use crate::crypto::{
     self, CryptoError, FileKeys, MasterKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, SALT_LEN,
 };
 
-/// Magic bytes at the beginning of every `.vault` container.
-pub const MAGIC: [u8; 8] = *b"VAULT\x00\x01\x00";
+/// Legacy version 1 magic: raw (uncompressed) STREAM body.
+pub const MAGIC_V1: [u8; 8] = *b"VAULT\x00\x01\x00";
+
+/// Version 2 magic: Zstandard-frame-compressed body, encrypted with STREAM.
+pub const MAGIC_V2: [u8; 8] = *b"VAULT\x00\x02\x00";
+
+/// Magic bytes written at the beginning of new `.vault` containers.
+pub const MAGIC: [u8; 8] = MAGIC_V2;
+
+/// Compression mode of the STREAM body, encoded by the magic bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyCompression {
+    /// Raw plaintext in STREAM chunks (legacy version 1).
+    None,
+    /// Zstandard frame stream split over STREAM chunks (version 2).
+    Zstd,
+}
 
 /// Random per-file HKDF salt length.
 pub const FILE_SALT_LEN: usize = SALT_LEN;
@@ -111,11 +135,6 @@ const OFFSET_HEADER_LENGTH: usize = OFFSET_STREAM_NONCE + STREAM_NONCE_LEN;
 
 const _: () = assert!(OFFSET_HEADER_LENGTH + HEADER_LENGTH_LEN == FIXED_PREFIX_LEN);
 const _: () = assert!(FIXED_PREFIX_LEN == 69);
-
-/// Reader buffer: one full chunk plus one lookahead byte, so the writer can
-/// tell whether the current chunk is the final one without loading the whole
-/// input into memory.
-const READ_BUFFER_LEN: usize = STREAM_CHUNK_PLAIN_SIZE + 1;
 
 const ZERO_BLOCK_LEN: usize = 64 * 1024;
 
@@ -211,6 +230,9 @@ pub enum VaultError {
     FileTooLarge(u64),
     /// AEAD authentication failed: wrong master key or modified container.
     AuthenticationFailed,
+    /// The authenticated body is not a valid compressed stream, or it has
+    /// trailing bytes after the end of the compressed frame.
+    DecompressionFailed,
     /// The container ended before a required field or chunk was complete.
     Truncated(&'static str),
     /// A chunk length is outside `16..=65552`.
@@ -265,6 +287,9 @@ impl fmt::Display for VaultError {
             }
             Self::AuthenticationFailed => {
                 formatter.write_str("vault authentication failed: wrong key or corrupted data")
+            }
+            Self::DecompressionFailed => {
+                formatter.write_str("compressed vault body is invalid or truncated")
             }
             Self::Truncated(field) => write!(formatter, "vault is truncated while reading {field}"),
             Self::InvalidChunkLength(length) => {
@@ -363,6 +388,7 @@ impl fmt::Debug for DecryptedVault {
 /// Parsed fixed prefix of a vault container.
 #[derive(Debug, Clone)]
 struct Prefix {
+    compression: BodyCompression,
     file_salt: [u8; FILE_SALT_LEN],
     header_nonce: [u8; HEADER_NONCE_LEN],
     stream_nonce: [u8; STREAM_NONCE_LEN],
@@ -372,6 +398,7 @@ struct Prefix {
 impl Prefix {
     fn generate() -> Result<Self, VaultError> {
         let mut prefix = Self {
+            compression: BodyCompression::Zstd,
             file_salt: [0u8; FILE_SALT_LEN],
             header_nonce: [0u8; HEADER_NONCE_LEN],
             stream_nonce: [0u8; STREAM_NONCE_LEN],
@@ -384,9 +411,13 @@ impl Prefix {
     }
 
     fn parse(bytes: &[u8; FIXED_PREFIX_LEN]) -> Result<Self, VaultError> {
-        if bytes[..MAGIC.len()] != MAGIC[..] {
+        let compression = if bytes[..MAGIC.len()] == MAGIC_V2[..] {
+            BodyCompression::Zstd
+        } else if bytes[..MAGIC.len()] == MAGIC_V1[..] {
+            BodyCompression::None
+        } else {
             return Err(VaultError::InvalidMagic);
-        }
+        };
 
         let file_salt = copy_array::<FILE_SALT_LEN>(&bytes[OFFSET_FILE_SALT..OFFSET_HEADER_NONCE]);
         let header_nonce =
@@ -404,6 +435,7 @@ impl Prefix {
         }
 
         Ok(Self {
+            compression,
             file_salt,
             header_nonce,
             stream_nonce,
@@ -413,7 +445,11 @@ impl Prefix {
 
     fn to_bytes(&self) -> [u8; FIXED_PREFIX_LEN] {
         let mut bytes = [0u8; FIXED_PREFIX_LEN];
-        bytes[OFFSET_MAGIC..OFFSET_FILE_SALT].copy_from_slice(&MAGIC);
+        let magic = match self.compression {
+            BodyCompression::None => MAGIC_V1,
+            BodyCompression::Zstd => MAGIC_V2,
+        };
+        bytes[OFFSET_MAGIC..OFFSET_FILE_SALT].copy_from_slice(&magic);
         bytes[OFFSET_FILE_SALT..OFFSET_HEADER_NONCE].copy_from_slice(&self.file_salt);
         bytes[OFFSET_HEADER_NONCE..OFFSET_STREAM_NONCE].copy_from_slice(&self.header_nonce);
         bytes[OFFSET_STREAM_NONCE..OFFSET_HEADER_LENGTH].copy_from_slice(&self.stream_nonce);
@@ -672,6 +708,79 @@ fn write_chunk_frame<W: Write + ?Sized>(
     Ok(())
 }
 
+/// Adapter that turns compressed bytes written by the Zstandard encoder into
+/// STREAM-encrypted body chunks. The final chunk is emitted by [`finish`].
+struct ChunkedEncryptWriter<'a, W: Write + ?Sized> {
+    encryptor: Option<XEncryptor>,
+    writer: &'a mut W,
+    body_aad: Vec<u8>,
+    buffer: Zeroizing<Vec<u8>>,
+    error: Rc<RefCell<Option<VaultError>>>,
+}
+
+impl<'a, W: Write + ?Sized> ChunkedEncryptWriter<'a, W> {
+    fn new(encryptor: XEncryptor, writer: &'a mut W, body_aad: Vec<u8>) -> Self {
+        Self {
+            encryptor: Some(encryptor),
+            writer,
+            body_aad,
+            buffer: Zeroizing::new(Vec::with_capacity(STREAM_CHUNK_PLAIN_SIZE)),
+            error: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn record_error(&self, error: VaultError) -> io::Error {
+        *self.error.borrow_mut() = Some(error);
+        io::Error::new(ErrorKind::InvalidData, "vault encryption failed")
+    }
+
+    fn emit_non_final(&mut self) -> Result<(), VaultError> {
+        let encryptor = self
+            .encryptor
+            .as_mut()
+            .ok_or(VaultError::Crypto(CryptoError::EncryptionFailed))?;
+        let ciphertext = encrypt_next_chunk(encryptor, &self.buffer, &self.body_aad)?;
+        write_chunk_frame(&mut *self.writer, &ciphertext)?;
+        self.buffer.zeroize();
+        self.buffer.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), VaultError> {
+        let encryptor = self
+            .encryptor
+            .take()
+            .ok_or(VaultError::Crypto(CryptoError::EncryptionFailed))?;
+        let ciphertext = encrypt_last_chunk(encryptor, &self.buffer, &self.body_aad)?;
+        write_chunk_frame(&mut *self.writer, &ciphertext)?;
+        self.buffer.zeroize();
+        self.buffer.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write + ?Sized> Write for ChunkedEncryptWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let space = STREAM_CHUNK_PLAIN_SIZE - self.buffer.len();
+            let take = space.min(data.len() - offset);
+            self.buffer.extend_from_slice(&data[offset..offset + take]);
+            offset += take;
+            if self.buffer.len() == STREAM_CHUNK_PLAIN_SIZE {
+                if let Err(error) = self.emit_non_final() {
+                    return Err(self.record_error(error));
+                }
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_encrypted<R: Read, W: Write + ?Sized>(
     master_key: &MasterKey,
     mut reader: R,
@@ -684,84 +793,74 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
 
     let body_aad = header.body_aad();
     let stream_nonce = XStreamNonce::from_slice(&header.prefix.stream_nonce);
-    let mut encryptor = Some(XEncryptor::new(
+    let encryptor = XEncryptor::new(
         Key::from_slice(header.keys.body_key().expose_secret()),
         stream_nonce,
-    ));
-
-    let mut read_buffer = Zeroizing::new(vec![0u8; READ_BUFFER_LEN]);
-    let mut buffered = 0usize;
-    let mut total_plaintext = 0u64;
-    let mut chunks = 0u64;
-
-    loop {
-        let count = read_up_to(&mut reader, &mut read_buffer[buffered..])?;
-        buffered += count;
-
-        if buffered == READ_BUFFER_LEN {
-            // There is at least one byte after the current 64 KiB block, so
-            // this block is definitely not final.
-            if chunks >= MAX_CHUNKS {
-                return Err(VaultError::TooManyChunks);
+    );
+    let chunk_writer = ChunkedEncryptWriter::new(encryptor, writer, body_aad);
+    let error_slot = Rc::clone(&chunk_writer.error);
+    let mut encoder = match zstd::stream::write::Encoder::new(chunk_writer, 1) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            if let Some(vault_error) = error_slot.borrow_mut().take() {
+                return Err(vault_error);
             }
-            let actual = total_plaintext
-                .checked_add(STREAM_CHUNK_PLAIN_SIZE as u64)
+            return Err(VaultError::Io(error));
+        }
+    };
+
+    // Read plaintext, compress it through the Zstandard frame encoder and
+    // stream the compressed bytes into STREAM chunks. The read buffer is
+    // zeroized.
+    let mut read_buffer = Zeroizing::new(vec![0u8; STREAM_CHUNK_PLAIN_SIZE]);
+    let mut total_plaintext = 0u64;
+    loop {
+        let count = read_up_to(&mut reader, &mut read_buffer[..])?;
+        if count == 0 {
+            break;
+        }
+        total_plaintext =
+            total_plaintext
+                .checked_add(count as u64)
                 .ok_or(VaultError::SizeMismatch {
                     expected: metadata.original_size,
                     actual: u64::MAX,
                 })?;
-            if actual > metadata.original_size {
-                return Err(VaultError::SizeMismatch {
-                    expected: metadata.original_size,
-                    actual,
-                });
+        if total_plaintext > metadata.original_size {
+            return Err(VaultError::SizeMismatch {
+                expected: metadata.original_size,
+                actual: total_plaintext,
+            });
+        }
+        if let Err(error) = encoder.write_all(&read_buffer[..count]) {
+            if let Some(vault_error) = error_slot.borrow_mut().take() {
+                return Err(vault_error);
             }
-
-            let encryptor_ref = encryptor
-                .as_mut()
-                .ok_or(VaultError::Crypto(CryptoError::EncryptionFailed))?;
-            let ciphertext = encrypt_next_chunk(
-                encryptor_ref,
-                &read_buffer[..STREAM_CHUNK_PLAIN_SIZE],
-                &body_aad,
-            )?;
-            write_chunk_frame(writer, &ciphertext)?;
-
-            total_plaintext = actual;
-            chunks += 1;
-
-            // Keep the lookahead byte and continue filling the buffer.
-            read_buffer.copy_within(STREAM_CHUNK_PLAIN_SIZE..READ_BUFFER_LEN, 0);
-            buffered = 1;
-        } else {
-            // EOF was reached. Whatever remains in the buffer (0..=64 KiB) is
-            // the final chunk, including the empty chunk for an empty input.
-            let actual =
-                total_plaintext
-                    .checked_add(buffered as u64)
-                    .ok_or(VaultError::SizeMismatch {
-                        expected: metadata.original_size,
-                        actual: u64::MAX,
-                    })?;
-            if actual != metadata.original_size {
-                return Err(VaultError::SizeMismatch {
-                    expected: metadata.original_size,
-                    actual,
-                });
-            }
-            if chunks >= MAX_CHUNKS {
-                return Err(VaultError::TooManyChunks);
-            }
-
-            let encryptor_owned = encryptor
-                .take()
-                .ok_or(VaultError::Crypto(CryptoError::EncryptionFailed))?;
-            let ciphertext =
-                encrypt_last_chunk(encryptor_owned, &read_buffer[..buffered], &body_aad)?;
-            write_chunk_frame(writer, &ciphertext)?;
-            return Ok(());
+            return Err(VaultError::Io(error));
         }
     }
+    if total_plaintext != metadata.original_size {
+        return Err(VaultError::SizeMismatch {
+            expected: metadata.original_size,
+            actual: total_plaintext,
+        });
+    }
+
+    let chunk_writer = match encoder.finish() {
+        Ok(writer) => writer,
+        Err(error) => {
+            if let Some(vault_error) = error_slot.borrow_mut().take() {
+                return Err(vault_error);
+            }
+            return Err(VaultError::Io(io::Error::other(format!(
+                "Zstandard compression failed: {error}"
+            ))));
+        }
+    };
+    if let Some(vault_error) = error_slot.borrow_mut().take() {
+        return Err(vault_error);
+    }
+    chunk_writer.finish()
 }
 
 fn read_chunk_length<R: BufRead + ?Sized>(reader: &mut R) -> Result<u32, VaultError> {
@@ -779,6 +878,126 @@ fn read_chunk_length<R: BufRead + ?Sized>(reader: &mut R) -> Result<u32, VaultEr
     Ok(u32::from_be_bytes(length_bytes))
 }
 
+/// Sequential reader that decrypts and authenticates STREAM body chunks on
+/// demand. Each chunk is verified before any of its bytes are handed out.
+/// On error the original [`VaultError`] is stored in a shared slot, because
+/// the `Read` trait can only return `io::Error`.
+struct DecryptedBodyReader<R: BufRead> {
+    reader: R,
+    decryptor: Option<XDecryptor>,
+    body_aad: Vec<u8>,
+    chunk: Zeroizing<Vec<u8>>,
+    position: usize,
+    finished: bool,
+    chunks: u64,
+    error_slot: Rc<RefCell<Option<VaultError>>>,
+}
+
+impl<R: BufRead> DecryptedBodyReader<R> {
+    fn new(reader: R, decryptor: XDecryptor, body_aad: Vec<u8>) -> Self {
+        Self {
+            reader,
+            decryptor: Some(decryptor),
+            body_aad,
+            chunk: Zeroizing::new(Vec::new()),
+            position: 0,
+            finished: false,
+            chunks: 0,
+            error_slot: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn take_error(&self) -> Option<VaultError> {
+        self.error_slot.borrow_mut().take()
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Reads, authenticates and decrypts exactly one STREAM chunk.
+    fn pull_chunk(&mut self) -> Result<(), VaultError> {
+        if self.chunks >= MAX_CHUNKS {
+            return Err(VaultError::TooManyChunks);
+        }
+        let chunk_length = read_chunk_length(&mut self.reader)?;
+        if !(STREAM_CHUNK_MIN_CIPHER_SIZE..=STREAM_CHUNK_CIPHER_SIZE)
+            .contains(&(chunk_length as usize))
+        {
+            return Err(VaultError::InvalidChunkLength(chunk_length));
+        }
+
+        let mut chunk = Zeroizing::new(vec![0u8; chunk_length as usize]);
+        read_exact_or_truncated(&mut self.reader, &mut chunk[..], "chunk data")?;
+
+        // Peek one byte through the BufReader to learn whether this is the
+        // last frame. Appending bytes after a final frame makes the frame
+        // non-final and fails authentication.
+        let is_last = loop {
+            match self.reader.fill_buf() {
+                Ok(buffered) => break buffered.is_empty(),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(VaultError::Io(error)),
+            }
+        };
+
+        let decrypt_result = if is_last {
+            self.decryptor
+                .take()
+                .ok_or(VaultError::AuthenticationFailed)?
+                .decrypt_last_in_place(&self.body_aad, &mut *chunk)
+        } else {
+            self.decryptor
+                .as_mut()
+                .ok_or(VaultError::AuthenticationFailed)?
+                .decrypt_next_in_place(&self.body_aad, &mut *chunk)
+        };
+        decrypt_result.map_err(|_| VaultError::AuthenticationFailed)?;
+
+        self.chunk = chunk;
+        self.position = 0;
+        self.chunks += 1;
+        if is_last {
+            self.finished = true;
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for DecryptedBodyReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.position >= self.chunk.len() {
+                if self.finished {
+                    return Ok(0);
+                }
+                if let Err(error) = self.pull_chunk() {
+                    *self.error_slot.borrow_mut() = Some(error);
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "vault body decryption failed",
+                    ));
+                }
+                if self.position >= self.chunk.len() {
+                    if self.finished {
+                        return Ok(0);
+                    }
+                    continue;
+                }
+            }
+
+            let available = self.chunk.len() - self.position;
+            let count = output.len().min(available);
+            output[..count].copy_from_slice(&self.chunk[self.position..self.position + count]);
+            self.position += count;
+            return Ok(count);
+        }
+    }
+}
+
 fn decrypt_stream<R, F>(
     master_key: &MasterKey,
     reader: R,
@@ -793,81 +1012,142 @@ where
 
     let body_aad = header.body_aad();
     let stream_nonce = XStreamNonce::from_slice(&header.prefix.stream_nonce);
-    let mut decryptor = Some(XDecryptor::new(
+    let decryptor = XDecryptor::new(
         Key::from_slice(header.keys.body_key().expose_secret()),
         stream_nonce,
-    ));
+    );
+    let compression = header.prefix.compression;
+    let body = DecryptedBodyReader::new(reader, decryptor, body_aad);
 
+    match compression {
+        BodyCompression::None => decrypt_raw_body(body, &metadata, &mut on_chunk),
+        BodyCompression::Zstd => decrypt_zstd_body(body, &metadata, &mut on_chunk),
+    }
+}
+
+/// Version 1 body: STREAM plaintext is delivered directly to `on_chunk`.
+fn decrypt_raw_body<R: BufRead, F>(
+    mut body: DecryptedBodyReader<R>,
+    metadata: &VaultMetadata,
+    on_chunk: &mut F,
+) -> Result<VaultMetadata, VaultError>
+where
+    F: FnMut(&[u8]) -> Result<(), VaultError>,
+{
+    let mut buffer = Zeroizing::new(vec![0u8; STREAM_CHUNK_PLAIN_SIZE]);
     let mut total_plaintext = 0u64;
-    let mut chunks = 0u64;
-
     loop {
-        if chunks >= MAX_CHUNKS {
-            return Err(VaultError::TooManyChunks);
-        }
-        let chunk_length = read_chunk_length(&mut reader)?;
-        if !(STREAM_CHUNK_MIN_CIPHER_SIZE..=STREAM_CHUNK_CIPHER_SIZE)
-            .contains(&(chunk_length as usize))
-        {
-            return Err(VaultError::InvalidChunkLength(chunk_length));
-        }
-
-        let mut chunk = Zeroizing::new(vec![0u8; chunk_length as usize]);
-        read_exact_or_truncated(&mut reader, &mut chunk[..], "chunk data")?;
-
-        // Peek one byte through BufReader to learn whether this is the last
-        // frame. Trailing garbage after a final frame means this frame is
-        // treated as non-final and fails authentication, so truncation and
-        // appending are both rejected.
-        let is_last = loop {
-            match reader.fill_buf() {
-                Ok(buffered) => break buffered.is_empty(),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(VaultError::Io(error)),
+        match body.read(&mut buffer[..]) {
+            Ok(0) => break,
+            Ok(count) => {
+                let actual =
+                    total_plaintext
+                        .checked_add(count as u64)
+                        .ok_or(VaultError::SizeMismatch {
+                            expected: metadata.original_size,
+                            actual: u64::MAX,
+                        })?;
+                if actual > metadata.original_size {
+                    return Err(VaultError::SizeMismatch {
+                        expected: metadata.original_size,
+                        actual,
+                    });
+                }
+                on_chunk(&buffer[..count])?;
+                buffer[..count].zeroize();
+                total_plaintext = actual;
             }
-        };
-
-        let decrypt_result = if is_last {
-            decryptor
-                .take()
-                .ok_or(VaultError::AuthenticationFailed)?
-                .decrypt_last_in_place(&body_aad, &mut *chunk)
-        } else {
-            decryptor
-                .as_mut()
-                .ok_or(VaultError::AuthenticationFailed)?
-                .decrypt_next_in_place(&body_aad, &mut *chunk)
-        };
-        decrypt_result.map_err(|_| VaultError::AuthenticationFailed)?;
-
-        let actual =
-            total_plaintext
-                .checked_add(chunk.len() as u64)
-                .ok_or(VaultError::SizeMismatch {
-                    expected: metadata.original_size,
-                    actual: u64::MAX,
-                })?;
-        if actual > metadata.original_size {
-            return Err(VaultError::SizeMismatch {
-                expected: metadata.original_size,
-                actual,
-            });
-        }
-
-        on_chunk(&chunk)?;
-        total_plaintext = actual;
-        chunks += 1;
-
-        if is_last {
-            if total_plaintext != metadata.original_size {
-                return Err(VaultError::SizeMismatch {
-                    expected: metadata.original_size,
-                    actual: total_plaintext,
-                });
+            Err(error) => {
+                return Err(body.take_error().unwrap_or(VaultError::Io(error)));
             }
-            return Ok(metadata);
         }
     }
+    if !body.is_finished() {
+        return Err(VaultError::MissingFinalChunk);
+    }
+    if total_plaintext != metadata.original_size {
+        return Err(VaultError::SizeMismatch {
+            expected: metadata.original_size,
+            actual: total_plaintext,
+        });
+    }
+    Ok(metadata.clone())
+}
+
+/// Version 2 body: decrypted STREAM bytes are a Zstandard frame that expands
+/// to the original plaintext. Output is capped at `metadata.original_size`.
+fn decrypt_zstd_body<R: BufRead, F>(
+    body: DecryptedBodyReader<R>,
+    metadata: &VaultMetadata,
+    on_chunk: &mut F,
+) -> Result<VaultMetadata, VaultError>
+where
+    F: FnMut(&[u8]) -> Result<(), VaultError>,
+{
+    let error_slot = Rc::clone(&body.error_slot);
+    let mut decoder = zstd::stream::read::Decoder::new(body)
+        .map_err(|error| {
+            error_slot
+                .borrow_mut()
+                .take()
+                .unwrap_or(VaultError::Io(error))
+        })?
+        .single_frame();
+
+    let mut buffer = Zeroizing::new(vec![0u8; STREAM_CHUNK_PLAIN_SIZE]);
+    let mut total_plaintext = 0u64;
+    loop {
+        match decoder.read(&mut buffer[..]) {
+            Ok(0) => break,
+            Ok(count) => {
+                let actual =
+                    total_plaintext
+                        .checked_add(count as u64)
+                        .ok_or(VaultError::SizeMismatch {
+                            expected: metadata.original_size,
+                            actual: u64::MAX,
+                        })?;
+                if actual > metadata.original_size {
+                    return Err(VaultError::SizeMismatch {
+                        expected: metadata.original_size,
+                        actual,
+                    });
+                }
+                on_chunk(&buffer[..count])?;
+                buffer[..count].zeroize();
+                total_plaintext = actual;
+            }
+            Err(_) => {
+                if let Some(error) = error_slot.borrow_mut().take() {
+                    return Err(error);
+                }
+                return Err(VaultError::DecompressionFailed);
+            }
+        }
+    }
+
+    if let Err(_error) = decoder.finish_frame() {
+        if let Some(error) = error_slot.borrow_mut().take() {
+            return Err(error);
+        }
+        return Err(VaultError::DecompressionFailed);
+    }
+    if let Some(error) = error_slot.borrow_mut().take() {
+        return Err(error);
+    }
+
+    let buffered = decoder.into_inner();
+    let body = buffered.into_inner();
+    if !body.is_finished() {
+        return Err(VaultError::DecompressionFailed);
+    }
+    if total_plaintext != metadata.original_size {
+        return Err(VaultError::SizeMismatch {
+            expected: metadata.original_size,
+            actual: total_plaintext,
+        });
+    }
+    Ok(metadata.clone())
 }
 
 /// Encrypts plaintext into a `.vault` container in memory.

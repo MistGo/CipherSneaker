@@ -13,6 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{AuthError, EntropyCollector, Keyfile, VaultConfig, VaultSetup};
 use crate::crypto::{self, KdfParams, MasterKey, SecretKey};
+use crate::integrity::{self, IntegrityStatus};
 use crate::mount::{lock_session, MountedVault};
 use crate::vault_format::{
     decrypt_file, encrypt_file, metadata_for_path, read_metadata_from_file, secure_delete_file,
@@ -86,20 +87,38 @@ pub struct SecureViewer {
     pub hidden: bool,
 }
 
+/// Steps of the first-run setup wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupStep {
+    /// Collect pointer entropy.
+    #[default]
+    Entropy,
+    /// Choose the master password and optional key file.
+    Password,
+    /// Scan TOTP QR, save recovery code and confirm the first code.
+    Totp,
+}
+
 /// Setup wizard UI state.
 pub struct SetupUiState {
+    /// Current wizard step.
+    pub step: SetupStep,
     /// Pointer entropy collector.
     pub collector: EntropyCollector,
-    /// Derived seed, available after 256 events.
+    /// Derived seed, available at 100% entropy.
     pub seed: Option<SecretKey>,
     /// Timestamp source for pointer events.
     pub started: Instant,
-    /// Last pointer position added to the collector.
+    /// Last normalized pointer position added to the collector.
     pub last_pointer: Option<(f32, f32)>,
     /// Master password.
     pub password: String,
     /// Repeated master password.
     pub confirm_password: String,
+    /// Reveal the master password fields.
+    pub show_password: bool,
+    /// Reveal the repeated password field.
+    pub show_confirm_password: bool,
     /// Whether the user wants a key file.
     pub use_keyfile: bool,
     /// Generated key file (not yet written unless saved).
@@ -110,6 +129,12 @@ pub struct SetupUiState {
     pub pending_setup: Option<VaultSetup>,
     /// Code entered to confirm the first TOTP code.
     pub totp_code: String,
+    /// Recovery code is temporarily revealed until this instant.
+    pub recovery_reveal_until: Option<Instant>,
+    /// User confirmed that the recovery code was saved.
+    pub recovery_saved: bool,
+    /// Recovery code action notice (copied / saved / hidden).
+    pub recovery_notice: Option<String>,
     /// Last setup error.
     pub error: Option<String>,
     /// Informational message.
@@ -119,17 +144,23 @@ pub struct SetupUiState {
 impl Default for SetupUiState {
     fn default() -> Self {
         Self {
+            step: SetupStep::Entropy,
             collector: EntropyCollector::new(),
             seed: None,
             started: Instant::now(),
             last_pointer: None,
             password: String::new(),
             confirm_password: String::new(),
+            show_password: false,
+            show_confirm_password: false,
             use_keyfile: false,
             keyfile: None,
             keyfile_path: None,
             pending_setup: None,
             totp_code: String::new(),
+            recovery_reveal_until: None,
+            recovery_saved: false,
+            recovery_notice: None,
             error: None,
             message: None,
         }
@@ -151,6 +182,10 @@ impl SetupUiState {
 pub struct LockUiState {
     /// Master password input.
     pub password: String,
+    /// Reveal the password field.
+    pub show_password: bool,
+    /// Hint about leading/trailing whitespace after a failed unlock.
+    pub password_hint: Option<String>,
     /// TOTP input.
     pub totp_code: String,
     /// Selected key file.
@@ -169,6 +204,12 @@ pub struct LockUiState {
     pub pending_reset: Option<VaultSetup>,
     /// New TOTP code for reset confirmation.
     pub reset_totp_code: String,
+    /// New recovery code is temporarily revealed until this instant.
+    pub reset_recovery_reveal_until: Option<Instant>,
+    /// User confirmed that the new recovery code was saved.
+    pub reset_recovery_saved: bool,
+    /// Recovery action notice on the reset screen.
+    pub reset_recovery_notice: Option<String>,
     /// Last error on the lock screen.
     pub error: Option<String>,
     /// Informational notice.
@@ -183,10 +224,15 @@ impl LockUiState {
         self.new_password.zeroize();
         self.confirm_new_password.zeroize();
         self.reset_totp_code.zeroize();
+        self.show_password = false;
+        self.password_hint = None;
         self.keyfile = None;
         self.keyfile_name = None;
         self.pending_reset = None;
         self.recovery_open = false;
+        self.reset_recovery_reveal_until = None;
+        self.reset_recovery_saved = false;
+        self.reset_recovery_notice = None;
     }
 }
 
@@ -228,6 +274,10 @@ pub struct CryptoSneakerApp {
     pub capture_protection_ok: bool,
     /// Capture protection error text, if any.
     pub capture_warning: Option<String>,
+    /// Result of the executable self-integrity check at startup.
+    pub integrity: IntegrityStatus,
+    /// When a copied recovery code must be cleared from the clipboard.
+    pub clipboard_clear_deadline: Option<Instant>,
     /// Native window handle.
     hwnd: Option<HWND>,
     /// Last time we refreshed the explorer automatically.
@@ -293,6 +343,8 @@ impl CryptoSneakerApp {
             lock_reason: None,
             capture_protection_ok,
             capture_warning,
+            integrity: integrity::verify_own_executable(),
+            clipboard_clear_deadline: None,
             hwnd,
             last_refresh: Instant::now(),
         };
@@ -316,6 +368,13 @@ impl CryptoSneakerApp {
     /// Called once before every UI pass to process background events and
     /// auto-lock rules.
     pub fn tick(&mut self) {
+        if let Some(deadline) = self.clipboard_clear_deadline {
+            if Instant::now() >= deadline {
+                let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
+                self.clipboard_clear_deadline = None;
+            }
+        }
+
         let mut events = Vec::new();
         if let Some(monitor) = &self.monitor {
             loop {
@@ -600,6 +659,8 @@ impl CryptoSneakerApp {
     /// Panic Lock: forced unmount and cache wipe strictly before the master key
     /// is erased. Also called for minimize and idle auto-lock.
     pub fn lock_now(&mut self, reason: Option<String>) {
+        let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
+        self.clipboard_clear_deadline = None;
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
         if self.config.is_none() && self.master_key.is_none() && self.mount.is_none() {
@@ -628,7 +689,7 @@ impl CryptoSneakerApp {
         self.screen = Screen::Lock;
     }
 
-    /// Derives the setup entropy seed once 256 pointer events were collected.
+    /// Derives the setup entropy seed once the collector reaches 100%.
     pub fn setup_poll_entropy(&mut self) {
         if self.setup.seed.is_none() && self.setup.collector.is_ready() {
             let collector = std::mem::take(&mut self.setup.collector);
@@ -656,21 +717,30 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Creates the pending setup (master key wraps, TOTP secret, recovery code).
+    /// Creates the pending setup (master key wraps, TOTP secret, recovery code)
+    /// and advances the wizard to the TOTP step.
     pub fn setup_generate(&mut self) {
         self.setup.error = None;
-        let Some(seed) = &self.setup.seed else {
-            self.setup.error = Some("Move the mouse in the box until the bar is full.".to_owned());
+        // The seed is derived exactly once at 100% entropy and the collector
+        // is taken (reset) at that moment, so the seed is the authoritative
+        // "entropy step completed" marker.
+        if self.setup.seed.is_none() {
+            self.setup.error = Some("Finish the entropy step first.".to_owned());
             return;
-        };
-        if self.setup.password != self.setup.confirm_password {
-            self.setup.error = Some("Passwords do not match.".to_owned());
+        }
+        if let Err(message) =
+            validate_new_password_input(&self.setup.password, &self.setup.confirm_password)
+        {
+            self.setup.error = Some(message.to_owned());
             return;
         }
         if self.setup.use_keyfile && self.setup.keyfile.is_none() {
             self.setup.error = Some("Choose a location for master.key first.".to_owned());
             return;
         }
+        let Some(seed) = &self.setup.seed else {
+            return;
+        };
         let keyfile = if self.setup.use_keyfile {
             self.setup.keyfile.as_ref()
         } else {
@@ -684,7 +754,12 @@ impl CryptoSneakerApp {
         ) {
             Ok(setup) => {
                 self.setup.pending_setup = Some(setup);
+                self.setup.totp_code.zeroize();
+                self.setup.recovery_reveal_until = None;
+                self.setup.recovery_saved = false;
+                self.setup.recovery_notice = None;
                 self.setup.message = None;
+                self.setup.step = SetupStep::Totp;
             }
             Err(error) => {
                 self.setup.error = Some(match error {
@@ -699,6 +774,11 @@ impl CryptoSneakerApp {
 
     /// Confirms the first TOTP code and saves the vault settings.
     pub fn setup_confirm(&mut self) {
+        if !self.setup.recovery_saved {
+            self.setup.error =
+                Some("Confirm that you saved the recovery code before continuing.".to_owned());
+            return;
+        }
         let Some(mut setup) = self.setup.pending_setup.take() else {
             return;
         };
@@ -730,27 +810,56 @@ impl CryptoSneakerApp {
     }
 
     /// Unlocks the vault from the lock screen.
+    ///
+    /// If the exact password fails and the input has leading or trailing
+    /// whitespace, the trimmed password is tried as a fallback. This protects
+    /// users from accidental spaces without breaking intentionally padded
+    /// passwords, which still succeed through the exact attempt.
     pub fn unlock(&mut self) {
-        let Some(config) = &self.config else {
-            self.lock.error = Some("Vault settings are not loaded.".to_owned());
-            return;
+        self.lock.error = None;
+        self.lock.password_hint = None;
+        let whitespace_present = self.lock.password.trim().len() != self.lock.password.len();
+
+        let outcome = {
+            let Some(config) = &self.config else {
+                self.lock.error = Some("Vault settings are not loaded.".to_owned());
+                return;
+            };
+            let keyfile = self.lock.keyfile.as_ref();
+            let raw = config.unlock(self.lock.password.as_bytes(), keyfile, &self.lock.totp_code);
+            match raw {
+                Ok(unlocked) => Ok((unlocked, false)),
+                Err(AuthError::InvalidPasswordOrKeyfile) if whitespace_present => {
+                    let trimmed = self.lock.password.trim();
+                    if trimmed.is_empty() {
+                        Err(AuthError::InvalidPasswordOrKeyfile)
+                    } else {
+                        config
+                            .unlock(trimmed.as_bytes(), keyfile, &self.lock.totp_code)
+                            .map(|unlocked| (unlocked, true))
+                    }
+                }
+                Err(error) => Err(error),
+            }
         };
-        match config.unlock(
-            self.lock.password.as_bytes(),
-            self.lock.keyfile.as_ref(),
-            &self.lock.totp_code,
-        ) {
-            Ok(unlocked) => {
+
+        match outcome {
+            Ok((unlocked, whitespace_ignored)) => {
                 self.master_key = Some(Arc::new(unlocked.into_master_key()));
                 self.lock.clear_credentials();
                 self.lock.error = None;
+                self.lock.password_hint = None;
                 self.lock.notice = None;
                 self.lock_reason = None;
                 self.screen = Screen::Explorer;
                 self.last_refresh = Instant::now();
                 self.refresh_entries();
-                self.status_message =
-                    Some("Vault unlocked. Drop files here to encrypt them.".to_owned());
+                self.status_message = Some(if whitespace_ignored {
+                    "Vault unlocked. Leading/trailing whitespace in the password was ignored."
+                        .to_owned()
+                } else {
+                    "Vault unlocked. Drop files here to encrypt them.".to_owned()
+                });
             }
             Err(error) => {
                 self.lock.error = Some(match error {
@@ -763,6 +872,12 @@ impl CryptoSneakerApp {
                     AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
                     other => other.to_string(),
                 });
+                if whitespace_present {
+                    self.lock.password_hint = Some(
+                        "The password starts or ends with whitespace. The trimmed variant was tried too; remove accidental spaces or check Caps Lock and keyboard layout."
+                            .to_owned(),
+                    );
+                }
             }
         }
     }
@@ -772,8 +887,10 @@ impl CryptoSneakerApp {
         let Some(config) = &self.config else {
             return;
         };
-        if self.lock.new_password != self.lock.confirm_new_password {
-            self.lock.error = Some("New passwords do not match.".to_owned());
+        if let Err(message) =
+            validate_new_password_input(&self.lock.new_password, &self.lock.confirm_new_password)
+        {
+            self.lock.error = Some(message.to_owned());
             return;
         }
         match VaultSetup::reset_with_recovery(
@@ -786,6 +903,9 @@ impl CryptoSneakerApp {
                 self.lock.pending_reset = Some(setup);
                 self.lock.error = None;
                 self.lock.reset_totp_code.zeroize();
+                self.lock.reset_recovery_reveal_until = None;
+                self.lock.reset_recovery_saved = false;
+                self.lock.reset_recovery_notice = None;
             }
             Err(error) => {
                 self.lock.error = Some(match error {
@@ -801,6 +921,11 @@ impl CryptoSneakerApp {
 
     /// Confirms the new authenticator and saves the reset settings.
     pub fn recovery_confirm(&mut self) {
+        if !self.lock.reset_recovery_saved {
+            self.lock.error =
+                Some("Confirm that you saved the new recovery code before continuing.".to_owned());
+            return;
+        }
         let Some(mut setup) = self.lock.pending_reset.take() else {
             return;
         };
@@ -869,6 +994,59 @@ impl Drop for CryptoSneakerApp {
         self.lock.clear_credentials();
         self.setup.reset();
     }
+}
+
+/// Returns `true` for characters that must never be accepted in a password:
+/// control characters and common zero-width / bidirectional formatting marks.
+#[must_use]
+pub fn is_disallowed_password_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Removes control and zero-width characters from a password input field.
+/// Returns `true` when something was removed.
+pub fn sanitize_password_field(value: &mut String) -> bool {
+    let before = value.len();
+    value.retain(|character| !is_disallowed_password_char(character));
+    value.len() != before
+}
+
+/// Returns `true` when the password starts or ends with whitespace.
+#[must_use]
+pub fn has_outer_whitespace(password: &str) -> bool {
+    password.chars().next().is_some_and(char::is_whitespace)
+        || password
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+}
+
+/// Validates a new password and its confirmation for setup and recovery.
+/// Outer whitespace and control/zero-width characters are rejected so an
+/// accidental trailing space can never lock the user out later.
+pub fn validate_new_password_input(password: &str, confirmation: &str) -> Result<(), &'static str> {
+    if password.chars().count() < 12 {
+        return Err("The master password must contain at least 12 characters.");
+    }
+    if password != confirmation {
+        return Err("Passwords do not match.");
+    }
+    if has_outer_whitespace(password) {
+        return Err("The password must not start or end with spaces or other whitespace.");
+    }
+    if password.chars().any(is_disallowed_password_char) {
+        return Err("The password contains control or invisible zero-width characters.");
+    }
+    Ok(())
 }
 
 /// Chooses how a file should be previewed from its authenticated metadata.
@@ -1050,6 +1228,35 @@ mod tests {
             format_timestamp(1_700_000_000 + 86_400),
             "2023-11-15 22:13 UTC"
         );
+    }
+
+    #[test]
+    fn password_input_validation_and_sanitizing() {
+        let good = "correct horse battery";
+        assert!(validate_new_password_input(good, good).is_ok());
+        assert!(validate_new_password_input("short", "short").is_err());
+        assert!(validate_new_password_input("correct horse battery", "other").is_err());
+        assert!(
+            validate_new_password_input("correct horse battery ", "correct horse battery ")
+                .is_err()
+        );
+        assert!(
+            validate_new_password_input(" correct horse battery", " correct horse battery")
+                .is_err()
+        );
+        assert!(validate_new_password_input(
+            "correct horse bat\u{200b}tery",
+            "correct horse bat\u{200b}tery"
+        )
+        .is_err());
+        assert!(has_outer_whitespace("secret "));
+        assert!(has_outer_whitespace(" secret"));
+        assert!(!has_outer_whitespace("two words inside"));
+
+        let mut pasted = "correct horse\r\nbattery\u{200b}".to_owned();
+        assert!(sanitize_password_field(&mut pasted));
+        assert_eq!(pasted, "correct horsebattery");
+        assert!(!sanitize_password_field(&mut pasted));
     }
 
     #[test]
