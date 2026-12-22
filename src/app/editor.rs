@@ -1,0 +1,295 @@
+use super::*;
+
+/// In-memory text editor state for creating or editing a vault text file.
+/// Plaintext lives only in this zeroizing buffer until saved encrypted.
+pub struct TextEditorState {
+    /// Existing `.vault` container path; `None` for a new file.
+    pub disk_path: Option<PathBuf>,
+    /// Existing metadata; `None` for a new file.
+    pub metadata: Option<VaultMetadata>,
+    /// Virtual path input (editable for new files).
+    pub path_input: String,
+    /// Editor text buffer, wiped on drop.
+    pub text: Zeroizing<String>,
+    /// Whether the buffer changed since open/save.
+    pub dirty: bool,
+    /// Last editor error.
+    pub error: Option<String>,
+    /// Last editor status.
+    pub message: Option<String>,
+}
+
+impl TextEditorState {
+    fn new_file() -> Self {
+        Self {
+            disk_path: None,
+            metadata: None,
+            path_input: "note.txt".to_owned(),
+            text: Zeroizing::new(String::new()),
+            dirty: false,
+            error: None,
+            message: None,
+        }
+    }
+}
+
+impl CryptoSneakerApp {
+    /// Opens the internal editor for a new text file.
+    pub fn open_new_editor(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
+        self.viewer = None;
+        self.editor = Some(TextEditorState::new_file());
+    }
+
+    /// Opens a text entry in the internal editor.
+    pub fn open_editor_for_entry(&mut self, index: usize) {
+        if self.daily.read_only() {
+            return;
+        }
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        if entry.metadata.is_directory {
+            self.status_message = Some("Directory entries cannot be edited as text.".to_owned());
+            return;
+        }
+        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
+            self.refresh_entries();
+            self.status_message = Some("This file has expired.".to_owned());
+            return;
+        }
+        let Some(key) = &self.master_key else {
+            return;
+        };
+        let decrypted = match decrypt_file(key, &entry.disk_path) {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                self.status_message = Some(format!("Could not open file for editing: {error}"));
+                return;
+            }
+        };
+        if !looks_like_text(decrypted.plaintext()) {
+            self.status_message = Some(
+                "File is not UTF-8 text (or contains binary control bytes); binary editing is not supported."
+                    .to_owned(),
+            );
+            return;
+        }
+        let text = match std::str::from_utf8(decrypted.plaintext()) {
+            Ok(text) => text.to_owned(),
+            Err(_) => {
+                self.status_message =
+                    Some("File is not valid UTF-8 text; export it to edit externally.".to_owned());
+                return;
+            }
+        };
+        self.viewer = None;
+        self.editor = Some(TextEditorState {
+            disk_path: Some(entry.disk_path),
+            metadata: Some(entry.metadata.clone()),
+            path_input: entry.metadata.relative_path_str().to_owned(),
+            text: Zeroizing::new(text),
+            dirty: false,
+            error: None,
+            message: None,
+        });
+    }
+
+    /// Saves the internal editor buffer directly into an encrypted `.vault`.
+    pub fn save_editor(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
+        self.range_cache.clear();
+        let Some(key) = self.master_key.clone() else {
+            if let Some(editor) = &mut self.editor {
+                editor.error = Some("Vault is locked.".to_owned());
+            }
+            return;
+        };
+        let outcome: Result<(PathBuf, VaultMetadata), String> = {
+            let Some(editor) = self.editor.as_mut() else {
+                return;
+            };
+            editor.error = None;
+            editor.message = None;
+            if let Some(disk_path) = editor.disk_path.clone() {
+                match editor.metadata.clone() {
+                    Some(metadata) => update_text_entry(&key, &disk_path, &metadata, &editor.text)
+                        .map(|metadata| (disk_path, metadata)),
+                    None => Err("Existing file metadata is missing.".to_owned()),
+                }
+            } else {
+                let normalized = match normalize_editor_path(&editor.path_input) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        editor.error = Some(error);
+                        return;
+                    }
+                };
+                let collision = self.entries.iter().any(|entry| {
+                    entry
+                        .metadata
+                        .relative_path_str()
+                        .eq_ignore_ascii_case(&normalized)
+                });
+                if collision {
+                    Err(format!(
+                        "A file or directory named {normalized} already exists."
+                    ))
+                } else {
+                    create_text_entry(&key, &self.vault_dir, &normalized, &editor.text)
+                }
+            }
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        match outcome {
+            Ok((disk_path, metadata)) => {
+                editor.disk_path = Some(disk_path);
+                editor.path_input = metadata.relative_path_str().to_owned();
+                editor.metadata = Some(metadata);
+                editor.dirty = false;
+                editor.error = None;
+                editor.message = Some(
+                    "Saved directly into the encrypted vault (AEAD and SHA-256 verified)."
+                        .to_owned(),
+                );
+                let message = editor.message.clone();
+                self.status_message = message;
+                self.refresh_entries();
+            }
+            Err(error) => editor.error = Some(error),
+        }
+    }
+
+    /// Closes the internal text editor and wipes its plaintext buffer.
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+    }
+}
+
+fn normalize_editor_path(input: &str) -> Result<String, String> {
+    let replaced = input.replace('\\', "/");
+    let trimmed = replaced.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a virtual path such as note.txt or Docs/note.md.".to_owned());
+    }
+    let mut components = Vec::new();
+    for component in trimmed.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err("Path contains an empty, '.' or '..' component.".to_owned());
+        }
+        components.push(component);
+    }
+    Ok(components.join("/"))
+}
+
+fn create_text_entry(
+    key: &MasterKey,
+    vault_dir: &Path,
+    relative_path: &str,
+    text: &str,
+) -> Result<(PathBuf, VaultMetadata), String> {
+    let leaf = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let created_at = unix_timestamp_now().map_err(|error| error.to_string())?;
+    let base = VaultMetadata::new(leaf, text.len() as u64, created_at, "text/plain")
+        .map_err(|error| error.to_string())?;
+    let metadata = if relative_path.contains('/') {
+        base.with_relative_path(relative_path)
+            .map_err(|error| error.to_string())?
+    } else {
+        base
+    };
+    let container =
+        encrypt_bytes_with_options(key, text.as_bytes(), &metadata, EncryptOptions::default())
+            .map_err(|error| error.to_string())?;
+    let destination = unique_vault_path(vault_dir).map_err(|error| error.to_string())?;
+    crate::versions::write(&destination, key, &container).map_err(|error| error.to_string())?;
+    Ok((destination, metadata))
+}
+
+fn update_text_entry(
+    key: &MasterKey,
+    disk_path: &Path,
+    metadata: &VaultMetadata,
+    text: &str,
+) -> Result<VaultMetadata, String> {
+    let mut updated = metadata.clone();
+    if updated.is_directory {
+        return Err("Directory markers cannot be edited as text.".to_owned());
+    }
+    updated.original_size = text.len() as u64;
+    updated.validate().map_err(|error| error.to_string())?;
+    let container =
+        encrypt_bytes_with_options(key, text.as_bytes(), &updated, EncryptOptions::default())
+            .map_err(|error| error.to_string())?;
+    crate::versions::write(disk_path, key, &container).map_err(|error| error.to_string())?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_backend_creates_and_updates_encrypted_text_files() {
+        assert_eq!(
+            normalize_editor_path("\\Docs\\note.md").unwrap(),
+            "Docs/note.md"
+        );
+        assert_eq!(normalize_editor_path("/note.txt/").unwrap(), "note.txt");
+        for invalid in ["", "/", "Docs/../x", "Docs//x"] {
+            assert!(normalize_editor_path(invalid).is_err());
+        }
+
+        let unique = format!(
+            "cryptosneaker-editor-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&base).unwrap();
+        let key = MasterKey::from_bytes([0x7c; 32]);
+        let (disk_path, metadata) =
+            create_text_entry(&key, &base, "Docs/note.md", "hello editor").unwrap();
+        assert!(disk_path.is_file());
+        assert_eq!(metadata.relative_path_str(), "Docs/note.md");
+        assert_eq!(metadata.original_size, 12);
+        assert_eq!(metadata.mime_type, "text/plain");
+        assert_eq!(read_metadata_from_file(&key, &disk_path).unwrap(), metadata);
+        let decrypted = decrypt_file(&key, &disk_path).unwrap();
+        assert_eq!(decrypted.plaintext(), b"hello editor");
+
+        let updated = update_text_entry(&key, &disk_path, &metadata, "changed text").unwrap();
+        assert_eq!(crate::versions::list(&disk_path, &key).unwrap().len(), 1);
+        assert_eq!(updated.original_size, 12);
+        assert_eq!(updated.relative_path_str(), "Docs/note.md");
+        assert_eq!(read_metadata_from_file(&key, &disk_path).unwrap(), updated);
+        assert_eq!(
+            decrypt_file(&key, &disk_path).unwrap().plaintext(),
+            b"changed text"
+        );
+        assert!(fs::read_dir(&base).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cryptosneaker-")));
+
+        // Only UTF-8-valid text is accepted by the editor loader path.
+        let binary_path = base.join("bin.vault");
+        let bin_meta = VaultMetadata::new("bin.bin", 2, 1, "application/octet-stream").unwrap();
+        let container =
+            encrypt_bytes_with_options(&key, &[0xff, 0xfe], &bin_meta, EncryptOptions::default())
+                .unwrap();
+        crate::vault_format::write_atomic_file(&binary_path, &container).unwrap();
+        let binary = decrypt_file(&key, &binary_path).unwrap();
+        assert!(std::str::from_utf8(binary.plaintext()).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+}

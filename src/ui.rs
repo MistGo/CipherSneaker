@@ -65,6 +65,8 @@ impl eframe::App for CryptoSneakerApp {
             .show(ui, |ui| {
                 if let Some(job) = &self.job {
                     job.panel(ui);
+                } else if self.recovery.open {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.crash_panel(ui));
                 } else if self.backups.open {
                     egui::ScrollArea::vertical().show(ui, |ui| self.backup_panel(ui));
                 } else if self.editor.is_some() {
@@ -72,6 +74,15 @@ impl eframe::App for CryptoSneakerApp {
                 } else if self.viewer.is_some() {
                     self.viewer_panel(ui);
                 } else {
+                    if self.screen == Screen::Explorer
+                        && self.mount.is_none()
+                        && !self.doctor.open
+                        && !self.daily.busy()
+                        && ui.button("Crash Recovery").clicked()
+                    {
+                        self.scan_recovery(true);
+                        return;
+                    }
                     if self.mount.is_none()
                         && !self.doctor.open
                         && !self.daily.busy()
@@ -410,8 +421,11 @@ impl CryptoSneakerApp {
     }
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
-        let mut save = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        let alert = self.security.screenshot_alert().is_some();
+        let mut save =
+            !alert && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         let mut close = false;
+        let mut show_again = false;
         if let Some(editor) = self.editor.as_mut() {
             let is_new = editor.disk_path.is_none();
             ui.horizontal(|ui| {
@@ -424,52 +438,71 @@ impl CryptoSneakerApp {
                     if ui.button("Close (discard unsaved)").clicked() {
                         close = true;
                     }
-                    if ui
-                        .button(RichText::new("Save encrypted").strong())
-                        .clicked()
+                    if !alert
+                        && ui
+                            .button(RichText::new("Save encrypted").strong())
+                            .clicked()
                     {
                         save = true;
                     }
                 });
             });
-            if is_new {
-                ui.horizontal(|ui| {
-                    ui.label("Virtual path:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut editor.path_input)
-                            .hint_text("note.txt or Docs/note.md")
-                            .desired_width(360.0),
-                    );
-                });
+            if alert {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(127, 29, 29))
+                    .corner_radius(8.0)
+                    .inner_margin(24.0)
+                    .show(ui, |ui| {
+                        ui.heading("Content hidden");
+                        ui.label("A screenshot attempt or clipboard image was detected.");
+                        ui.add_space(8.0);
+                        if ui.button(RichText::new("Show again").strong()).clicked() {
+                            show_again = true;
+                        }
+                    });
             } else {
-                ui.label(format!("Editing: {}", editor.path_input));
-            }
-            ui.label(
-                "Plaintext stays in memory. Saving encrypts directly into a .vault container; no plaintext file is created. Copy/paste uses the Windows clipboard.",
-            );
-            ui.separator();
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut *editor.text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(24)
-                    .hint_text("Write text here..."),
-            );
-            if response.changed() {
-                editor.dirty = true;
-            }
-            if let Some(error) = &editor.error {
-                ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
-            }
-            if let Some(message) = &editor.message {
-                ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
-            }
-            if editor.dirty {
+                if is_new {
+                    ui.horizontal(|ui| {
+                        ui.label("Virtual path:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.path_input)
+                                .hint_text("note.txt or Docs/note.md")
+                                .desired_width(360.0),
+                        );
+                    });
+                } else {
+                    ui.label(format!("Editing: {}", editor.path_input));
+                }
                 ui.label(
-                    RichText::new("Unsaved changes (closing or locking discards them).")
-                        .color(Color32::from_rgb(251, 191, 36)),
+                    "Plaintext stays in memory. Saving encrypts directly into a .vault container; no plaintext file is created. Copy/paste uses the Windows clipboard.",
                 );
+                ui.separator();
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut *editor.text)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24)
+                        .hint_text("Write text here..."),
+                );
+                if response.changed() {
+                    editor.dirty = true;
+                }
+                if let Some(error) = &editor.error {
+                    ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+                }
+                if let Some(message) = &editor.message {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
+                }
+                if editor.dirty {
+                    ui.label(
+                        RichText::new("Unsaved changes (closing or locking discards them).")
+                            .color(Color32::from_rgb(251, 191, 36)),
+                    );
+                }
             }
+        }
+        if show_again {
+            self.show_again();
         }
         if save {
             self.save_editor();
@@ -1501,9 +1534,9 @@ impl CryptoSneakerApp {
                         .iter()
                         .any(|entry| entry.disk_path == pending && entry.metadata.is_directory);
                     if is_directory {
-                        ui.label("Delete this directory and all files inside it permanently? CryptoSneaker overwrites each container with zeros before unlinking (best effort on SSDs).");
+                        ui.label("Delete this directory, its contents and their version histories permanently? CryptoSneaker overwrites each container with zeros before unlinking (best effort on SSDs).");
                     } else {
-                        ui.label("Delete this file permanently? CryptoSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
+                        ui.label("Delete this file and its version history permanently? CryptoSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
                     }
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new("Overwrite and delete").strong()).clicked() {
@@ -1518,6 +1551,7 @@ impl CryptoSneakerApp {
 
         if let Some(action) = action {
             match action {
+                ExplorerAction::History(index) => self.history_for(index),
                 ExplorerAction::Favorite(path) => self.toggle_favorite(path),
                 ExplorerAction::Open(index) => self.open_entry(index, ui.ctx()),
                 ExplorerAction::Export(index) => self.export_entry(index),
@@ -1585,6 +1619,7 @@ enum TotpAction {
 }
 
 enum ExplorerAction {
+    History(usize),
     Favorite(String),
     Open(usize),
     Export(usize),
@@ -1605,6 +1640,16 @@ struct FileTreeNode {
     entry_index: Option<usize>,
     is_directory: bool,
     children: BTreeMap<String, FileTreeNode>,
+}
+
+impl FileTreeNode {
+    fn ordered(&self) -> impl Iterator<Item = &Self> {
+        let children = self.children.values();
+        children
+            .clone()
+            .filter(|n| n.is_directory)
+            .chain(children.filter(|n| !n.is_directory))
+    }
 }
 
 fn build_file_tree(entries: &[VaultEntry], daily: &Daily) -> FileTreeNode {
@@ -1652,7 +1697,7 @@ fn draw_file_tree(
     action: &mut Option<ExplorerAction>,
     daily: &Daily,
 ) {
-    for child in node.children.values() {
+    for child in node.ordered() {
         let star = |ui: &mut egui::Ui, action: &mut Option<ExplorerAction>| {
             if !daily.read_only()
                 && ui
@@ -1689,10 +1734,13 @@ fn draw_file_tree(
                 });
         } else if let Some(index) = child.entry_index {
             if let Some(entry) = entries.get(index) {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     star(ui, action);
                     ui.label(&child.name);
                     ui.label(RichText::new(format_size(entry.metadata.original_size)).weak());
+                    if ui.button("History").clicked() {
+                        *action = Some(ExplorerAction::History(index));
+                    }
                     if !daily.read_only() && ui.button("Edit").clicked() {
                         *action = Some(ExplorerAction::Edit(index));
                     }
@@ -1737,4 +1785,27 @@ fn draw_qr(ui: &mut egui::Ui, qr: &crate::auth::QrMatrix, size: f32, id: &str) {
             egui::StrokeKind::Inside,
         );
     });
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    #[test]
+    fn folders_before_files_in_name_order() {
+        let mut tree = FileTreeNode::default();
+        for (name, is_directory) in [("a", false), ("z", true), ("b", true), ("c", false)] {
+            tree.children.insert(
+                name.into(),
+                FileTreeNode {
+                    name: name.into(),
+                    is_directory,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            tree.ordered().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["b", "z", "a", "c"]
+        );
+    }
 }

@@ -13,6 +13,8 @@
 //! * [`integrity`] — executable self-hash trailer verification.
 //! * [`mount`] — Work Session Mount Drive: block-backed virtual filesystem,
 //!   debounced writes, vault directory lock and native WinFsp adapter.
+//! * [`storage`] — transactions, encrypted backups, vault health checks and
+//!   verified source tracking.
 //! * `win_security` (Windows only) — capture protection, threat monitoring,
 //!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
 //!   detection.
@@ -24,12 +26,15 @@
 pub mod app;
 pub mod auth;
 pub mod crypto;
-pub mod doctor;
 pub mod integrity;
 pub mod mount;
+pub mod storage;
 #[cfg(windows)]
 pub mod ui;
 pub mod vault_format;
+mod versions;
+
+pub use storage::health as doctor;
 
 #[cfg(windows)]
 pub mod win_security;

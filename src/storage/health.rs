@@ -1,8 +1,9 @@
 //! Read-only vault inspection. An encrypted comparison baseline is written
 //! only by an explicit user action after a full scan.
+use super::transactions as transaction;
 use crate::{
     crypto::MasterKey,
-    mount::{transaction, MountError},
+    mount::MountError,
     vault_format::{self as vf, VaultError, VaultMetadata},
 };
 use serde::{Deserialize, Serialize};
@@ -106,7 +107,7 @@ impl Report {
     }
 
     pub fn save(&self, root: &Path, key: &MasterKey) -> Result<(), MountError> {
-        if !self.can_save() || transaction::pending(root)? {
+        if !self.can_save() || transaction::pending(root)? || crate::versions::pending(root)? {
             return Err(MountError::InvalidOptions);
         }
         let plain = Zeroizing::new(serde_json::to_vec(&self.inventory).map_err(io::Error::other)?);
@@ -177,6 +178,24 @@ pub(crate) fn scan(
             container_bytes: None,
         },
     };
+    match crate::versions::scan(root, key) {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                report.invalid += 1;
+            }
+            for row in rows {
+                report
+                    .issues
+                    .push(format!("Document save • {:?} • {}", row.status, row.path));
+            }
+        }
+        Err(e) => {
+            report.invalid += 1;
+            report
+                .issues
+                .push(format!("Cannot inspect save journal: {e}"));
+        }
+    }
     if transaction::pending(root)? {
         report.invalid += 1;
         report.issues.push(match transaction::plan(root, key) {

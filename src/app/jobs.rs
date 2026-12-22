@@ -1,36 +1,13 @@
 //! One cancellable job per unlocked session. The UI polls for finished workers.
 use super::*;
-use crate::vault_format::{create_temp_file_near, decrypt_stream};
+use crate::storage::Progress;
+use crate::vault_format::decrypt_stream;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
-#[derive(Default)]
-pub(super) struct Progress {
-    cancel: AtomicBool,
-    cleanup_failed: AtomicBool,
-    done: AtomicU64,
-    total: u64,
-}
-
-impl Progress {
-    pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-    pub(super) fn check(&self) -> Result<(), String> {
-        if self.cancel.load(Ordering::Acquire) {
-            Err("Operation cancelled.".into())
-        } else {
-            Ok(())
-        }
-    }
-    pub(super) fn advance(&self, len: usize) {
-        self.done.fetch_add(len as u64, Ordering::Relaxed);
-    }
-}
-
 pub(super) enum Output {
-    Preview(super::daily::Preview),
+    Preview(super::import::Preview),
     Message(String),
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
     Image(VaultMetadata, egui::ColorImage),
@@ -104,10 +81,7 @@ impl CryptoSneakerApp {
         if self.job.is_some() {
             return;
         }
-        let progress = Arc::new(Progress {
-            total,
-            ..Default::default()
-        });
+        let progress = Arc::new(Progress::new(total));
         let worker_progress = progress.clone();
         match std::thread::Builder::new()
             .name("vault-operation".into())
@@ -220,7 +194,7 @@ impl CryptoSneakerApp {
     }
 }
 
-fn stream(
+pub(super) fn stream(
     key: &MasterKey,
     entry: &VaultEntry,
     out: &mut impl Write,
@@ -273,178 +247,11 @@ pub(super) fn preview(
     Ok(output)
 }
 
-fn check_space(parent: &Path, bytes: u64) -> Result<(), String> {
-    let available = doctor_ui::Space::query(parent)
-        .map_err(|e| format!("Cannot check destination space: {e}"))?
-        .available;
-    if available < bytes {
-        return Err(format!(
-            "Insufficient space. Need {}, available {}.",
-            format_size(bytes),
-            format_size(available)
-        ));
-    }
-    Ok(())
-}
-
-fn check_expiry(entry: &VaultEntry) -> Result<(), String> {
-    if entry
-        .metadata
-        .is_expired(unix_timestamp_now().map_err(|e| e.to_string())?)
-    {
-        return Err("Entry expired during export.".into());
-    }
-    Ok(())
-}
-
-pub(super) fn export_file(
-    key: &MasterKey,
-    entry: &VaultEntry,
-    target: &Path,
-    progress: &Progress,
-) -> Result<(), String> {
-    progress.check()?;
-    let parent = target.parent().ok_or("Missing destination folder")?;
-    check_space(parent, entry.metadata.original_size)?;
-    if target.try_exists().map_err(|e| e.to_string())?
-        && target.canonicalize().map_err(|e| e.to_string())?
-            == entry.disk_path.canonicalize().map_err(|e| e.to_string())?
-    {
-        return Err("Cannot overwrite the source container.".into());
-    }
-    let (path, mut file) = create_temp_file_near(target).map_err(|e| e.to_string())?;
-    let result = (|| {
-        stream(key, entry, &mut file, progress)?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
-        check_expiry(entry)?;
-        progress.check()?;
-        fs::rename(&path, target).map_err(|e| e.to_string())
-    })();
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_file(&path) {
-            progress.cleanup_failed.store(true, Ordering::Release);
-            return Err(format!(
-                "{error}. Temporary plaintext remains at {} ({cleanup})",
-                path.display()
-            ));
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-pub(super) struct ExportStats {
-    pub files: usize,
-    pub directories: usize,
-    pub skipped_expired: usize,
-}
-
-pub(super) fn export_directory_entries(
-    key: &MasterKey,
-    entries: &[VaultEntry],
-    root: &str,
-    parent: &Path,
-    progress: &Progress,
-) -> Result<ExportStats, String> {
-    progress.check()?;
-    let now = unix_timestamp_now().map_err(|e| e.to_string())?;
-    let root = Path::new(root);
-    let expired: Vec<_> = entries
-        .iter()
-        .filter(|e| e.metadata.is_directory && e.metadata.is_expired(now))
-        .map(|e| Path::new(e.metadata.relative_path_str()))
-        .collect();
-    let mut stats = ExportStats::default();
-    let mut selected = Vec::new();
-    let mut total = 0u64;
-    for entry in entries {
-        let path = Path::new(entry.metadata.relative_path_str());
-        let Ok(suffix) = path.strip_prefix(root) else {
-            continue;
-        };
-        if entry.metadata.is_expired(now) || expired.iter().any(|e| path.starts_with(e)) {
-            stats.skipped_expired += 1;
-            continue;
-        }
-        total = total
-            .checked_add(entry.metadata.original_size)
-            .ok_or("Export too large")?;
-        selected.push((entry, suffix));
-    }
-    if !selected
-        .iter()
-        .any(|(e, s)| s.as_os_str().is_empty() && e.metadata.is_directory)
-    {
-        return Err("Directory missing or expired.".into());
-    }
-    check_space(parent, total)?;
-    // Stage from the first missing path component. This also keeps missing
-    // ancestors out of the destination if a nested export fails.
-    let mut target = parent.to_path_buf();
-    let mut remaining = root.components();
-    loop {
-        let Some(std::path::Component::Normal(component)) = remaining.next() else {
-            return Err("Destination folder already exists. Choose another location.".into());
-        };
-        target.push(component);
-        match fs::symlink_metadata(&target) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            Ok(meta) if verified::plain_directory(&meta) => {}
-            Ok(_) => return Err("Destination contains a file or reparse point.".into()),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let stage_parent = target.parent().ok_or("Missing destination parent")?;
-    let mut random = [0u8; 16];
-    crypto::fill_random(&mut random).map_err(|e| e.to_string())?;
-    let stage = stage_parent.join(format!(
-        ".cryptosneaker-export-{:032x}.tmp",
-        u128::from_le_bytes(random)
-    ));
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
-    let staged_root = stage.join(remaining.as_path());
-    let result = (|| {
-        for (entry, suffix) in &selected {
-            progress.check()?;
-            let path = staged_root.join(suffix);
-            if entry.metadata.is_directory {
-                stream(key, entry, &mut io::sink(), progress)?;
-                fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-                stats.directories += 1;
-            } else {
-                fs::create_dir_all(path.parent().ok_or("Missing parent")?)
-                    .map_err(|e| e.to_string())?;
-                let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
-                stream(key, entry, &mut file, progress)?;
-                file.sync_all().map_err(|e| e.to_string())?;
-                stats.files += 1;
-            }
-        }
-        for (entry, _) in &selected {
-            check_expiry(entry)?;
-        }
-        progress.check()?;
-        fs::rename(&stage, &target).map_err(|e| e.to_string())
-    })();
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_dir_all(&stage) {
-            progress.cleanup_failed.store(true, Ordering::Release);
-            return Err(format!(
-                "{error}. Temporary plaintext remains at {} ({cleanup})",
-                stage.display()
-            ));
-        }
-        return Err(error);
-    }
-    Ok(stats)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vault_format::{encrypt_bytes, BLOCK_PLAIN_SIZE};
+    use std::sync::atomic::AtomicU64;
     struct Fixture {
         dir: PathBuf,
         key: MasterKey,
@@ -476,94 +283,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stream_verifies_before_replacing_and_cleans_up_late_failure() {
-        let f = Fixture::new();
-        let data = vec![43; BLOCK_PLAIN_SIZE * 4 + 7];
-        let entry = f.entry(
-            VaultMetadata::new("source", data.len() as u64, 1, "text/plain").unwrap(),
-            &data,
-        );
-        let target = f.dir.join("result");
-        fs::write(&target, b"previous").unwrap();
-        let original = fs::read(&entry.disk_path).unwrap();
-        fs::write(&entry.disk_path, &original[..original.len() - 1]).unwrap();
-        let progress = Progress::default();
-        assert!(export_file(&f.key, &entry, &target, &progress).is_err());
-        assert_eq!(progress.done.load(Ordering::Relaxed), data.len() as u64);
-        assert_eq!(fs::read(&target).unwrap(), b"previous");
-        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 2);
-        fs::write(&entry.disk_path, original).unwrap();
-        export_file(&f.key, &entry, &target, &Progress::default()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), data);
-        assert!(check_space(&f.dir, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn failed_tree_is_not_published_and_existing_tree_is_preserved() {
-        let f = Fixture::new();
-        let folder = f.entry(VaultMetadata::directory("Parent/Docs", 1).unwrap(), &[]);
-        let make = |name: &str| {
-            f.entry(
-                VaultMetadata::new(name, 3, 1, "text/plain")
-                    .unwrap()
-                    .with_relative_path(format!("Parent/Docs/{name}"))
-                    .unwrap(),
-                b"abc",
-            )
-        };
-        let entries = [folder, make("first"), make("last")];
-        let last = &entries[2].disk_path;
-        let original = fs::read(last).unwrap();
-        fs::write(last, &original[..original.len() - 1]).unwrap();
-        let run = || {
-            export_directory_entries(
-                &f.key,
-                &entries,
-                "Parent/Docs",
-                &f.dir,
-                &Progress::default(),
-            )
-        };
-        assert!(run().is_err());
-        assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 3);
-        fs::write(last, original).unwrap();
-        assert_eq!(run().unwrap().files, 2);
-        let path = f.dir.join("Parent/Docs/first");
-        assert_eq!(fs::read(&path).unwrap(), b"abc");
-        fs::write(&path, b"keep").unwrap();
-        assert!(run().is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn cancellation_stops_at_block_boundary() {
-        struct Cancel<'a>(&'a Progress);
-        impl Write for Cancel<'_> {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.cancel.store(true, Ordering::Release);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let f = Fixture::new();
-        let data = vec![9; BLOCK_PLAIN_SIZE * 3];
-        let entry = f.entry(
-            VaultMetadata::new("data", data.len() as u64, 1, "text/plain").unwrap(),
-            &data,
-        );
-        let progress = Progress::default();
-        assert!(stream(&f.key, &entry, &mut Cancel(&progress), &progress).is_err());
-        assert_eq!(
-            progress.done.load(Ordering::Relaxed),
-            BLOCK_PLAIN_SIZE as u64
-        );
-        let target = f.dir.join("cancelled");
-        assert!(export_file(&f.key, &entry, &target, &progress).is_err());
-        assert!(!target.exists());
-    }
     #[test]
     fn previews_decode_authenticated_image_and_pdf_in_workers() {
         let f = Fixture::new();

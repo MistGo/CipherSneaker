@@ -1103,3 +1103,31 @@ fn native_read_only_drive_when_winfsp_available() {
     assert_eq!(fs::read(&path).unwrap(), b"original");
     mounted.normal_unmount().unwrap();
 }
+
+#[test]
+fn drive_history_survives_directory_moves_and_atomic_replacement() {
+    let dir = TestDir::new("versions");
+    let fs = open_vault(&dir);
+    let folder = fs.create("Z", true).unwrap();
+    let id = fs.create("Z/file", false).unwrap();
+    let tmp = fs.create("a", false).unwrap();
+    assert_eq!(fs.list_dir(fs.root_id()).unwrap()[0].name, "Z");
+    fs.write(id, Some(0), b"one", false).unwrap();
+    fs.flush_all().unwrap();
+    fs.write(id, Some(0), b"two", false).unwrap();
+    fs.flush_all().unwrap();
+    fs.rename(folder, "Moved", false).unwrap();
+    fs.write(tmp, Some(0), b"three", false).unwrap();
+    fs.rename(tmp, "Moved/file", true).unwrap();
+    let target = fs.lock_state().unwrap().nodes[&tmp]
+        .disk_path
+        .clone()
+        .unwrap();
+    drop(fs);
+    let history = crate::versions::list(&target, &master_key()).unwrap();
+    assert_eq!(history.len(), 2);
+    crate::versions::restore(&target, &master_key(), &history[1]).unwrap();
+    let value = decrypt_file(&master_key(), &target).unwrap();
+    assert_eq!(value.metadata().relative_path_str(), "Moved/file");
+    assert_eq!(value.plaintext(), b"one");
+}

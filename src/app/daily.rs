@@ -1,20 +1,20 @@
 use super::{
-    backup, format_size, format_timestamp, jobs, unix_timestamp_now, validate_new_password_input,
-    verified, win_security, CryptoSneakerApp,
+    format_size, format_timestamp, import::Preview, unix_timestamp_now,
+    validate_new_password_input, win_security, CryptoSneakerApp,
 };
+use crate::storage::backup;
 use crate::{auth::Keyfile, crypto::MasterKey};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) const FILE: &str = ".cryptosneaker-notes";
-pub(super) const LABEL: &[u8] = b"CryptoSneaker/notebook/v1";
+pub(crate) const FILE: &str = ".cryptosneaker-notes";
+pub(crate) const LABEL: &[u8] = b"CryptoSneaker/notebook/v1";
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(crate) enum Mode {
     #[default]
@@ -48,11 +48,11 @@ impl Note {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(super) struct Book {
+pub(crate) struct Book {
     pub(crate) favorites: BTreeSet<String>,
     notes: Vec<Note>,
 }
-pub(super) fn read_book(path: &Path, key: &MasterKey) -> Result<Book, String> {
+pub(crate) fn read_book(path: &Path, key: &MasterKey) -> Result<Book, String> {
     backup::unseal(&backup::bounded(path, 64 * 1024 * 1024)?, key, LABEL)
 }
 
@@ -100,89 +100,7 @@ impl Daily {
     }
 }
 
-pub(super) struct Preview {
-    paths: Vec<PathBuf>,
-    files: usize,
-    bytes: u64,
-    conflicts: Vec<String>,
-}
-
-fn scan(
-    paths: Vec<PathBuf>,
-    vault: &Path,
-    mut names: BTreeSet<String>,
-    progress: &jobs::Progress,
-) -> Result<Preview, String> {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    let mut stack = vec![];
-    for path in &paths {
-        verified::check_location(path, vault).map_err(|e| e.to_string())?;
-        stack.push((path.clone(), String::new()));
-    }
-    let mut result = Preview {
-        paths,
-        files: 0,
-        bytes: 0,
-        conflicts: vec![],
-    };
-    while let Some((path, parent)) = stack.pop() {
-        progress.check()?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("Invalid filename")?;
-        let relative = format!("{parent}{name}");
-        let lower = relative.to_lowercase();
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err("Links cannot be imported.".into());
-        }
-        let prefix = format!("{lower}/");
-        if !names.insert(lower)
-            || names
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|s| s.starts_with(&prefix))
-        {
-            result.conflicts.push(relative.clone());
-        }
-        if meta.is_file() {
-            result.files += 1;
-            result.bytes = result.bytes.saturating_add(meta.len());
-        } else if verified::plain_directory(&meta) {
-            for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
-                stack.push((
-                    entry.map_err(|e| e.to_string())?.path(),
-                    format!("{relative}/"),
-                ));
-            }
-        } else {
-            return Err("Unsupported import source.".into());
-        }
-    }
-    Ok(result)
-}
-
 impl CryptoSneakerApp {
-    pub(super) fn preview_import(&mut self, paths: Vec<PathBuf>) {
-        if self.daily.busy()
-            || self.viewer.is_some()
-            || self.editor.is_some()
-            || self.daily.read_only()
-        {
-            return;
-        }
-        let names = self
-            .entries
-            .iter()
-            .map(|e| e.metadata.relative_path_str().to_lowercase())
-            .collect();
-        let root = self.vault_dir.clone();
-        self.begin_job("Import preview", 0, move |progress| {
-            scan(paths, &root, names, progress).map(jobs::Output::Preview)
-        });
-    }
     pub(super) fn load_daily(&mut self) {
         let Some(key) = self.master_key.as_ref() else {
             return;
@@ -559,6 +477,7 @@ impl CryptoSneakerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn search_pinned_folder_and_versions() {
         let mut d = Daily {
@@ -592,28 +511,5 @@ mod tests {
         assert_eq!(loaded.notes[0].history.len(), 10);
         assert_eq!(loaded.favorites, d.book.favorites);
         fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn preview_counts_nested_files_and_collisions() {
-        let base = std::env::temp_dir().join(format!("cs-preview-{}", std::process::id()));
-        fs::create_dir(&base).unwrap();
-        let root = base.join("vault");
-        let src = base.join("Docs");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir_all(src.join("inner")).unwrap();
-        fs::write(src.join("a"), b"abc").unwrap();
-        fs::write(src.join("inner/b"), b"de").unwrap();
-        let result = scan(
-            vec![src],
-            &root,
-            BTreeSet::from(["docs/a".into()]),
-            &jobs::Progress::default(),
-        )
-        .unwrap();
-        assert_eq!((result.files, result.bytes), (2, 5));
-        assert!(result.conflicts.contains(&"Docs/a".to_string()));
-        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
-        fs::remove_dir_all(base).unwrap();
     }
 }

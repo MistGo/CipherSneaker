@@ -17,9 +17,9 @@ browser engine, WebView2 or Chromium.
 | Stage | Content | Status |
 |---|---|---|
 | 1 | Repository setup, `Cargo.toml`, `.gitignore` | Done |
-| 2 | `src/crypto.rs`, block-based `src/vault_format.rs` | Done |
-| 3 | `src/auth.rs` (envelope keys, optional TOTP, recovery, attempt throttling) and `src/win_security.rs` | Done |
-| 4 | `src/app.rs`, `src/ui.rs`, `src/main.rs`, Secure Viewer | Done (MVP) |
+| 2 | `src/crypto.rs`, block-based `src/vault_format/` | Done |
+| 3 | `src/auth/` (envelope keys, optional TOTP, recovery, attempt throttling) and `src/win_security.rs` | Done |
+| 4 | `src/app/`, `src/ui.rs`, `src/main.rs`, Secure Viewer | Done (MVP) |
 | 5 | `src/mount/` - native WinFsp Mount Drive, block-backed VFS, 300 ms debounce, vault lock | Done (requires WinFsp 2.x installed; real-drive tests pass) |
 
 ## How the vault protects files
@@ -88,16 +88,17 @@ cryptographic settings.
 
 - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` hides the CryptoSneaker
   window from software screenshots and screen recording.
-- A background monitor polls every 1.5 seconds. It checks `PrintScreen`, the
-  clipboard for image formats (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, `PNG`) and
-  running processes split into categories:
+- A background monitor checks `PrintScreen` and the clipboard for image formats
+  (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, `PNG`) every 100 ms, and scans running
+  processes every 1.5 seconds, split into categories:
   - **dangerous** — dedicated capture/recording tools, reported whenever
     running;
   - **medium** — built-in Windows capture components, reported only when they
     own a visible, non-cloaked top-level window;
   - **harmless** — everything else.
-  On a detected screenshot attempt the monitor tries to clear the detected image if unchanged and the UI hides
-  open content until **Show again**.
+  Events wake the UI immediately. On a detected screenshot attempt the monitor
+  tries to clear the detected image if unchanged and the UI hides open content
+  (Secure Viewer and internal Text Editor) until **Show again**.
 - `CryptProtectMemory` / `CryptUnprotectMemory` and `LockedBuffer`
   (`VirtualLock`) helpers are available for hardening buffers.
 - `SetProcessMitigationPolicy` is available as an explicit hardening helper; it
@@ -168,11 +169,41 @@ prefix (70) | encrypted header | block 0 | block 1 | ... | encrypted footer | fo
 ├── src/
 │   ├── lib.rs             # library root
 │   ├── crypto.rs          # Argon2id, HKDF, XChaCha20-Poly1305, keys
-│   ├── vault_format.rs    # block container, range reads, file helpers, secure delete
-│   ├── auth.rs            # wrapped keys, optional TOTP, recovery, throttling
+│   ├── vault_format/      # block container, range reads, file helpers, secure delete
+│   │   ├── mod.rs         # shared types, metadata validation, file helpers
+│   │   ├── header.rs      # prefix, header sealing/opening, AAD and nonces
+│   │   ├── block.rs       # block record encode/read and compression
+│   │   ├── footer.rs      # offset table footer encode/read
+│   │   ├── reader.rs      # streaming, random-access and in-memory decryption
+│   │   ├── writer.rs      # streaming and atomic file encryption
+│   │   ├── verification.rs # structure inspection and metadata reads
+│   │   └── range_cache.rs # session-local authenticated offset cache
+│   ├── auth/              # wrapped keys, optional TOTP, recovery, throttling
+│   │   ├── mod.rs         # public facade, errors, constants, atomic writes
+│   │   ├── config.rs      # VaultConfig, VaultSetup, TOTP enrollment
+│   │   ├── password.rs    # Keyfile, RecoveryCode, KEK derivation and sealing
+│   │   ├── totp.rs        # TOTP codes, provisioning URI and QR matrix
+│   │   └── throttle.rs    # persistent failed-attempt state
+│   ├── storage/           # storage services
+│   │   ├── mod.rs         # shared Progress and Space helpers
+│   │   ├── transactions.rs # move journal and recovery plan
+│   │   ├── backup.rs      # encrypted backup generations and test recovery
+│   │   ├── health.rs      # read-only vault inspection and inventory
+│   │   └── verified.rs    # verified source identity and disposal
+│   ├── versions.rs        # document history and crash-recovery journal
 │   ├── win_security.rs    # capture protection, monitor, DPAPI, VirtualLock, idle helpers
 │   ├── integrity.rs       # startup SHA-256 self-check via appended trailer
-│   ├── app.rs             # application state and workflows
+│   ├── app/               # application state and workflows
+│   │   ├── mod.rs         # app state, explorer actions, Secure Viewer
+│   │   ├── session.rs     # unlock, lock, setup, TOTP, recovery, refresh
+│   │   ├── import.rs      # recursive import, preview and verified source deletion
+│   │   ├── export.rs      # streaming export jobs
+│   │   ├── editor.rs      # internal text editor backend
+│   │   ├── recovery.rs    # Crash Recovery and document history panel
+│   │   ├── backup.rs      # Backup & Restore panel
+│   │   ├── daily.rs       # Secure Notes, favorites, read-only/access UI
+│   │   ├── doctor_ui.rs   # Vault Doctor panel
+│   │   └── jobs.rs        # background job runner and document preview
 │   ├── ui.rs              # egui interface and Secure Viewer
 │   ├── main.rs            # eframe entry point
 │   └── mount/
@@ -231,7 +262,8 @@ passed as the first command-line argument). It contains:
   slow. Saving encrypts straight into a `.vault` container (temp file +
   `sync_all` + atomic rename); plaintext never touches disk. The editor buffer
   is zeroized on close/lock. Closing or locking discards unsaved changes;
-  copy/paste uses the Windows clipboard.
+  copy/paste uses the Windows clipboard. A screenshot alarm hides the editor
+  text until **Show again** without discarding the buffer.
 - **Mount Drive (Work Session)** - mounts the vault as a native WinFsp drive
   (`Z:` or the highest free letter). Requires `winfsp-x64.dll` from WinFsp 2.x
   installed on the machine; if it is missing, Mount Drive reports a clear
@@ -282,6 +314,40 @@ files without a usable Windows version identifier use uncached reads.
 Cache hits still authenticate the header and requested blocks. File identity,
 size, change time, write time and encrypted header must match. Lock releases
 the caches. The public standalone range functions remain uncached.
+
+### Document history and crash recovery
+
+The explorer lists directories before files at each level. Choose **History**
+next to a document in the unmounted explorer to name a checkpoint or restore
+a version. Restoring requires confirmation and keeps the current virtual path.
+The editor and WinFsp save previous nonempty contents on replacement or flush.
+Changes still waiting in the driver's memory are outside the journal.
+
+- Each document keeps the newest 10 snapshots within 32 MiB of combined
+  container bytes. Named checkpoints rotate under the same limits. Automatic
+  history skips empty contents and files whose plaintext or encrypted container
+  exceeds 32 MiB. A failed save can leave a checkpoint of the original.
+- The encrypted `.csversions-*` archive contains names, dates and prior
+  ciphertext. Backups include these archives. Moving a tree carries histories
+  forward. Replacing a file retains the destination history and drops the
+  temporary source's history.
+- Restoring cannot extend expiry. Expired contents cannot be restored.
+  Writable deletion and TTL purge unlink the corresponding archive.
+  Read-only sessions leave it on disk. Existing backups remain independent.
+- For document saves, the app writes an encrypted `.cswrite-*` journal,
+  checkpoints the original, syncs and verifies a `.csdraft-*` ciphertext
+  file, then publishes it by rename. Clean saves remove the journal.
+  On unlock, **Crash Recovery** classifies remaining journals before automatic
+  mounting. **Completed** means publication succeeded before cleanup stopped.
+  **Interrupted** means no complete draft is available. **Recoverable** offers
+  a 4 KiB text preview and recovery after rechecking the destination.
+  A conflict or expired draft cannot be replayed. **Dismiss** discards the
+  draft and journal. Preserve a copy before investigating damaged journals.
+  Vault Doctor also reports save status without replaying operations.
+- Tests simulate interruption after journal publication, history capture,
+  partial and complete writes, sync and rename. They also inject disk-full
+  and I/O errors. They do not model hardware write caches or guarantee
+  durability after physical power loss.
 
 ### Move transactions and recovery
 

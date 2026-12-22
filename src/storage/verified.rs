@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
 use zeroize::Zeroizing;
 
-pub(super) type SourceSnapshot = std::collections::HashMap<PathBuf, Receipt>;
+pub(crate) type SourceSnapshot = std::collections::HashMap<PathBuf, Receipt>;
 pub(crate) struct Receipt {
     id: (u32, u32, u32),
     metadata: Metadata,
@@ -18,7 +18,7 @@ pub(crate) struct Receipt {
     expected: crate::vault_format::VaultMetadata,
 }
 
-pub(super) fn check_location(source: &Path, vault: &Path) -> io::Result<()> {
+pub(crate) fn check_location(source: &Path, vault: &Path) -> io::Result<()> {
     let source = source.canonicalize()?;
     let vault = vault.canonicalize()?;
     if source.starts_with(&vault) || vault.starts_with(&source) {
@@ -27,7 +27,7 @@ pub(super) fn check_location(source: &Path, vault: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn plain_directory(meta: &Metadata) -> bool {
+pub(crate) fn plain_directory(meta: &Metadata) -> bool {
     meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
 }
 
@@ -51,7 +51,7 @@ fn identify(file: &File, dir: bool) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
-pub(super) fn dispose(file: &File) -> io::Result<()> {
+pub(crate) fn dispose(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the buffer matches the selected class and lives through the call.
     unsafe {
@@ -72,7 +72,7 @@ fn options() -> OpenOptions {
 }
 
 impl Receipt {
-    pub(super) fn capture(
+    pub(crate) fn capture(
         path: &Path,
         destination: &Path,
         expected: &crate::vault_format::VaultMetadata,
@@ -101,7 +101,7 @@ impl Receipt {
         Ok(())
     }
 
-    pub(super) fn directory(&self, key: &MasterKey, path: &Path) -> io::Result<File> {
+    pub(crate) fn directory(&self, key: &MasterKey, path: &Path) -> io::Result<File> {
         let dir = options()
             .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
@@ -116,7 +116,7 @@ impl Receipt {
     }
 
     #[allow(clippy::permissions_set_readonly_false)]
-    pub(super) fn erase(&self, key: &MasterKey, path: &Path) -> io::Result<()> {
+    pub(crate) fn erase(&self, key: &MasterKey, path: &Path) -> io::Result<()> {
         let container = options()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)

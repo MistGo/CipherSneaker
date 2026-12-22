@@ -1,6 +1,8 @@
 //! A complete set of matching destination containers is the commit point.
 //! Before that, only freshly allocated destinations can be rolled back.
-use super::{vault_format, MasterKey, MountError, VaultMetadata};
+use crate::crypto::MasterKey;
+use crate::mount::MountError;
+use crate::vault_format::{self as vault_format, VaultMetadata};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +16,7 @@ const LIMIT: u64 = 64 * 1024 * 1024;
 type Hash = [u8; 32];
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Record {
+pub(crate) struct Record {
     source: Option<(String, Hash)>,
     destination: String,
     previous: Option<Hash>,
@@ -53,7 +55,7 @@ fn digest(p: &Path) -> Result<Option<Hash>, MountError> {
 }
 
 impl Record {
-    pub(super) fn new(old: Option<&Path>, new: &Path, bytes: &[u8]) -> Result<Self, MountError> {
+    pub(crate) fn new(old: Option<&Path>, new: &Path, bytes: &[u8]) -> Result<Self, MountError> {
         let source = match old {
             Some(p) if p != new => Some((name(p)?, digest(p)?.ok_or_else(conflict)?)),
             _ => None,
@@ -77,7 +79,7 @@ pub(crate) fn pending(root: &Path) -> io::Result<bool> {
     root.join(JOURNAL).try_exists()
 }
 
-pub(super) fn begin(root: &Path, key: &MasterKey, records: &[Record]) -> Result<(), MountError> {
+pub(crate) fn begin(root: &Path, key: &MasterKey, records: &[Record]) -> Result<(), MountError> {
     if pending(root)?
         || records.is_empty()
         || (records.len() > 1 && records.iter().any(|r| r.previous.is_some()))
@@ -103,6 +105,7 @@ pub(crate) struct RecoveryPlan {
     pub complete: bool,
     pub count: usize,
     remove: Vec<PathBuf>,
+    histories: Vec<(PathBuf, PathBuf, bool)>,
 }
 
 pub(crate) fn plan(root: &Path, key: &MasterKey) -> Result<RecoveryPlan, MountError> {
@@ -124,6 +127,7 @@ pub(crate) fn plan(root: &Path, key: &MasterKey) -> Result<RecoveryPlan, MountEr
     let mut complete = true;
     let mut rollback = Vec::new();
     let mut cleanup = Vec::new();
+    let mut histories = Vec::new();
     let mut missing_source = false;
     // Finish all validation before touching either tree. Repeating a partially
     // completed cleanup or rollback is safe, including after a second crash.
@@ -131,7 +135,7 @@ pub(crate) fn plan(root: &Path, key: &MasterKey) -> Result<RecoveryPlan, MountEr
         let dst = path(root, &record.destination)?;
         let current = digest(&dst)?;
         if current == Some(record.expected) {
-            rollback.push(dst);
+            rollback.push(dst.clone());
         } else if current == record.previous {
             complete = false;
         } else {
@@ -139,6 +143,7 @@ pub(crate) fn plan(root: &Path, key: &MasterKey) -> Result<RecoveryPlan, MountEr
         }
         if let Some((old, hash)) = &record.source {
             let src = path(root, old)?;
+            histories.push((src.clone(), dst.clone(), record.previous.is_some()));
             match digest(&src)? {
                 Some(actual) if actual == *hash => cleanup.push(src),
                 None => missing_source = true,
@@ -154,6 +159,7 @@ pub(crate) fn plan(root: &Path, key: &MasterKey) -> Result<RecoveryPlan, MountEr
     Ok(RecoveryPlan {
         complete,
         count: records.len(),
+        histories,
         remove: if complete { cleanup } else { rollback },
     })
 }
@@ -163,6 +169,11 @@ pub(crate) fn recover(root: &Path, key: &MasterKey) -> Result<Option<&'static st
         return Ok(None);
     }
     let recovery = plan(root, key)?;
+    if recovery.complete {
+        for (src, dst, replace) in recovery.histories {
+            crate::versions::move_history(&src, &dst, key, replace)?;
+        }
+    }
     for file in recovery.remove {
         fs::remove_file(file)?;
     }

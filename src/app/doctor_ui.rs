@@ -1,8 +1,11 @@
 use crate::{
     app::{format_size, format_timestamp},
     crypto::MasterKey,
-    doctor::{self, Progress, Report},
     mount::MountError,
+    storage::{
+        health::{self as doctor, Progress, Report},
+        Space,
+    },
 };
 use eframe::egui;
 use std::{
@@ -12,39 +15,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Copy)]
-pub(super) struct Space {
-    pub(super) available: u64,
-    total: u64,
-}
-
-impl Space {
-    fn warning_level(self) -> u64 {
-        // Five percent of the caller's quota, capped on large volumes.
-        (self.total / 20).min(10 * 1024 * 1024 * 1024)
-    }
-    fn low(self) -> bool {
-        self.available <= self.warning_level()
-    }
-
-    pub(super) fn query(root: &Path) -> windows::core::Result<Self> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDiskFreeSpaceExW};
-        let path: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-        let (mut available, mut total) = (0, 0);
-        // SAFETY: path is terminated and the output pointers live through the call.
-        unsafe {
-            GetDiskFreeSpaceExW(
-                PCWSTR(path.as_ptr()),
-                Some(&mut available),
-                Some(&mut total),
-                None,
-            )?;
-        }
-        Ok(Self { available, total })
-    }
-}
 
 fn save_preview(path: &Path, preview: &str) -> io::Result<()> {
     if !path

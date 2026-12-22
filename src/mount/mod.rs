@@ -15,7 +15,7 @@
 //! * panic lock stops I/O, unmounts the drive, wipes caches and only then
 //!   drops the master key (enforced by [`MountedVault`]).
 
-pub(crate) mod transaction;
+use crate::storage::transactions as transaction;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, MasterKey};
 use crate::vault_format::{
-    self, decrypt_file, encrypt_bytes_with_options, read_metadata_from_file, secure_delete_file,
-    unix_timestamp_now, EncryptOptions, RangeCache, VaultError, VaultMetadata,
+    self, decrypt_file, encrypt_bytes_with_options, read_metadata_from_file, unix_timestamp_now,
+    EncryptOptions, RangeCache, VaultError, VaultMetadata,
 };
 
 /// Default debounce delay for dirty files.
@@ -214,6 +214,9 @@ impl VaultFs {
         flush_delay: Duration,
         read_only: bool,
     ) -> Result<Arc<Self>, MountError> {
+        if !read_only && crate::versions::pending(vault_dir)? {
+            return Err(std::io::Error::other("Review interrupted saves before mounting.").into());
+        }
         if read_only {
             if transaction::pending(vault_dir)? {
                 return Err(MountError::InvalidOptions);
@@ -237,7 +240,7 @@ impl VaultFs {
                         hidden.push(format!("{}/", metadata.relative_path_str().to_lowercase()));
                     }
                     if !read_only {
-                        let _ = secure_delete_file(&path);
+                        crate::versions::delete(&path)?;
                     }
                     continue;
                 }
@@ -406,9 +409,10 @@ impl VaultFs {
         children.sort_by(|left, right| {
             let left_name = leaf_name(&left.relative_path);
             let right_name = leaf_name(&right.relative_path);
-            left_name
-                .to_lowercase()
-                .cmp(&right_name.to_lowercase())
+            right
+                .is_directory
+                .cmp(&left.is_directory)
+                .then_with(|| left_name.to_lowercase().cmp(&right_name.to_lowercase()))
                 .then_with(|| left_name.cmp(right_name))
         });
         Ok(children.into_iter().map(node_attr).collect())
@@ -671,13 +675,13 @@ impl VaultFs {
         self.can_delete(node_id)?;
         let mut state = self.lock_state()?;
         state.cache.clear();
+        if let Some(path) = state.nodes.get(&node_id).and_then(|n| n.disk_path.as_ref()) {
+            crate::versions::delete(path)?;
+        }
         let Some(node) = state.nodes.remove(&node_id) else {
             return Err(MountError::NotFound);
         };
         state.index.remove(&path_key(&node.relative_path));
-        if let Some(disk_path) = &node.disk_path {
-            let _ = secure_delete_file(disk_path);
-        }
         // Synthetic implicit directories may have children? can_delete already
         // checked; dropping the node is enough.
         Ok(())
@@ -791,10 +795,16 @@ impl VaultFs {
 
         // Persist dirty originals first so an interrupted tree move has a
         // complete rollback image, including newly created files.
-        if affected.len() > 1 {
-            for id in &affected {
-                self.flush_node_locked(&mut state, *id)?;
+        if let Some(id) = replacement {
+            self.flush_node_locked(&mut state, id)?;
+            if let Some(dest) = &target {
+                if !state.nodes[&id].is_directory {
+                    crate::versions::snapshot(dest, &master_key, "")?;
+                }
             }
+        }
+        for id in &affected {
+            self.flush_node_locked(&mut state, *id)?;
         }
         // Prepare the encrypted destinations before publishing the journal.
         struct PendingMove {
@@ -980,7 +990,7 @@ impl VaultFs {
             &metadata,
             EncryptOptions::default(),
         )?;
-        write_atomic_container(&target, &container)?;
+        crate::versions::write(&target, &self.master_key, &container)?;
         if let Some(node) = state.nodes.get_mut(&node_id) {
             node.metadata = metadata;
             node.disk_path = Some(target);

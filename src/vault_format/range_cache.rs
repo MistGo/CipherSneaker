@@ -1,6 +1,17 @@
 //! Session-local LRU of authenticated offsets. Never caches keys or content.
-use super::*;
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::footer::{read_footer_seek, FooterInfo};
+use super::header::HeaderContext;
+use super::reader::decrypt_range_reader;
+use super::{VaultError, VaultMetadata, BLOCK_PLAIN_SIZE};
+use crate::crypto::MasterKey;
 
 const LIMIT: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 32;
@@ -113,6 +124,9 @@ impl RangeCache {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::crypto;
+    use crate::vault_format::{decrypt_file_range, encrypt_bytes, write_atomic_file};
+    use std::fs;
     use std::time::Instant;
 
     #[test]

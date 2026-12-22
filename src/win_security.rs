@@ -11,9 +11,10 @@
 //! * `SetProcessMitigationPolicy` hardening (dynamic code generation and
 //!   legacy extension points);
 //! * idle-time, minimized-window and capture shortcuts helpers;
-//! * a polling threat monitor (every 1.5 seconds) that looks for known screen
-//!   capture programs, `PrintScreen` presses and bitmap images in the Windows
-//!   clipboard, clears the clipboard and reports events to the UI.
+//! * a polling threat monitor that looks for `PrintScreen` presses and bitmap
+//!   images in the Windows clipboard every 100 ms, scans for known screen
+//!   capture programs every 1.5 seconds, clears the clipboard and reports
+//!   events to the UI immediately.
 //!
 //! # Honest limitations
 //!
@@ -68,8 +69,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use zeroize::Zeroize;
 
-/// Poll interval of the background threat monitor.
-pub const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Fast poll interval of the background threat monitor for `PrintScreen` and
+/// clipboard image checks.
+pub const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Interval between process-list scans of the background threat monitor.
+pub const MONITOR_PROCESS_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Clipboard format `CF_BITMAP`.
 pub const CLIPBOARD_FORMAT_BITMAP: u32 = 2;
@@ -258,8 +263,9 @@ pub fn idle_duration() -> Result<Duration, SecurityError> {
     Ok(Duration::from_millis(u64::from(idle_millis)))
 }
 
-/// Returns `true` when the high bit of `GetAsyncKeyState(VK_SNAPSHOT)` says
-/// that `PrintScreen` was pressed since the previous call.
+/// Returns `true` when `GetAsyncKeyState(VK_SNAPSHOT)` reports that
+/// `PrintScreen` is down (high bit) or was pressed since the previous call
+/// (low bit).
 ///
 /// Some systems or tools (for example, the Snipping Tool) consume the key
 /// before this polling function sees it. Clipboard image detection is the
@@ -268,7 +274,11 @@ pub fn idle_duration() -> Result<Duration, SecurityError> {
 pub fn print_screen_pressed() -> bool {
     // SAFETY: GetAsyncKeyState takes a virtual-key code and reads global key
     // state without pointers.
-    unsafe { GetAsyncKeyState(i32::from(VK_SNAPSHOT.0)) < 0 }
+    key_state_pressed(unsafe { GetAsyncKeyState(i32::from(VK_SNAPSHOT.0)) })
+}
+
+fn key_state_pressed(state: i16) -> bool {
+    (state as u16 & 0x8001) != 0
 }
 
 /// Returns `true` when Caps Lock is currently toggled on.
@@ -749,7 +759,7 @@ fn visible_window_process_ids() -> HashSet<u32> {
 /// `visible_pids` contains process IDs with a visible top-level window, as
 /// returned by the monitor's window enumeration. Pass an empty set to treat
 /// passive Windows capture components as harmless background processes.
-/// Only minimal process information is refreshed, keeping the 1.5-second poll
+/// Only minimal process information is refreshed, keeping the periodic scan
 /// cheap.
 pub fn detect_capture_processes(
     system: &mut System,
@@ -838,7 +848,9 @@ impl SecurityState {
     }
 }
 
-/// Background threat monitor. Polls every [`MONITOR_POLL_INTERVAL`].
+/// Background threat monitor. Checks `PrintScreen` and the clipboard every
+/// [`MONITOR_POLL_INTERVAL`] and scans processes every
+/// [`MONITOR_PROCESS_INTERVAL`].
 ///
 /// Events are delivered through a channel; the latest state is also available
 /// through [`ThreatMonitor::snapshot`] for rendering.
@@ -856,6 +868,16 @@ impl ThreatMonitor {
     ///
     /// Returns [`SecurityError::Io`] if the thread cannot be spawned.
     pub fn start() -> Result<Self, SecurityError> {
+        Self::start_with_wake(|| {})
+    }
+
+    /// Starts the background monitor thread and invokes `wake` after every
+    /// state change or event so a UI event loop can repaint immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::Io`] if the thread cannot be spawned.
+    pub fn start_with_wake(wake: impl Fn() + Send + 'static) -> Result<Self, SecurityError> {
         let (sender, events) = mpsc::channel();
         let state = Arc::new(Mutex::new(SecurityState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -864,7 +886,7 @@ impl ThreatMonitor {
         let thread_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("cryptosneaker-threat-monitor".to_owned())
-            .spawn(move || monitor_loop(&sender, &thread_state, &thread_stop))?;
+            .spawn(move || monitor_loop(&sender, &thread_state, &thread_stop, &wake))?;
 
         Ok(Self {
             events,
@@ -926,25 +948,39 @@ fn lock_state(state: &Mutex<SecurityState>) -> MutexGuard<'_, SecurityState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, stop: &AtomicBool) {
+fn monitor_loop(
+    sender: &Sender<SecurityEvent>,
+    state: &Mutex<SecurityState>,
+    stop: &AtomicBool,
+    wake: &(dyn Fn() + Send),
+) {
     let mut system = match System::new() {
         Ok(system) => system,
         Err(error) => {
             let message = format!("process monitor could not start: {error}");
             lock_state(state).last_error = Some(message.clone());
             let _ = sender.send(SecurityEvent::MonitorError(message));
+            wake();
             return;
         }
     };
     let mut known_apps: Vec<DetectedCaptureApp> = Vec::new();
+    let mut last_process_scan: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        let visible_pids = visible_window_process_ids();
-        let apps = detect_capture_processes(&mut system, &visible_pids);
-        if apps != known_apps {
-            known_apps = apps.clone();
-            lock_state(state).capture_apps = apps.clone();
-            let _ = sender.send(SecurityEvent::CaptureAppsChanged(apps));
+        let now = Instant::now();
+        if last_process_scan
+            .is_none_or(|last| now.saturating_duration_since(last) >= MONITOR_PROCESS_INTERVAL)
+        {
+            last_process_scan = Some(now);
+            let visible_pids = visible_window_process_ids();
+            let apps = detect_capture_processes(&mut system, &visible_pids);
+            if apps != known_apps {
+                known_apps = apps.clone();
+                lock_state(state).capture_apps = apps.clone();
+                let _ = sender.send(SecurityEvent::CaptureAppsChanged(apps));
+                wake();
+            }
         }
 
         let print_screen = print_screen_pressed();
@@ -967,6 +1003,7 @@ fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, st
                 let message = format!("clipboard could not be cleared: {error}");
                 lock_state(state).last_error = Some(message.clone());
                 let _ = sender.send(SecurityEvent::MonitorError(message));
+                wake();
             }
 
             lock_state(state).screenshot_alert = Some(source);
@@ -974,6 +1011,7 @@ fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, st
                 source,
                 clipboard_cleared,
             });
+            wake();
         }
 
         sleep_interruptible(stop, MONITOR_POLL_INTERVAL);
@@ -1242,6 +1280,16 @@ mod tests {
             assert_eq!(threat.risk, ProcessRisk::Dangerous);
             assert!(classify_process_name(&threat.name, false) == ProcessRisk::Dangerous);
         }
+    }
+
+    #[test]
+    fn screenshot_key_state_checks_down_and_pressed_since_last_call() {
+        assert!(key_state_pressed(0x8000u16 as i16));
+        assert!(key_state_pressed(0x0001));
+        assert!(key_state_pressed((0x8001u16) as i16));
+        assert!(!key_state_pressed(0));
+        assert!(!key_state_pressed(0x0002));
+        assert!(!key_state_pressed(!0x8001u16 as i16));
     }
 
     #[test]

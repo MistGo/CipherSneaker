@@ -1,7 +1,7 @@
 # `.vault` Container Format (version 1, pre-release)
 
 This document describes the block-based `.vault` format implemented in
-`src/vault_format.rs`. It is a pre-release candidate: no stable release exists
+`src/vault_format/`. It is a pre-release candidate: no stable release exists
 yet. The first stable release will freeze this format as version 1.
 
 All integers are big-endian. All byte ranges are authenticated with
