@@ -1502,28 +1502,7 @@ impl CryptoSneakerApp {
                     });
                 });
         }
-        if !ro {
-            ui.label("Drop files or folders to preview import.");
-        }
-        ui.separator();
-
-        if self.entries.is_empty() {
-            ui.add_space(20.0);
-            ui.label("No valid .vault files in this folder yet.");
-            if !ro {
-                ui.label("Drop a file or folder here to encrypt it.");
-            }
-        } else {
-            let tree = build_file_tree(&self.entries, &self.daily);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_file_tree(ui, &tree, &self.entries, &mut action, &self.daily);
-                });
-        }
-
         if let Some(pending) = self.pending_delete.clone() {
-            ui.separator();
             egui::Frame::new()
                 .fill(Color32::from_rgb(127, 29, 29))
                 .corner_radius(6.0)
@@ -1546,6 +1525,25 @@ impl CryptoSneakerApp {
                             action = Some(ExplorerAction::CancelDelete);
                         }
                     });
+                });
+        }
+        if !ro {
+            ui.label("Drop files or folders to preview import.");
+        }
+        ui.separator();
+
+        if self.entries.is_empty() {
+            ui.add_space(20.0);
+            ui.label("No valid .vault files in this folder yet.");
+            if !ro {
+                ui.label("Drop a file or folder here to encrypt it.");
+            }
+        } else {
+            let tree = build_file_tree(&self.entries, &self.daily);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    draw_file_tree(ui, &tree, &self.entries, &mut action, &self.daily);
                 });
         }
 
