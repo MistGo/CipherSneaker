@@ -12,7 +12,7 @@ The final application will be a single `.exe` file. It does not need a browser e
 | 1 | `Cargo.toml`, project layout, `.gitignore` | Done |
 | 2 | `src/crypto.rs`, `src/vault_format.rs`, tests | Done |
 | 3 | `src/auth.rs` (vault settings, envelope keys, TOTP, recovery, entropy) and `src/win_security.rs` (Windows protection and monitoring) | Done |
-| 4 | `src/mount.rs` (WinFsp / WebDAV work session), `src/app.rs`, `src/ui.rs`, `src/main.rs` | Next |
+| 4 | `src/mount.rs` (WinFsp / WebDAV work session), `src/app.rs`, `src/ui.rs`, `src/main.rs` | In progress: WebDAV mount engine is implemented; native WinFsp mounting, app state, UI and `.exe` remain |
 
 ## Two ways to use your files
 
@@ -48,7 +48,11 @@ When you click **Mount Drive**, NullView picks one of two engines:
 
    NullView then asks Windows to connect that address as a network drive using `WNetAddConnection2W`. This mode is meant for a USB stick on another computer where you cannot install drivers. If Windows refuses the connection (for example, the WebClient service is disabled), NullView shows a clear error and does not mount anything.
 
-> The mount engine is planned for stage 4. The architecture below is the contract that `src/mount.rs` must follow.
+### Implementation status
+
+`src/mount.rs` now implements the loopback WebDAV engine, the Windows drive connection (`WNetAddConnection2W` / `WNetCancelConnection2W`), the debounced persistence worker and the encrypted folder index `.nullview-tree.index`. The index is itself a regular `.vault` container; it maps paths such as `src/main.rs` to opaque `.vault` files so Git repositories and nested folders work. Flat `.vault` files created by the explorer appear at the drive root automatically.
+
+`probe_winfsp()` checks for `winfsp-x64.dll` with `libloading`, but the native WinFsp callback table is not implemented yet. Mounting therefore currently uses the WebDAV engine even when WinFsp is detected, and the mount info reports `winfsp_detected`. The UI will show the active engine and this limitation honestly.
 
 ### Speed and memory safety
 
@@ -149,7 +153,7 @@ nullview/
 │   ├── vault_format.rs    # .vault format, STREAM, file helpers, secure delete (done)
 │   ├── auth.rs            # vault settings, wrapped keys, TOTP, recovery, entropy (done)
 │   ├── win_security.rs    # capture protection, monitor, DPAPI, VirtualLock, idle helpers (done)
-│   ├── mount.rs           # WinFsp / WebDAV work session, caches, debounced writes (planned)
+│   ├── mount.rs           # WebDAV work session, index, caches, debounce, WNet mapping (done); native WinFsp callbacks pending
 │   ├── app.rs             # application state, locking order, background jobs (planned)
 │   ├── ui.rs              # egui screens and Secure Viewer (planned)
 │   └── main.rs            # eframe entry point, single .exe build (planned)
@@ -170,11 +174,14 @@ cargo doc --no-deps
 
 Stages 2–3 are a library only: there is no `.exe` yet. Dependencies for stage 4 are listed in `Cargo.toml` comments and are added together with the code that uses them, because Rust 1.100 warns about unused dependencies.
 
-Planned engine dependencies:
+Mount engine dependencies now in use:
 
 - `libloading` 0.9.1 for loading `winfsp-x64.dll` at runtime.
-- `dav-server` 0.12.1 with a custom in-memory file system, served over loopback HTTP.
+- `dav-server` 0.12.1 with a custom in-memory file system, served over loopback HTTP by `hyper` and `tokio`.
+- `hyper`, `hyper-util`, `tokio`, `bytes` and `futures-util` for the local WebDAV server.
 - Windows `WNetAddConnection2W` and `WNetCancelConnection2W` from `Win32_NetworkManagement_WNet` for mapping and removing the network drive.
+
+UI dependencies for the remaining stage 4 work: `eframe` 0.38.1 (glow backend), `image` 0.25.10 (`png`, `jpeg`, `webp`), `hayro` 0.10.0 and `rfd` 0.18.0.
 
 ## Current limits and honest notes
 

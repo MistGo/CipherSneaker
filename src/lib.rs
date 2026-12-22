@@ -18,15 +18,19 @@
 //! * [`vault_format`] — the authenticated `.vault` container, streaming
 //!   encryption/decryption, header-only metadata reads and best-effort secure
 //!   deletion.
+//! * [`mount`] — Work Session virtual drive: loopback WebDAV server, Windows
+//!   network drive connection, encrypted folder index, RAM caches, debounced
+//!   writes, forced unmount order and WinFsp detection.
 //! * `win_security` (Windows only) — capture protection, threat monitoring,
 //!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
 //!   detection.
 //!
-//! The hybrid WinFsp/WebDAV work-session mount (`mount`), application state
-//! and the `eframe` UI are implemented in stage 4 on top of this library.
+//! Application state, the `eframe` UI and the binary entry point are added in
+//! the remaining part of stage 4 on top of this library.
 
 pub mod auth;
 pub mod crypto;
+pub mod mount;
 pub mod vault_format;
 
 #[cfg(windows)]

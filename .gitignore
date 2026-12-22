@@ -5,3 +5,4 @@
 *.vault
 *.key
 .vault-config.json
+.nullview-tree.index
