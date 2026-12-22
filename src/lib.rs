@@ -9,8 +9,25 @@
 //!   encryption/decryption, header-only metadata reads and best-effort secure
 //!   deletion.
 //!
-//! The Windows security monitor, TOTP/entropy module and `eframe` UI are
-//! implemented in the following stages on top of this library.
+//! Implemented modules:
+//!
+//! * [`auth`] — vault settings with wrapped envelope keys, key file support,
+//!   TOTP two-factor authentication, recovery codes and mouse-entropy mixing.
+//! * [`crypto`] — Argon2id, HKDF-SHA256, XChaCha20-Poly1305 and zeroizing key
+//!   types.
+//! * [`vault_format`] — the authenticated `.vault` container, streaming
+//!   encryption/decryption, header-only metadata reads and best-effort secure
+//!   deletion.
+//! * `win_security` (Windows only) — capture protection, threat monitoring,
+//!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
+//!   detection.
+//!
+//! The hybrid WinFsp/WebDAV work-session mount (`mount`), application state
+//! and the `eframe` UI are implemented in stage 4 on top of this library.
 
+pub mod auth;
 pub mod crypto;
 pub mod vault_format;
+
+#[cfg(windows)]
+pub mod win_security;

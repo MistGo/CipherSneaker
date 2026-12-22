@@ -262,6 +262,19 @@ impl MasterKey {
     pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
         self.0.expose_secret()
     }
+
+    /// Derives a domain-separated subkey from the master key with HKDF-SHA256.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::HkdfExpandFailed`] if HKDF expansion fails.
+    pub fn derive_subkey(
+        &self,
+        salt: Option<&[u8]>,
+        info: &[u8],
+    ) -> Result<SecretKey, CryptoError> {
+        derive_subkey(&self.0, salt, info)
+    }
 }
 
 impl fmt::Debug for MasterKey {
