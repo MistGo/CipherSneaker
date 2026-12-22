@@ -1,0 +1,457 @@
+//! Cryptographic building blocks for NullView.
+//!
+//! Only audited RustCrypto primitives are used:
+//!
+//! * Argon2id (RFC 9106) for password stretching;
+//! * HKDF-SHA256 (RFC 5869) for domain-separated key derivation;
+//! * XChaCha20-Poly1305 for authenticated encryption of headers and small
+//!   secrets.
+//!
+//! The module never stores key material in plain heap allocations: keys live
+//! inside [`zeroize::Zeroizing`] wrappers and are wiped on drop.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+/// Length of every symmetric key produced by this module, in bytes.
+pub const KEY_LEN: usize = 32;
+
+/// Length of Argon2 and per-file HKDF salts, in bytes.
+pub const SALT_LEN: usize = 16;
+
+/// Length of an XChaCha20-Poly1305 nonce, in bytes.
+pub const AEAD_NONCE_LEN: usize = 24;
+
+/// Length of a Poly1305 authentication tag, in bytes.
+pub const AEAD_TAG_LEN: usize = 16;
+
+/// Default Argon2id memory cost: 64 MiB (RFC 9106, second recommended option).
+pub const DEFAULT_KDF_MEMORY_KIB: u32 = 64 * 1024;
+
+/// Default Argon2id time cost (iterations).
+pub const DEFAULT_KDF_ITERATIONS: u32 = 3;
+
+/// Default Argon2id parallelism (lanes).
+pub const DEFAULT_KDF_PARALLELISM: u32 = 4;
+
+/// Upper bound for the Argon2id memory cost accepted from a configuration:
+/// 1 GiB. Prevents a tampered configuration from exhausting all system RAM.
+pub const MAX_KDF_MEMORY_KIB: u32 = 1024 * 1024;
+
+/// Upper bound for Argon2id iterations accepted from a configuration.
+pub const MAX_KDF_ITERATIONS: u32 = 16;
+
+/// Upper bound for Argon2id parallelism accepted from a configuration.
+pub const MAX_KDF_PARALLELISM: u32 = 16;
+
+/// HKDF `info` label for the per-file encrypted-header key.
+pub const HKDF_INFO_FILE_HEADER_KEY: &[u8] = b"nullview/v1/file/header-key";
+
+/// HKDF `info` label for the per-file STREAM body key.
+pub const HKDF_INFO_FILE_BODY_KEY: &[u8] = b"nullview/v1/file/body-key";
+
+/// Errors produced by cryptographic primitives.
+///
+/// Variants deliberately contain no secret material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    /// The operating system CSPRNG failed.
+    RandomFailure(String),
+    /// KDF parameters violate the supported safety bounds.
+    InvalidKdfParams(&'static str),
+    /// Argon2id rejected the input or failed internally.
+    KdfFailed,
+    /// HKDF-Expand failed (invalid output length).
+    HkdfExpandFailed,
+    /// Memory allocation failed while preparing a cryptographic buffer.
+    AllocationFailed,
+    /// AEAD encryption failed.
+    EncryptionFailed,
+    /// AEAD authentication failed: wrong key, wrong nonce, wrong AAD or
+    /// modified ciphertext.
+    AuthenticationFailed,
+}
+
+impl fmt::Display for CryptoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RandomFailure(reason) => {
+                write!(formatter, "OS random number generator failed: {reason}")
+            }
+            Self::InvalidKdfParams(reason) => write!(formatter, "invalid KDF parameters: {reason}"),
+            Self::KdfFailed => formatter.write_str("Argon2id key derivation failed"),
+            Self::HkdfExpandFailed => formatter.write_str("HKDF key expansion failed"),
+            Self::AllocationFailed => {
+                formatter.write_str("memory allocation failed for a cryptographic buffer")
+            }
+            Self::EncryptionFailed => formatter.write_str("AEAD encryption failed"),
+            Self::AuthenticationFailed => formatter.write_str("AEAD authentication failed"),
+        }
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+/// Validated Argon2id parameters.
+///
+/// Use [`KdfParams::default`] for production. The constructor exists so that
+/// parameters loaded from a configuration file are checked before being
+/// passed to Argon2, and so tests can use a deliberately cheap profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+}
+
+impl KdfParams {
+    /// RFC 9106 second recommended option: 64 MiB, 3 passes, 4 lanes.
+    pub const RECOMMENDED: Self = Self {
+        memory_kib: DEFAULT_KDF_MEMORY_KIB,
+        iterations: DEFAULT_KDF_ITERATIONS,
+        parallelism: DEFAULT_KDF_PARALLELISM,
+    };
+
+    /// Creates validated Argon2id parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::InvalidKdfParams`] when parallelism is outside
+    /// `1..=16`, memory is outside `8 * parallelism ..= 1 GiB`, or iterations
+    /// are outside `1..=16`.
+    pub fn new(memory_kib: u32, iterations: u32, parallelism: u32) -> Result<Self, CryptoError> {
+        if !(1..=MAX_KDF_PARALLELISM).contains(&parallelism) {
+            return Err(CryptoError::InvalidKdfParams(
+                "parallelism must be in 1..=16",
+            ));
+        }
+        let minimum_memory = parallelism * 8;
+        if memory_kib < minimum_memory || memory_kib > MAX_KDF_MEMORY_KIB {
+            return Err(CryptoError::InvalidKdfParams(
+                "memory cost must be between 8 * parallelism KiB and 1 GiB",
+            ));
+        }
+        if !(1..=MAX_KDF_ITERATIONS).contains(&iterations) {
+            return Err(CryptoError::InvalidKdfParams(
+                "iterations must be in 1..=16",
+            ));
+        }
+        Ok(Self {
+            memory_kib,
+            iterations,
+            parallelism,
+        })
+    }
+
+    /// Memory cost in KiB.
+    #[must_use]
+    pub const fn memory_kib(self) -> u32 {
+        self.memory_kib
+    }
+
+    /// Number of passes.
+    #[must_use]
+    pub const fn iterations(self) -> u32 {
+        self.iterations
+    }
+
+    /// Number of lanes.
+    #[must_use]
+    pub const fn parallelism(self) -> u32 {
+        self.parallelism
+    }
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        Self::RECOMMENDED
+    }
+}
+
+/// A 256-bit symmetric key whose memory is wiped on drop and whose `Debug`
+/// output is redacted.
+pub struct SecretKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl SecretKey {
+    /// Generates a fresh key from the operating system CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::RandomFailure`] if the OS CSPRNG fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+        fill_random(&mut bytes[..])?;
+        Ok(Self(bytes))
+    }
+
+    /// Wraps an existing zeroizing key buffer without copying it.
+    #[must_use]
+    pub fn from_zeroizing(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        Self(bytes)
+    }
+
+    /// Copies caller-provided bytes into a zeroizing key.
+    ///
+    /// Prefer [`SecretKey::generate`] or [`SecretKey::from_zeroizing`]; the
+    /// caller remains responsible for wiping the source array.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Exposes the raw key bytes.
+    ///
+    /// Callers must not copy, format or persist the returned slice.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretKey([REDACTED])")
+    }
+}
+
+/// The vault master key.
+///
+/// Under the envelope scheme this key is generated randomly during vault
+/// setup and later unwrapped with the password-derived key. Per-file keys are
+/// derived from it with HKDF-SHA256.
+pub struct MasterKey(SecretKey);
+
+impl MasterKey {
+    /// Generates a fresh random master key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::RandomFailure`] if the OS CSPRNG fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self(SecretKey::generate()?))
+    }
+
+    /// Wraps an already unwrapped key.
+    #[must_use]
+    pub fn from_secret(secret: SecretKey) -> Self {
+        Self(secret)
+    }
+
+    /// Copies caller-provided bytes into a master key.
+    ///
+    /// Prefer [`MasterKey::generate`] or [`MasterKey::from_secret`]; the
+    /// caller remains responsible for wiping the source array.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(SecretKey::from_bytes(bytes))
+    }
+
+    /// Exposes the raw master key bytes.
+    ///
+    /// Callers must not copy, format or persist the returned slice.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
+        self.0.expose_secret()
+    }
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MasterKey([REDACTED])")
+    }
+}
+
+/// Independent keys for one `.vault` file, derived from the master key and
+/// the random per-file salt.
+pub struct FileKeys {
+    header_key: SecretKey,
+    body_key: SecretKey,
+}
+
+impl FileKeys {
+    /// Key used to encrypt the JSON header with XChaCha20-Poly1305.
+    #[must_use]
+    pub fn header_key(&self) -> &SecretKey {
+        &self.header_key
+    }
+
+    /// Key used for STREAM-encrypting body chunks.
+    #[must_use]
+    pub fn body_key(&self) -> &SecretKey {
+        &self.body_key
+    }
+}
+
+impl fmt::Debug for FileKeys {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FileKeys([REDACTED])")
+    }
+}
+
+/// Fills `destination` with bytes from the operating system CSPRNG
+/// (`BCryptGenRandom` on Windows via `OsRng`).
+///
+/// # Errors
+///
+/// Returns [`CryptoError::RandomFailure`] if the OS CSPRNG fails.
+pub fn fill_random(destination: &mut [u8]) -> Result<(), CryptoError> {
+    OsRng
+        .try_fill_bytes(destination)
+        .map_err(|error| CryptoError::RandomFailure(error.to_string()))
+}
+
+/// Derives a 256-bit key from a password with Argon2id (RFC 9106).
+///
+/// Under the envelope scheme the result is a key-encryption key (KEK) for
+/// the wrapped vault master key; it is never used directly as the vault
+/// master key.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKdfParams`] or [`CryptoError::KdfFailed`] if
+/// Argon2id rejects the parameters or input.
+pub fn derive_password_key(
+    password: &[u8],
+    salt: &[u8; SALT_LEN],
+    params: KdfParams,
+) -> Result<SecretKey, CryptoError> {
+    let argon2_params = Params::new(
+        params.memory_kib,
+        params.iterations,
+        params.parallelism,
+        Some(KEY_LEN),
+    )
+    .map_err(|_| CryptoError::InvalidKdfParams("parameters rejected by Argon2"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+
+    let mut output = Zeroizing::new([0u8; KEY_LEN]);
+    argon2
+        .hash_password_into(password, salt, &mut output[..])
+        .map_err(|_| CryptoError::KdfFailed)?;
+    Ok(SecretKey(output))
+}
+
+/// Derives a 256-bit subkey with HKDF-SHA256 (RFC 5869).
+///
+/// Use a unique `info` label for every purpose. `salt` is optional as
+/// permitted by RFC 5869, but callers should normally provide one.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::HkdfExpandFailed`] if HKDF fails to expand the key.
+pub fn derive_subkey(
+    input_key: &SecretKey,
+    salt: Option<&[u8]>,
+    info: &[u8],
+) -> Result<SecretKey, CryptoError> {
+    let hkdf = Hkdf::<Sha256>::new(salt, input_key.expose_secret());
+    let mut output = Zeroizing::new([0u8; KEY_LEN]);
+    hkdf.expand(info, &mut output[..])
+        .map_err(|_| CryptoError::HkdfExpandFailed)?;
+    Ok(SecretKey(output))
+}
+
+/// Derives the independent header and body keys of one `.vault` file with
+/// HKDF-SHA256.
+///
+/// The per-file salt is the HKDF salt and distinct `info` labels provide
+/// domain separation between the header and body keys.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::HkdfExpandFailed`] if HKDF expansion fails.
+pub fn derive_file_keys(
+    master_key: &MasterKey,
+    file_salt: &[u8; SALT_LEN],
+) -> Result<FileKeys, CryptoError> {
+    let hkdf = Hkdf::<Sha256>::new(Some(file_salt.as_slice()), master_key.expose_secret());
+
+    let mut header_key = Zeroizing::new([0u8; KEY_LEN]);
+    hkdf.expand(HKDF_INFO_FILE_HEADER_KEY, &mut header_key[..])
+        .map_err(|_| CryptoError::HkdfExpandFailed)?;
+
+    let mut body_key = Zeroizing::new([0u8; KEY_LEN]);
+    hkdf.expand(HKDF_INFO_FILE_BODY_KEY, &mut body_key[..])
+        .map_err(|_| CryptoError::HkdfExpandFailed)?;
+
+    Ok(FileKeys {
+        header_key: SecretKey(header_key),
+        body_key: SecretKey(body_key),
+    })
+}
+
+/// Encrypts and authenticates `plaintext` with XChaCha20-Poly1305.
+///
+/// The returned vector is `ciphertext || 16-byte Poly1305 tag`. Plaintext
+/// staging memory is wrapped in [`Zeroizing`] and wiped before returning.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or [`CryptoError::EncryptionFailed`].
+pub fn seal(
+    key: &SecretKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    plaintext: &[u8],
+    associated_data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let capacity = plaintext
+        .len()
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or(CryptoError::AllocationFailed)?;
+
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| CryptoError::AllocationFailed)?;
+    buffer.extend_from_slice(plaintext);
+
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
+    cipher
+        .encrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut *buffer)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+
+    Ok(std::mem::take(&mut *buffer))
+}
+
+/// Decrypts and authenticates an XChaCha20-Poly1305 ciphertext.
+///
+/// On success the plaintext is returned inside [`Zeroizing`]. On failure the
+/// staging buffer is wiped while unwinding.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or
+/// [`CryptoError::AuthenticationFailed`] for a short ciphertext, a wrong key
+/// or nonce, modified associated data, or a modified ciphertext/tag.
+pub fn open(
+    key: &SecretKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    ciphertext: &[u8],
+    associated_data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if ciphertext.len() < AEAD_TAG_LEN {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer
+        .try_reserve_exact(ciphertext.len())
+        .map_err(|_| CryptoError::AllocationFailed)?;
+    buffer.extend_from_slice(ciphertext);
+
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
+    cipher
+        .decrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut *buffer)
+        .map_err(|_| CryptoError::AuthenticationFailed)?;
+
+    Ok(buffer)
+}

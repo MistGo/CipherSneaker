@@ -1,0 +1,44 @@
+[package]
+name = "nullview"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Portable encrypted vault with screen-capture protection for Windows 10/11"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "nullview"
+path = "src/lib.rs"
+
+[dependencies]
+# --- Core cryptography (stage 1-2) -----------------------------------------
+# chacha20poly1305 is pinned: 0.11 dropped the `stream` feature and the
+# EncryptorBE32/DecryptorBE32 STREAM API required by the vault format.
+argon2 = { version = "0.5.3", default-features = false, features = ["std", "zeroize"] }
+chacha20poly1305 = { version = "=0.10.1", features = ["stream"] }
+hkdf = "0.12.1"
+sha2 = "0.10.9"
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# --- Added together with their modules on stages 3-4 ------------------------
+# Rust 1.100 warns about unused dependencies, so these are declared only when
+# the corresponding code lands:
+#   auth:   totp-rs 6.0.0, qrcode 0.15.0
+#   win:    sysinfo 0.40.5 (feature "system"), windows 0.101.0
+#           (Win32_Foundation, Win32_Security_Cryptography,
+#            Win32_System_DataExchange, Win32_System_Memory,
+#            Win32_System_Threading, Win32_UI_Input_KeyboardAndMouse,
+#            Win32_UI_WindowsAndMessaging)
+#   ui:     eframe 0.38.1 (glow backend, no wgpu), image 0.25.10
+#           (png, jpeg, webp), hayro 0.10.0, rfd 0.18.0
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

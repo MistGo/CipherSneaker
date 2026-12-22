@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+
+# Локальные тестовые артефакты и секреты
+*.vault
+*.key
+.vault-config.json

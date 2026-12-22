@@ -1,0 +1,228 @@
+use nullview::crypto::{
+    derive_file_keys, derive_password_key, derive_subkey, fill_random, open, seal, CryptoError,
+    KdfParams, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, MAX_KDF_MEMORY_KIB,
+};
+
+fn cheap_kdf_params() -> KdfParams {
+    KdfParams::new(1024, 1, 1).expect("cheap test parameters must be valid")
+}
+
+#[test]
+fn kdf_params_reject_unsafe_or_invalid_values() {
+    assert_eq!(KdfParams::default(), KdfParams::RECOMMENDED);
+    assert_eq!(KdfParams::RECOMMENDED.memory_kib(), 64 * 1024);
+    assert_eq!(KdfParams::RECOMMENDED.iterations(), 3);
+    assert_eq!(KdfParams::RECOMMENDED.parallelism(), 4);
+
+    assert!(KdfParams::new(64 * 1024, 3, 4).is_ok());
+    assert!(KdfParams::new(8, 1, 1).is_ok());
+    assert!(KdfParams::new(MAX_KDF_MEMORY_KIB, 16, 16).is_ok());
+
+    let invalid_cases = [
+        (0, 1, 1),
+        (7, 1, 1),
+        (0, 1, 0),
+        (64 * 1024, 0, 1),
+        (64 * 1024, 1, 0),
+        (64 * 1024, 1, 17),
+        (64 * 1024, 17, 1),
+        (15, 1, 2),
+        (MAX_KDF_MEMORY_KIB + 1, 1, 1),
+    ];
+    for (memory_kib, iterations, parallelism) in invalid_cases {
+        assert!(
+            matches!(
+                KdfParams::new(memory_kib, iterations, parallelism),
+                Err(CryptoError::InvalidKdfParams(_))
+            ),
+            "parameters ({memory_kib}, {iterations}, {parallelism}) must be rejected"
+        );
+    }
+}
+
+#[test]
+fn argon2id_is_deterministic_and_separates_inputs() {
+    let params = cheap_kdf_params();
+    let salt = [0x11u8; 16];
+    let other_salt = [0x22u8; 16];
+
+    let first = derive_password_key(b"correct horse battery staple", &salt, params).unwrap();
+    let second = derive_password_key(b"correct horse battery staple", &salt, params).unwrap();
+    assert_eq!(first.expose_secret(), second.expose_secret());
+
+    let other_password =
+        derive_password_key(b"correct horse battery stapl3", &salt, params).unwrap();
+    assert_ne!(first.expose_secret(), other_password.expose_secret());
+
+    let other_salt_key =
+        derive_password_key(b"correct horse battery staple", &other_salt, params).unwrap();
+    assert_ne!(first.expose_secret(), other_salt_key.expose_secret());
+
+    let more_passes = KdfParams::new(1024, 2, 1).unwrap();
+    let other_params =
+        derive_password_key(b"correct horse battery staple", &salt, more_passes).unwrap();
+    assert_ne!(first.expose_secret(), other_params.expose_secret());
+
+    assert_eq!(first.expose_secret().len(), 32);
+}
+
+#[test]
+fn debug_output_redacts_key_material() {
+    let secret = SecretKey::from_bytes([0xab; 32]);
+    let master = MasterKey::from_bytes([0xcd; 32]);
+    let keys = derive_file_keys(&master, &[0x5a; 16]).unwrap();
+
+    let secret_debug = format!("{secret:?}");
+    let master_debug = format!("{master:?}");
+    let keys_debug = format!("{keys:?}");
+
+    assert_eq!(secret_debug, "SecretKey([REDACTED])");
+    assert_eq!(master_debug, "MasterKey([REDACTED])");
+    assert_eq!(keys_debug, "FileKeys([REDACTED])");
+    assert!(!secret_debug.contains("171"));
+    assert!(!master_debug.contains("205"));
+}
+
+#[test]
+fn random_keys_are_distinct_and_random_fill_works() {
+    let mut buffer = [0u8; 64];
+    fill_random(&mut buffer).unwrap();
+    assert!(buffer.iter().any(|&byte| byte != 0));
+
+    let mut second_buffer = [0u8; 64];
+    fill_random(&mut second_buffer).unwrap();
+    assert_ne!(buffer, second_buffer);
+
+    let keys: Vec<SecretKey> = (0..4).map(|_| SecretKey::generate().unwrap()).collect();
+    for (index, key) in keys.iter().enumerate() {
+        for other in keys.iter().skip(index + 1) {
+            assert_ne!(key.expose_secret(), other.expose_secret());
+        }
+    }
+}
+
+#[test]
+fn file_keys_are_deterministic_and_domain_separated() {
+    let master = MasterKey::generate().unwrap();
+    let other_master = MasterKey::generate().unwrap();
+    let salt = [0x01u8; 16];
+    let other_salt = [0x02u8; 16];
+
+    let first = derive_file_keys(&master, &salt).unwrap();
+    let second = derive_file_keys(&master, &salt).unwrap();
+    assert_eq!(
+        first.header_key().expose_secret(),
+        second.header_key().expose_secret()
+    );
+    assert_eq!(
+        first.body_key().expose_secret(),
+        second.body_key().expose_secret()
+    );
+    assert_ne!(
+        first.header_key().expose_secret(),
+        first.body_key().expose_secret()
+    );
+
+    let other_salt_keys = derive_file_keys(&master, &other_salt).unwrap();
+    assert_ne!(
+        first.header_key().expose_secret(),
+        other_salt_keys.header_key().expose_secret()
+    );
+    assert_ne!(
+        first.body_key().expose_secret(),
+        other_salt_keys.body_key().expose_secret()
+    );
+
+    let other_master_keys = derive_file_keys(&other_master, &salt).unwrap();
+    assert_ne!(
+        first.header_key().expose_secret(),
+        other_master_keys.header_key().expose_secret()
+    );
+    assert_ne!(
+        first.body_key().expose_secret(),
+        other_master_keys.body_key().expose_secret()
+    );
+
+    let label_a = derive_subkey(first.body_key(), Some(&salt), b"test/a").unwrap();
+    let label_b = derive_subkey(first.body_key(), Some(&salt), b"test/b").unwrap();
+    let label_a_again = derive_subkey(first.body_key(), Some(&salt), b"test/a").unwrap();
+    assert_eq!(label_a.expose_secret(), label_a_again.expose_secret());
+    assert_ne!(label_a.expose_secret(), label_b.expose_secret());
+    assert_ne!(label_a.expose_secret(), first.body_key().expose_secret());
+}
+
+#[test]
+fn xchacha_roundtrip_and_authentication_failures() {
+    let key = SecretKey::generate().unwrap();
+    let wrong_key = SecretKey::generate().unwrap();
+    let nonce = [0x42u8; AEAD_NONCE_LEN];
+    let wrong_nonce = [0x43u8; AEAD_NONCE_LEN];
+    let plaintext = b"attack at dawn; bring the good tea";
+    let aad = b"header-context";
+
+    let ciphertext = seal(&key, &nonce, plaintext, aad).unwrap();
+    assert_eq!(ciphertext.len(), plaintext.len() + AEAD_TAG_LEN);
+    assert_ne!(&ciphertext[..plaintext.len()], plaintext);
+
+    let decrypted = open(&key, &nonce, &ciphertext, aad).unwrap();
+    assert_eq!(&decrypted[..], plaintext);
+
+    // Wrong key, wrong nonce and wrong AAD.
+    assert_eq!(
+        open(&wrong_key, &nonce, &ciphertext, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    assert_eq!(
+        open(&key, &wrong_nonce, &ciphertext, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    assert_eq!(
+        open(&key, &nonce, &ciphertext, b"other-context").unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Modified ciphertext and modified tag.
+    let mut modified_ciphertext = ciphertext.clone();
+    modified_ciphertext[0] ^= 0x01;
+    assert_eq!(
+        open(&key, &nonce, &modified_ciphertext, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    let mut modified_tag = ciphertext.clone();
+    let last = modified_tag.len() - 1;
+    modified_tag[last] ^= 0x80;
+    assert_eq!(
+        open(&key, &nonce, &modified_tag, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Truncated ciphertext, including anything shorter than a tag.
+    for truncated_len in [0, 1, AEAD_TAG_LEN - 1, AEAD_TAG_LEN, ciphertext.len() - 1] {
+        assert_eq!(
+            open(&key, &nonce, &ciphertext[..truncated_len], aad).unwrap_err(),
+            CryptoError::AuthenticationFailed
+        );
+    }
+
+    assert_eq!(
+        open(&key, &nonce, &ciphertext[..ciphertext.len() - 1], aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+}
+
+#[test]
+fn empty_plaintext_produces_only_a_tag() {
+    let key = SecretKey::generate().unwrap();
+    let nonce = [0x07u8; AEAD_NONCE_LEN];
+
+    let ciphertext = seal(&key, &nonce, &[], b"aad").unwrap();
+    assert_eq!(ciphertext.len(), AEAD_TAG_LEN);
+
+    let decrypted = open(&key, &nonce, &ciphertext, b"aad").unwrap();
+    assert!(decrypted.is_empty());
+    assert_eq!(
+        open(&key, &nonce, &ciphertext, b"different").unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+}
