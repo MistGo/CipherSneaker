@@ -4,9 +4,10 @@ This document describes the block-based `.vault` format implemented in
 `src/vault_format/`. It is a pre-release candidate: no stable release exists
 yet. The first stable release will freeze this format as version 1.
 
-All integers are big-endian. All byte ranges are authenticated with
-XChaCha20-Poly1305 (except the unencrypted prefix fields themselves, which are
-covered as AAD by the header, blocks and footer).
+All integers are big-endian. Encrypted payloads are authenticated with the
+file's AEAD cipher suite (currently suite 1 = XChaCha20-Poly1305). The prefix
+fields themselves are unencrypted and covered as AAD by the header, blocks and
+footer.
 
 ## Layout
 
@@ -20,15 +21,16 @@ prefix (70) | encrypted header (N) | block 0 | block 1 | ... | encrypted footer 
 |---:|---:|---|
 | 0 | 8 | Magic: `VAULT\0\x01\0` |
 | 8 | 16 | Random per-file HKDF salt |
-| 24 | 24 | Header nonce (XChaCha20-Poly1305) |
-| 48 | 16 | Random block/footer nonce prefix |
+| 24 | 24 | Header nonce (suite 1: 24-byte XChaCha20-Poly1305 nonce) |
+| 48 | 16 | Random 16-byte prefix for block/footer nonces |
 | 64 | 2 | Cipher suite ID (`u16`; `1` = XChaCha20-Poly1305) |
 | 66 | 4 | Encrypted header length `N` (`u32`, ciphertext + 16-byte tag) |
 | 70 | `N` | Encrypted JSON metadata header |
 
 * `N` must be in `16..=1,048,576` (tag minimum to 1 MiB).
-* Unknown suite IDs are rejected with `UnsupportedCipherSuite` before any key
-  derivation or header decryption.
+* Only suite ID `1` (XChaCha20-Poly1305) is implemented. Unknown or
+  unimplemented suite IDs are rejected with `UnsupportedCipherSuite` before any
+  key derivation or header decryption.
 * Header AAD is the complete 70-byte prefix.
 
 ## Keys
@@ -182,7 +184,7 @@ u64 offset[block_count]      (container-relative offset of each block record)
 | Max header JSON name | 255 UTF-16 units |
 | Max relative path | 4096 UTF-16 units |
 | Max MIME type | 255 bytes |
-| Suite 1 | XChaCha20-Poly1305 |
+| Suite 1 (implemented) | XChaCha20-Poly1305 |
 
 ## Frozen test vector (v1 candidate)
 
