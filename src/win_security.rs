@@ -948,6 +948,7 @@ fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, st
         }
 
         let print_screen = print_screen_pressed();
+        let sequence = clipboard_sequence();
         let clipboard_kind = clipboard_image_kind();
 
         if print_screen || clipboard_kind.is_some() {
@@ -956,8 +957,12 @@ fn monitor_loop(sender: &Sender<SecurityEvent>, state: &Mutex<SecurityState>, st
                 None => ScreenshotSource::PrintScreenKey,
             };
 
-            let clear_result = clear_clipboard(CLIPBOARD_OPEN_RETRIES);
-            let clipboard_cleared = clear_result.is_ok();
+            let clear_result = if clipboard_kind.is_some() {
+                clear_matching(sequence)
+            } else {
+                Ok(false)
+            };
+            let clipboard_cleared = matches!(clear_result, Ok(true));
             if let Err(error) = clear_result {
                 let message = format!("clipboard could not be cleared: {error}");
                 lock_state(state).last_error = Some(message.clone());
@@ -1023,6 +1028,94 @@ pub(crate) fn file_version(file: &std::fs::File) -> Option<FileVersion> {
         size: file.metadata().ok()?.len(),
         changed: basic.ChangeTime,
         written: basic.LastWriteTime,
+    })
+}
+
+pub(crate) fn clipboard_sequence() -> u32 {
+    // SAFETY: this query has no pointer arguments.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+fn with_clipboard<T>(
+    owner: Option<HWND>,
+    work: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    // SAFETY: caller provides the app window or no owner for clearing.
+    unsafe {
+        OpenClipboard(owner)?;
+    }
+    let result = work();
+    // SAFETY: paired with the successful open on this thread.
+    unsafe {
+        CloseClipboard()?;
+    }
+    result
+}
+
+pub(crate) fn clear_matching(sequence: u32) -> windows::core::Result<bool> {
+    with_clipboard(None, || {
+        if sequence == 0 || sequence != clipboard_sequence() {
+            return Ok(false);
+        }
+        // SAFETY: sequence was checked while holding the clipboard open.
+        unsafe {
+            EmptyClipboard()?;
+        }
+        Ok(true)
+    })
+}
+
+pub(crate) fn copy_private(owner: HWND, text: &str) -> windows::core::Result<u32> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE},
+        System::{
+            DataExchange::SetClipboardData,
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    fn put(format: u32, data: &[u16]) -> windows::core::Result<()> {
+        // SAFETY: allocate exactly the slice size. Windows takes ownership only
+        // after successful publication. Unlock before transferring the handle.
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?;
+            let dest = GlobalLock(mem).cast::<u16>();
+            if dest.is_null() {
+                let e = windows::core::Error::from_thread();
+                let _ = GlobalFree(Some(mem));
+                return Err(e);
+            }
+            dest.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            let _ = GlobalUnlock(mem);
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    let data = zeroize::Zeroizing::new(text.encode_utf16().chain([0]).collect::<Vec<_>>());
+    with_clipboard(Some(owner), || {
+        // SAFETY: the clipboard is open and the format name is NUL terminated.
+        let exclude =
+            unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+        if exclude == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        // SAFETY: this thread holds the clipboard.
+        unsafe {
+            EmptyClipboard()?;
+        }
+        put(exclude, &[0, 0])?;
+        put(13, &data)?; // CF_UNICODETEXT
+        let seq = clipboard_sequence();
+        if seq == 0 {
+            // SAFETY: fail closed while we still hold the clipboard.
+            unsafe {
+                EmptyClipboard()?;
+            }
+            return Err(windows::core::Error::empty());
+        }
+        Ok(seq)
     })
 }
 

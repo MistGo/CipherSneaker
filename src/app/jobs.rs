@@ -30,6 +30,7 @@ impl Progress {
 }
 
 pub(super) enum Output {
+    Preview(super::daily::Preview),
     Message(String),
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
     Image(VaultMetadata, egui::ColorImage),
@@ -149,6 +150,7 @@ impl CryptoSneakerApp {
             expires_at: meta.expires_at,
         };
         match result {
+            Ok(Output::Preview(preview)) => self.daily.preview = Some(preview),
             Ok(Output::Message(message)) | Err(message) if self.backups.open => {
                 self.backups.message = message
             }

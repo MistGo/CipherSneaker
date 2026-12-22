@@ -1336,7 +1336,10 @@ impl WinFspDriver {
         set_active_api(Some(Arc::clone(&api)));
         let drive = choose_free_drive()?;
         let now = crate::vault_format::unix_timestamp_now().unwrap_or(0);
-        let params = make_volume_params(now);
+        let mut params = make_volume_params(now);
+        if fs.read_only {
+            params.Bitfield1 |= 1 << 9; // FSP_FSCTL_VOLUME_PARAMS.ReadOnlyVolume
+        }
         let interface = Box::new(make_interface());
         let device = to_wide("WinFsp.Disk");
         let mut file_system: *mut FspFileSystem = std::ptr::null_mut();

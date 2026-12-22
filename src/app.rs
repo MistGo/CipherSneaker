@@ -383,6 +383,7 @@ pub struct CryptoSneakerApp {
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
     pub(crate) flush_pending: bool,
+    pub(crate) daily: daily::Daily,
     pub(crate) backups: backup::BackupUi,
     pub(crate) doctor: doctor_ui::Doctor,
     range_cache: RangeCache,
@@ -396,6 +397,8 @@ pub struct CryptoSneakerApp {
     /// Result of the executable self-integrity check at startup.
     pub integrity: IntegrityStatus,
     /// When a copied recovery code must be cleared from the clipboard.
+    pub(crate) copied_sequence: u32,
+    pub(crate) copy_error: bool,
     pub clipboard_clear_deadline: Option<Instant>,
     /// Native window handle.
     hwnd: Option<HWND>,
@@ -467,6 +470,7 @@ impl CryptoSneakerApp {
             import_ttl_days: String::new(),
             lock_reason: None,
             flush_pending: false,
+            daily: Default::default(),
             backups: Default::default(),
             doctor: Default::default(),
             range_cache: RangeCache::default(),
@@ -476,6 +480,8 @@ impl CryptoSneakerApp {
             capture_protection_ok,
             capture_warning,
             integrity: integrity::verify_own_executable(),
+            copied_sequence: 0,
+            copy_error: false,
             clipboard_clear_deadline: None,
             hwnd,
             last_refresh: Instant::now(),
@@ -500,10 +506,18 @@ impl CryptoSneakerApp {
     /// Called once before every UI pass to process background events and
     /// auto-lock rules.
     pub fn tick(&mut self) {
+        if self
+            .daily
+            .dirty
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.save_daily();
+        }
         if let Some(deadline) = self.clipboard_clear_deadline {
-            if Instant::now() >= deadline {
-                let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
-                self.clipboard_clear_deadline = None;
+            if Instant::now() >= deadline
+                || self.copied_sequence != win_security::clipboard_sequence()
+            {
+                self.clear_private();
             }
         }
 
@@ -535,7 +549,7 @@ impl CryptoSneakerApp {
         });
         if viewer_expired {
             self.viewer = None;
-            let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
+            self.clear_private();
             self.status_message = Some("The open file expired and was closed.".to_owned());
             self.refresh_entries();
         }
@@ -575,8 +589,7 @@ impl CryptoSneakerApp {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.hidden = true;
                 }
-                self.status_message =
-                    Some("Screenshot attempt detected. The clipboard was cleared.".to_owned());
+                self.status_message = Some("Screenshot attempt detected.".to_owned());
             }
             SecurityEvent::MonitorError(message) => {
                 self.monitor_error = Some(message);
@@ -633,7 +646,7 @@ impl CryptoSneakerApp {
                         .cmp(right.metadata.relative_path_str())
                 })
         });
-        let (removed, purge_errors) = purge_expired_entries(&mut entries);
+        let (removed, purge_errors) = purge_expired_entries(&mut entries, self.daily.read_only());
         self.entries = entries;
         if removed > 0 {
             let mut message = format!("Removed {removed} expired container(s).");
@@ -652,7 +665,10 @@ impl CryptoSneakerApp {
     /// Imports dropped files and directories into the vault using atomic
     /// encryption. Directory trees keep their virtual relative paths and
     /// include directory marker entries, so empty folders survive too.
-    pub fn import_files(&mut self, paths: &[PathBuf]) {
+    fn import_files(&mut self, paths: &[PathBuf]) {
+        if self.daily.read_only() {
+            return;
+        }
         let Some(key) = self.master_key.clone() else {
             return;
         };
@@ -785,6 +801,9 @@ impl CryptoSneakerApp {
     /// Securely deletes the original plaintext files/folders from the last
     /// successful import after the user confirmed the prompt.
     pub fn delete_pending_sources(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         let Some(paths) = self.pending_source_delete.take() else {
             return;
         };
@@ -824,6 +843,7 @@ impl CryptoSneakerApp {
 
     /// Opens an explorer entry in the Secure Viewer.
     pub fn open_entry(&mut self, index: usize, _ctx: &egui::Context) {
+        self.clear_private();
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
@@ -834,15 +854,12 @@ impl CryptoSneakerApp {
         }
         if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
             self.refresh_entries();
-            self.status_message = Some("This file has expired and was removed.".to_owned());
+            self.status_message = Some("This file has expired.".to_owned());
             return;
         }
         let Some(key) = &self.master_key else {
             return;
         };
-
-        // Clear the clipboard before showing decrypted content.
-        let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
 
         let metadata = entry.metadata.clone();
         let title = metadata.original_name.clone();
@@ -1073,6 +1090,9 @@ impl CryptoSneakerApp {
     /// Best-effort secure deletion of an entry. Deleting a directory marker
     /// also deletes every entry whose virtual path is inside that directory.
     pub fn delete_entry(&mut self, disk_path: &Path) {
+        if self.daily.read_only() {
+            return;
+        }
         self.range_cache.clear();
         let directory_prefix = self
             .entries
@@ -1143,7 +1163,7 @@ impl CryptoSneakerApp {
             self.status_message = Some("Unlock the writable vault first.".into());
             return;
         };
-        match MountedVault::mount_locked(key, &self.vault_dir, lock) {
+        match MountedVault::mount_locked(key, &self.vault_dir, lock, self.daily.read_only()) {
             Ok(mounted) => {
                 let info = mounted.info().clone();
                 self.status_message = Some(format!(
@@ -1188,11 +1208,17 @@ impl CryptoSneakerApp {
             reason
         };
         self.range_cache.clear();
+        self.save_daily();
+        let reason = if self.daily.dirty.is_some() {
+            Some("Could not save pending notes or favorites before locking.".into())
+        } else {
+            reason
+        };
+        self.daily = Default::default();
         self.backups = Default::default();
         self.doctor = Default::default();
         self.scan_only = false;
-        let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
-        self.clipboard_clear_deadline = None;
+        self.clear_private();
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
         if self.config.is_none() && self.master_key.is_none() && self.mount.is_none() {
@@ -1378,6 +1404,12 @@ impl CryptoSneakerApp {
                 let recovery = (|| -> Result<_, crate::mount::MountError> {
                     self.session_lock =
                         Some(Arc::new(crate::mount::VaultLock::acquire(&self.vault_dir)?));
+                    if self.daily.read_only() {
+                        if crate::mount::transaction::pending(&self.vault_dir)? {
+                            return Err(crate::mount::MountError::InvalidOptions);
+                        }
+                        return Ok(None);
+                    }
                     crate::mount::transaction::recover(
                         &self.vault_dir,
                         self.master_key.as_deref().expect("unlocked"),
@@ -1399,6 +1431,10 @@ impl CryptoSneakerApp {
                     ));
                 }
                 self.status_message = Some(status);
+                self.load_daily();
+                if self.daily.mode != daily::Mode::Internal {
+                    self.toggle_mount();
+                }
             }
             Err(error) => {
                 let throttled = matches!(error, AuthError::TooManyAttempts { .. });
@@ -1453,6 +1489,9 @@ impl CryptoSneakerApp {
     /// Disables TOTP for the currently unlocked vault after verifying the
     /// current authenticator code.
     pub fn disable_totp(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         self.totp_settings.error = None;
         let Some(config) = self.config.as_ref() else {
             return;
@@ -1493,6 +1532,9 @@ impl CryptoSneakerApp {
 
     /// Starts enrolling a new TOTP secret for the unlocked vault.
     pub fn begin_enable_totp(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         self.totp_settings.error = None;
         self.totp_settings.code.zeroize();
         self.totp_settings.confirm_code.zeroize();
@@ -1515,6 +1557,9 @@ impl CryptoSneakerApp {
 
     /// Confirms the first code of a pending TOTP enrollment and saves settings.
     pub fn confirm_enable_totp(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         self.totp_settings.error = None;
         let Some(enrollment) = self.totp_settings.enrollment.as_ref() else {
             return;
@@ -1639,12 +1684,18 @@ impl CryptoSneakerApp {
 
     /// Opens the internal editor for a new text file.
     pub fn open_new_editor(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         self.viewer = None;
         self.editor = Some(TextEditorState::new_file());
     }
 
     /// Opens a text entry in the internal editor.
     pub fn open_editor_for_entry(&mut self, index: usize) {
+        if self.daily.read_only() {
+            return;
+        }
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
@@ -1654,7 +1705,7 @@ impl CryptoSneakerApp {
         }
         if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
             self.refresh_entries();
-            self.status_message = Some("This file has expired and was removed.".to_owned());
+            self.status_message = Some("This file has expired.".to_owned());
             return;
         }
         let Some(key) = &self.master_key else {
@@ -1696,6 +1747,9 @@ impl CryptoSneakerApp {
 
     /// Saves the internal editor buffer directly into an encrypted `.vault`.
     pub fn save_editor(&mut self) {
+        if self.daily.read_only() {
+            return;
+        }
         self.range_cache.clear();
         let Some(key) = self.master_key.clone() else {
             if let Some(editor) = &mut self.editor {
@@ -1767,6 +1821,9 @@ impl CryptoSneakerApp {
 
     /// Handles drag-and-drop of files onto the explorer.
     pub fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.daily.read_only() {
+            return;
+        }
         if self.screen != Screen::Explorer
             || self.master_key.is_none()
             || self.job.is_some()
@@ -1785,7 +1842,7 @@ impl CryptoSneakerApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import_files(&dropped);
+            self.preview_import(dropped);
         }
         let hovering: Vec<PathBuf> = ctx.input(|input| {
             input
@@ -1803,6 +1860,8 @@ impl CryptoSneakerApp {
 
 impl Drop for CryptoSneakerApp {
     fn drop(&mut self) {
+        self.save_daily();
+        self.clear_private();
         self.job.take();
         if let Some(mounted) = self.mount.take() {
             if let Err(error) = mounted.normal_unmount() {
@@ -2034,6 +2093,7 @@ fn render_pdf_page(
 }
 
 mod backup;
+pub(crate) mod daily;
 mod doctor_ui;
 mod jobs;
 mod verified;
@@ -2428,7 +2488,7 @@ fn import_directory_contents(
 
 /// Deletes expired entries (and everything under an expired directory marker)
 /// on a best-effort basis and removes them from `entries`.
-fn purge_expired_entries(entries: &mut Vec<VaultEntry>) -> (usize, Vec<String>) {
+fn purge_expired_entries(entries: &mut Vec<VaultEntry>, read_only: bool) -> (usize, Vec<String>) {
     let Ok(now) = unix_timestamp_now() else {
         return (0, Vec::new());
     };
@@ -2452,6 +2512,10 @@ fn purge_expired_entries(entries: &mut Vec<VaultEntry>) -> (usize, Vec<String>) 
         return (0, Vec::new());
     }
 
+    if read_only {
+        entries.retain(|entry| !targets.iter().any(|(path, _)| path == &entry.disk_path));
+        return (0, vec![]);
+    }
     let mut removed_paths = Vec::new();
     let mut errors = Vec::new();
     for (path, relative) in &targets {
@@ -2857,7 +2921,7 @@ mod tests {
             metadata: read_metadata_from_file(&key, &expired_path).unwrap(),
         };
         entries.push(expired_entry);
-        let (removed, purge_errors) = purge_expired_entries(&mut entries);
+        let (removed, purge_errors) = purge_expired_entries(&mut entries, false);
         assert_eq!(removed, 1);
         assert!(purge_errors.is_empty());
         assert!(!expired_path.exists(), "expired container must be deleted");

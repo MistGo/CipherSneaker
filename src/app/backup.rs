@@ -101,7 +101,7 @@ fn regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(super) fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut input = regular(path)?;
     if input.metadata().map_err(err)?.len() > max {
         return Err("Backup metadata exceeds the size limit.".into());
@@ -111,7 +111,12 @@ fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn seal<T: Serialize>(path: &Path, key: &MasterKey, label: &[u8], value: &T) -> Result<()> {
+pub(super) fn seal<T: Serialize>(
+    path: &Path,
+    key: &MasterKey,
+    label: &[u8],
+    value: &T,
+) -> Result<()> {
     let key = MasterKey::from_secret(key.derive_subkey(None, label).map_err(err)?);
     let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(err)?);
     let meta = VaultMetadata::new(
@@ -128,7 +133,7 @@ fn seal<T: Serialize>(path: &Path, key: &MasterKey, label: &[u8], value: &T) -> 
     vf::write_atomic_file(path, &encoded).map_err(err)
 }
 
-fn unseal<T: serde::de::DeserializeOwned>(
+pub(super) fn unseal<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     key: &MasterKey,
     label: &[u8],
@@ -153,7 +158,8 @@ fn payload(i: usize) -> String {
 }
 
 fn allowed(name: &str) -> bool {
-    name == INVENTORY
+    name == super::daily::FILE
+        || name == INVENTORY
         || (vf::has_vault_extension(Path::new(name)) && vf::validate_original_name(name).is_ok())
 }
 
@@ -164,7 +170,10 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, crate::win_security::Fil
     let mut result = BTreeMap::new();
     for entry in fs::read_dir(root).map_err(err)? {
         let entry = entry.map_err(err)?;
-        if !vf::has_vault_extension(&entry.path()) && entry.file_name() != INVENTORY {
+        if !vf::has_vault_extension(&entry.path())
+            && entry.file_name() != INVENTORY
+            && entry.file_name() != super::daily::FILE
+        {
             continue;
         }
         let name = entry
@@ -319,7 +328,9 @@ fn check_item(path: &Path, item: &Item, key: &MasterKey, p: &Progress) -> Result
     if transfer(path, None, p)? != (item.size, item.hash) {
         return Err("Backup file failed checksum verification.".into());
     }
-    if item.name == INVENTORY {
+    if item.name == super::daily::FILE {
+        super::daily::read_book(path, key)?;
+    } else if item.name == INVENTORY {
         let inventory_key = crate::doctor::inventory_key(key).map_err(err)?;
         check_container(path, &inventory_key, p)?;
     } else {
@@ -637,6 +648,10 @@ mod tests {
         setup.save_to_dir(&live).unwrap();
         let config = VaultConfig::load_from_dir(&live).unwrap();
         let key = pass.unlock(&live.join(VAULT_CONFIG_FILE)).unwrap();
+        use crate::app::daily;
+        let mut book = daily::Book::default();
+        book.favorites.insert("example.bin".into());
+        seal(&live.join(daily::FILE), &key, daily::LABEL, &book).unwrap();
         let data = vec![42; 2_100_000];
         let meta = VaultMetadata::new(
             "example.bin",
@@ -661,7 +676,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(&snapshot).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&snapshot).unwrap().count(), 4);
         fs::rename(&file, live.join("second.vault")).unwrap();
         create(&live, &media, &key, &config, &progress).unwrap();
         assert_eq!(fs::read_dir(&media).unwrap().count(), 2);
@@ -683,6 +698,12 @@ mod tests {
         run(Action::Restore, &code).unwrap();
         let restored = only(&out);
         let restored_key = pass.unlock(&restored.join(VAULT_CONFIG_FILE)).unwrap();
+        assert_eq!(
+            daily::read_book(&restored.join(daily::FILE), &restored_key)
+                .unwrap()
+                .favorites,
+            book.favorites
+        );
         let bytes = fs::read(restored.join("example.vault")).unwrap();
         assert_eq!(
             vf::decrypt_bytes(&restored_key, &bytes)

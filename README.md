@@ -96,7 +96,7 @@ cryptographic settings.
   - **medium** — built-in Windows capture components, reported only when they
     own a visible, non-cloaked top-level window;
   - **harmless** — everything else.
-  On a detected screenshot attempt the clipboard is cleared and the UI hides
+  On a detected screenshot attempt the monitor tries to clear the detected image if unchanged and the UI hides
   open content until **Show again**.
 - `CryptProtectMemory` / `CryptUnprotectMemory` and `LockedBuffer`
   (`VirtualLock`) helpers are available for hardening buffers.
@@ -248,7 +248,7 @@ passed as the first command-line argument). It contains:
   text with an unknown extension/MIME type is detected from its content. PDF
   pages are rendered on demand, one page at a time, with no page-count limit.
   Images and PDF files are decrypted in memory as a whole, so their practical
-  limit is available RAM. Text is not selectable, clipboard is cleared on open,
+  limit is available RAM. Text is not selectable, app-owned text is cleared on open,
   and a screenshot alarm hides content until **Show again**.
 - **Executable integrity check** — verifies the SHA-256 stored in an appended
   40-byte trailer (`CSH25601` + digest). A mismatch blocks the UI.
@@ -345,6 +345,35 @@ if another process is writing to it.
   to a new file. It contains the app version, scan type, aggregate counts and
   sizes, and low-space status. Unavailable checks use null. It excludes names,
   paths, content hashes, file data and error messages. Review totals before sharing.
+
+### Daily use
+
+- Choose **Built-in explorer** (default), **Read-only drive** or **Work session**
+  before unlocking. Drive modes try to mount immediately. If WinFsp is missing,
+  the explorer remains available in the chosen mode. Lock to switch modes.
+  Read-only mode blocks vault edits and hides expired entries without purging
+  them. Pending moves require a writable session first. Login attempt counters
+  and the session lock still use disk. External applications can copy data out.
+- Unmount to search virtual paths with **Ctrl+F**, pin files or folders and
+  filter by **Favorites**. Pins refer to paths and do not follow renames.
+  Drag files or folders into the writable explorer to preview counts, bytes
+  and path conflicts. Resolve conflicts before importing.
+- **Password and keyfile** rewraps the same master key. Supply the current
+  keyfile if enabled. Choose a replacement, explicitly remove the requirement
+  or leave the replacement blank to retain the current keyfile. Make a fresh
+  backup and keep the old credentials for older generations.
+- **Secure Notes** supports a basic Markdown preview (headings, bullets and
+  quotes). Drafts save after one idle second. **Ctrl+S** saves a version.
+  Each note retains ten distinct consecutive checkpoints. Restore any as a
+  draft. Notes and pins share an encrypted file, `.cryptosneaker-notes`,
+  included in new backups. Keep this file when copying the vault manually.
+- Text copied through the app uses the Windows
+  [clipboard exclusion format](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats).
+  The timer and **Clear now** check the clipboard sequence before clearing.
+  Third-party clipboard readers can still see the current text. The separate
+  screenshot monitor treats any clipboard image as a possible capture.
+- **Accessibility** adjusts zoom and contrast for this run. Use Tab and
+  Shift+Tab to move focus and Enter to activate buttons.
 
 ### Backup & Restore
 

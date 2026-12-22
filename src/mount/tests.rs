@@ -338,6 +338,11 @@ fn expired_entries_are_skipped_and_removed_on_open() {
     write_atomic_container(&path, &container).unwrap();
     assert!(path.exists());
 
+    let ro =
+        VaultFs::open_mode(master.clone(), &directory.path, DEFAULT_FLUSH_DELAY, true).unwrap();
+    assert!(ro.list_dir(ro.root_id()).unwrap().is_empty());
+    assert!(path.exists());
+    assert!(ro.create("file", false).is_err());
     let fs = VaultFs::open(master, &directory.path).unwrap();
     assert!(fs.list_dir(fs.root_id()).unwrap().is_empty());
     assert!(!path.exists());
@@ -1049,4 +1054,52 @@ fn doctor_excludes_corrupt_copies_and_expired_files_from_duplicates() {
     let r = scan(&dir.path, &key, true, &Progress::default()).unwrap();
     assert_eq!((r.good, r.invalid, r.expired, r.stats.files), (1, 1, 1, 1));
     assert!(r.groups.is_empty());
+}
+
+#[test]
+fn read_only_drive_rejects_all_data_mutations() {
+    let dir = TestDir::new("readonly");
+    let fs = open_vault(&dir);
+    let id = fs.create("a.txt", false).unwrap();
+    fs.write(id, Some(0), b"original", false).unwrap();
+    fs.flush_all().unwrap();
+    drop(fs);
+    let ro = VaultFs::open_mode(master_key(), &dir.path, DEFAULT_FLUSH_DELAY, true).unwrap();
+    let id = ro.lookup("a.txt").unwrap();
+    assert!(ro.create("folder", true).is_err());
+    assert!(ro.write(id, Some(0), b"test", false).is_err());
+    assert!(ro.set_len(id, 0).is_err());
+    assert!(ro.can_delete(id).is_err());
+    assert!(ro.delete(id).is_err());
+    assert!(ro.rename(id, "b.txt", true).is_err());
+    assert_eq!(ro.flush_all().unwrap(), 0);
+    assert_eq!(&**ro.read(id, 0, 8).unwrap(), b"original");
+}
+
+#[cfg(windows)]
+#[test]
+fn native_read_only_drive_when_winfsp_available() {
+    let _guard = NATIVE_MOUNT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = TestDir::new("native-ro");
+    let fs = open_vault(&dir);
+    let id = fs.create("example.txt", false).unwrap();
+    fs.write(id, Some(0), b"original", false).unwrap();
+    fs.flush_all().unwrap();
+    drop(fs);
+    let lock = Arc::new(VaultLock::acquire(&dir.path).unwrap());
+    let mounted = match MountedVault::mount_locked(master_key(), &dir.path, lock, true) {
+        Ok(m) => m,
+        Err(MountError::WinFspMissing) => return,
+        Err(e) => panic!("read-only mount failed: {e}"),
+    };
+    let root = PathBuf::from(format!("{}\\", mounted.info().drive_path));
+    let path = root.join("example.txt");
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert!(fs::write(&path, b"replaced").is_err());
+    assert!(fs::create_dir(root.join("new")).is_err());
+    assert!(fs::remove_file(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    mounted.normal_unmount().unwrap();
 }

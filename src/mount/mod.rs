@@ -166,6 +166,7 @@ struct FsState {
 
 /// Native virtual filesystem backed by encrypted `.vault` containers.
 pub struct VaultFs {
+    read_only: bool,
     vault_dir: PathBuf,
     master_key: Arc<MasterKey>,
     state: Mutex<FsState>,
@@ -197,8 +198,31 @@ impl VaultFs {
         vault_dir: &Path,
         flush_delay: Duration,
     ) -> Result<Arc<Self>, MountError> {
-        transaction::recover(vault_dir, &master_key)?;
+        Self::open_mode(master_key, vault_dir, flush_delay, false)
+    }
+
+    fn writable(&self) -> Result<(), MountError> {
+        if self.read_only {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        }
+        Ok(())
+    }
+
+    fn open_mode(
+        master_key: Arc<MasterKey>,
+        vault_dir: &Path,
+        flush_delay: Duration,
+        read_only: bool,
+    ) -> Result<Arc<Self>, MountError> {
+        if read_only {
+            if transaction::pending(vault_dir)? {
+                return Err(MountError::InvalidOptions);
+            }
+        } else {
+            transaction::recover(vault_dir, &master_key)?;
+        }
         let now_unix = unix_timestamp_now()?;
+        let mut hidden = Vec::new();
         let mut loaded: Vec<(String, VaultMetadata, PathBuf)> = Vec::new();
         {
             for entry in fs::read_dir(vault_dir)? {
@@ -209,7 +233,12 @@ impl VaultFs {
                 }
                 let metadata = read_metadata_from_file(&master_key, &path)?;
                 if metadata.is_expired(now_unix) {
-                    let _ = secure_delete_file(&path);
+                    if read_only && metadata.is_directory {
+                        hidden.push(format!("{}/", metadata.relative_path_str().to_lowercase()));
+                    }
+                    if !read_only {
+                        let _ = secure_delete_file(&path);
+                    }
                     continue;
                 }
                 let Ok(relative) = normalize_path(metadata.relative_path_str()) else {
@@ -221,6 +250,11 @@ impl VaultFs {
                 loaded.push((relative, metadata, path));
             }
         }
+        loaded.retain(|(path, _, _)| {
+            !hidden
+                .iter()
+                .any(|prefix| path.to_lowercase().starts_with(prefix))
+        });
         loaded.sort_by(|left, right| left.0.cmp(&right.0));
 
         let mut state = FsState {
@@ -284,6 +318,7 @@ impl VaultFs {
             state: Mutex::new(state),
             flush_delay,
             last_error: Mutex::new(None),
+            read_only,
             recovery_pending: AtomicBool::new(false),
         }))
     }
@@ -437,6 +472,7 @@ impl VaultFs {
         bytes: &[u8],
         constrained: bool,
     ) -> Result<usize, MountError> {
+        self.writable()?;
         let mut state = self.lock_state()?;
         state.cache.clear();
         let master_key = Arc::clone(&self.master_key);
@@ -491,6 +527,7 @@ impl VaultFs {
     /// Returns [`MountError::NotFound`], [`MountError::IsDirectory`],
     /// [`MountError::Expired`], or decryption errors.
     pub fn set_len(&self, node_id: NodeId, new_size: u64) -> Result<(), MountError> {
+        self.writable()?;
         let mut state = self.lock_state()?;
         state.cache.clear();
         let master_key = Arc::clone(&self.master_key);
@@ -522,6 +559,7 @@ impl VaultFs {
     ///
     /// Returns path, collision, parent-directory or I/O errors.
     pub fn create(&self, path: &str, is_directory: bool) -> Result<NodeId, MountError> {
+        self.writable()?;
         let normalized = normalize_path(path)?;
         if normalized.is_empty() {
             return Err(MountError::AlreadyExists);
@@ -611,6 +649,7 @@ impl VaultFs {
     ///
     /// Returns [`MountError::NotFound`] or [`MountError::DirectoryNotEmpty`].
     pub fn can_delete(&self, node_id: NodeId) -> Result<(), MountError> {
+        self.writable()?;
         let state = self.lock_state()?;
         let node = state.nodes.get(&node_id).ok_or(MountError::NotFound)?;
         if node_id == ROOT_NODE_ID {
@@ -628,6 +667,7 @@ impl VaultFs {
     ///
     /// Returns [`MountError::NotFound`] or [`MountError::DirectoryNotEmpty`].
     pub fn delete(&self, node_id: NodeId) -> Result<(), MountError> {
+        self.writable()?;
         self.can_delete(node_id)?;
         let mut state = self.lock_state()?;
         state.cache.clear();
@@ -651,6 +691,7 @@ impl VaultFs {
     ///
     /// Returns path, collision, non-empty-directory or I/O errors.
     pub fn rename(&self, node_id: NodeId, new_path: &str, replace: bool) -> Result<(), MountError> {
+        self.writable()?;
         let mut new_path = normalize_path(new_path)?;
         if new_path.is_empty() {
             return Err(MountError::InvalidPath);
@@ -1402,6 +1443,7 @@ impl MountedVault {
             master_key,
             vault_dir,
             Arc::new(VaultLock::acquire(vault_dir)?),
+            false,
         )
     }
 
@@ -1409,11 +1451,12 @@ impl MountedVault {
         master_key: Arc<MasterKey>,
         vault_dir: &Path,
         lock: Arc<VaultLock>,
+        read_only: bool,
     ) -> Result<Self, MountError> {
         if lock.path != vault_dir.join(MOUNT_LOCK_FILE) {
             return Err(MountError::InvalidPath);
         }
-        let fs = VaultFs::open(master_key, vault_dir)?;
+        let fs = VaultFs::open_mode(master_key, vault_dir, DEFAULT_FLUSH_DELAY, read_only)?;
         let worker = FlushWorker::start(Arc::clone(&fs))?;
 
         #[cfg(windows)]
