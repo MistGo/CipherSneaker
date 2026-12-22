@@ -243,7 +243,9 @@ impl fmt::Display for VaultError {
         match self {
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::Crypto(error) => write!(formatter, "cryptographic error: {error}"),
-            Self::InvalidMagic => formatter.write_str("not a NullView vault: invalid magic bytes"),
+            Self::InvalidMagic => {
+                formatter.write_str("not a CryptoSneaker vault: invalid magic bytes")
+            }
             Self::InvalidHeaderLength(length) => {
                 write!(formatter, "invalid encrypted header length: {length}")
             }
@@ -1054,7 +1056,7 @@ fn create_temp_file_near(destination_path: &Path) -> Result<(PathBuf, File), Vau
         let mut random = [0u8; 12];
         crypto::fill_random(&mut random)?;
 
-        let mut name = String::from(".nullview-");
+        let mut name = String::from(".cryptosneaker-");
         for byte in random {
             name.push(char::from(HEX[usize::from(byte >> 4)]));
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));

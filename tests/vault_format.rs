@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chacha20poly1305::aead::stream::{EncryptorBE32, Nonce as StreamNonce, StreamBE32};
 use chacha20poly1305::aead::Payload;
 use chacha20poly1305::{Key, XChaCha20Poly1305};
-use nullview::crypto::{self, derive_file_keys, MasterKey, AEAD_TAG_LEN};
-use nullview::vault_format::{
+use cryptosneaker::crypto::{self, derive_file_keys, MasterKey, AEAD_TAG_LEN};
+use cryptosneaker::vault_format::{
     decrypt_bytes, decrypt_file, decrypt_to_writer, encrypt_bytes, encrypt_file, encrypt_reader,
     guess_mime_type, has_vault_extension, metadata_for_path, read_metadata_from_bytes,
     read_metadata_from_file, secure_delete_file, unix_timestamp_now, VaultError, VaultMetadata,
@@ -29,7 +29,10 @@ impl TestDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let name = format!("nullview-test-{label}-{}-{nanos}-{id}", std::process::id());
+        let name = format!(
+            "cryptosneaker-test-{label}-{}-{nanos}-{id}",
+            std::process::id()
+        );
         let path = std::env::temp_dir().join(name);
         fs::create_dir_all(&path).expect("create test directory");
         Self { path }
@@ -106,7 +109,7 @@ fn assert_no_temp_files(directory: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         assert!(
-            !name.starts_with(".nullview-"),
+            !name.starts_with(".cryptosneaker-"),
             "leftover temporary file: {name}"
         );
     }
@@ -868,7 +871,7 @@ fn metadata_validation_rejects_unsafe_names_mime_and_sizes() {
         "text/plain",
         "text/plain; charset=utf-8",
         "image/svg+xml",
-        "application/vnd.nullview+json",
+        "application/vnd.cryptosneaker+json",
     ];
     for mime in valid_mimes {
         assert!(VaultMetadata::new("file.bin", 0, 0, mime).is_ok());

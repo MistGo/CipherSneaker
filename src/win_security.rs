@@ -2,7 +2,7 @@
 //!
 //! The module implements:
 //!
-//! * `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so the NullView window
+//! * `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so the CryptoSneaker window
 //!   appears black in screenshots and screen recordings;
 //! * DPAPI `CryptProtectMemory` / `CryptUnprotectMemory` helpers for idle
 //!   in-memory encryption of key material;
@@ -24,7 +24,7 @@
 //!
 //! Process names are easy to spoof and the built-in list of capture programs
 //! is not exhaustive. The monitor is a warning system; the primary screen
-//! protection is `WDA_EXCLUDEFROMCAPTURE` on the NullView window itself.
+//! protection is `WDA_EXCLUDEFROMCAPTURE` on the CryptoSneaker window itself.
 
 use std::fmt;
 use std::io;
@@ -524,7 +524,7 @@ impl ProcessMitigationReport {
 /// Applies supported process mitigation policies to the current process.
 ///
 /// * `ProcessDynamicCodePolicy` prohibits allocating executable memory and
-///   changing executable protection for the NullView process.
+///   changing executable protection for the CryptoSneaker process.
 /// * `ProcessExtensionPointDisablePolicy` disables legacy extension points
 ///   inherited from the parent environment.
 ///
@@ -690,7 +690,7 @@ impl ThreatMonitor {
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
-            .name("nullview-threat-monitor".to_owned())
+            .name("cryptosneaker-threat-monitor".to_owned())
             .spawn(move || monitor_loop(&sender, &thread_state, &thread_stop))?;
 
         Ok(Self {

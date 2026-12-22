@@ -1,15 +1,19 @@
 [package]
-name = "nullview"
+name = "cryptosneaker"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "Portable encrypted vault with screen-capture protection for Windows 10/11"
+description = "CryptoSneaker: portable encrypted vault with screen-capture protection for Windows 10/11"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [lib]
-name = "nullview"
+name = "cryptosneaker"
 path = "src/lib.rs"
+
+[[bin]]
+name = "CryptoSneaker"
+path = "src/main.rs"
 
 [dependencies]
 # --- Core cryptography (stage 1-2) -----------------------------------------
@@ -37,6 +41,13 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 bytes = "1.12.2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
+# --- Desktop UI and viewers (stage 4) --------------------------------------
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+raw-window-handle = "0.6"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+hayro = "0.10.0"
+rfd = "0.18.0"
+
 [target.'cfg(windows)'.dependencies]
 # --- Windows security and threat monitoring (stage 3) ----------------------
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
@@ -52,12 +63,6 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# --- Added together with their modules later on stage 4 ---------------------
-# Rust 1.100 warns about unused dependencies, so these are declared only when
-# the corresponding code lands:
-#   ui:     eframe 0.38.1 (glow backend, no wgpu), image 0.25.10
-#           (png, jpeg, webp), hayro 0.10.0, rfd 0.18.0
 
 [profile.release]
 opt-level = 3

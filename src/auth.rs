@@ -3,7 +3,7 @@
 //!
 //! # Key model
 //!
-//! NullView does not use the password directly as the file-encryption key.
+//! CryptoSneaker does not use the password directly as the file-encryption key.
 //! Instead:
 //!
 //! 1. A random 256-bit [`MasterKey`] is generated when the vault is created.
@@ -67,7 +67,7 @@ pub const TOTP_STEP_SECONDS: u64 = 30;
 pub const TOTP_SKEW_STEPS: u16 = 1;
 
 /// TOTP issuer shown by authenticator applications.
-pub const TOTP_ISSUER: &str = "NullView";
+pub const TOTP_ISSUER: &str = "CryptoSneaker";
 
 /// TOTP account name shown by authenticator applications.
 pub const TOTP_ACCOUNT: &str = "vault";
@@ -83,15 +83,15 @@ pub const ENTROPY_EVENTS_REQUIRED: usize = 256;
 /// Maximum accepted vault settings file size (bytes).
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
-const AAD_WRAP_MASTER_PASSWORD: &[u8] = b"nullview/v1/config/wrap-master-key/password";
-const AAD_WRAP_MASTER_RECOVERY: &[u8] = b"nullview/v1/config/wrap-master-key/recovery";
-const AAD_TOTP_SECRET: &[u8] = b"nullview/v1/config/totp-secret";
+const AAD_WRAP_MASTER_PASSWORD: &[u8] = b"cryptosneaker/v1/config/wrap-master-key/password";
+const AAD_WRAP_MASTER_RECOVERY: &[u8] = b"cryptosneaker/v1/config/wrap-master-key/recovery";
+const AAD_TOTP_SECRET: &[u8] = b"cryptosneaker/v1/config/totp-secret";
 
-const INFO_PASSWORD_KEK: &[u8] = b"nullview/v1/config/password-kek";
-const INFO_RECOVERY_KEK: &[u8] = b"nullview/v1/config/recovery-kek";
-const INFO_TOTP_KEY: &[u8] = b"nullview/v1/config/totp-key";
-const INFO_SETUP_KDF_SALT: &[u8] = b"nullview/v1/config/kdf-salt";
-const INFO_ENTROPY_SEED: &[u8] = b"nullview/v1/setup/entropy-seed";
+const INFO_PASSWORD_KEK: &[u8] = b"cryptosneaker/v1/config/password-kek";
+const INFO_RECOVERY_KEK: &[u8] = b"cryptosneaker/v1/config/recovery-kek";
+const INFO_TOTP_KEY: &[u8] = b"cryptosneaker/v1/config/totp-key";
+const INFO_SETUP_KDF_SALT: &[u8] = b"cryptosneaker/v1/config/kdf-salt";
+const INFO_ENTROPY_SEED: &[u8] = b"cryptosneaker/v1/setup/entropy-seed";
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const QR_QUIET_ZONE_MODULES: usize = 4;
@@ -1092,7 +1092,7 @@ fn create_config_temp_file(path: &Path) -> Result<(PathBuf, File), AuthError> {
     for _ in 0..16 {
         let mut random = [0u8; 8];
         fill_random(&mut random)?;
-        let mut name = String::from(".nullview-config-");
+        let mut name = String::from(".cryptosneaker-config-");
         for byte in random {
             name.push(char::from(HEX[usize::from(byte >> 4)]));
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -1342,7 +1342,7 @@ impl EntropyCollector {
     #[must_use]
     pub fn new() -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(b"nullview/v1/setup/pointer-entropy");
+        hasher.update(b"cryptosneaker/v1/setup/pointer-entropy");
         Self { hasher, events: 0 }
     }
 

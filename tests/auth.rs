@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nullview::auth::{
+use cryptosneaker::auth::{
     current_unix_time, AuthError, EntropyCollector, Keyfile, QrMatrix, RecoveryCode,
     TotpProvisioning, VaultConfig, VaultSetup, CONFIG_VERSION, ENTROPY_EVENTS_REQUIRED,
     KEYFILE_LEN, MIN_PASSWORD_LEN, RECOVERY_CODE_CHARS, TOTP_ACCOUNT, TOTP_ISSUER,
 };
-use nullview::crypto::{KdfParams, SecretKey};
+use cryptosneaker::crypto::{KdfParams, SecretKey};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -24,7 +24,7 @@ impl TestDir {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "nullview-auth-test-{label}-{}-{nanos}-{id}",
+            "cryptosneaker-auth-test-{label}-{}-{nanos}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create test directory");
@@ -134,7 +134,7 @@ fn assert_no_temp_files(directory: &Path) {
     for entry in fs::read_dir(directory).expect("read test directory") {
         let name = entry.expect("directory entry").file_name();
         assert!(
-            !name.to_string_lossy().starts_with(".nullview-config-"),
+            !name.to_string_lossy().starts_with(".cryptosneaker-config-"),
             "leftover config temp file: {}",
             name.to_string_lossy()
         );
@@ -198,9 +198,9 @@ fn setup_totp_qr_recovery_and_unlock_flow() {
     let recovery_debug = format!("{:?}", setup.recovery_code());
 
     assert_eq!(secret_base32.len(), 32);
-    assert!(uri.starts_with("otpauth://totp/NullView:vault?"));
+    assert!(uri.starts_with("otpauth://totp/CryptoSneaker:vault?"));
     assert!(uri.contains(&format!("secret={secret_base32}")));
-    assert!(uri.contains("issuer=NullView"));
+    assert!(uri.contains("issuer=CryptoSneaker"));
     assert_eq!(recovery_code.len(), RECOVERY_CODE_CHARS + 5);
     assert_eq!(
         RecoveryCode::parse(&recovery_code).unwrap().as_str().len(),

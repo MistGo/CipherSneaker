@@ -1,4 +1,4 @@
-//! Cryptographic building blocks for NullView.
+//! Cryptographic building blocks for CryptoSneaker.
 //!
 //! Only audited RustCrypto primitives are used:
 //!
@@ -54,10 +54,10 @@ pub const MAX_KDF_ITERATIONS: u32 = 16;
 pub const MAX_KDF_PARALLELISM: u32 = 16;
 
 /// HKDF `info` label for the per-file encrypted-header key.
-pub const HKDF_INFO_FILE_HEADER_KEY: &[u8] = b"nullview/v1/file/header-key";
+pub const HKDF_INFO_FILE_HEADER_KEY: &[u8] = b"cryptosneaker/v1/file/header-key";
 
 /// HKDF `info` label for the per-file STREAM body key.
-pub const HKDF_INFO_FILE_BODY_KEY: &[u8] = b"nullview/v1/file/body-key";
+pub const HKDF_INFO_FILE_BODY_KEY: &[u8] = b"cryptosneaker/v1/file/body-key";
 
 /// Errors produced by cryptographic primitives.
 ///

@@ -21,7 +21,7 @@
 //! # Tree index
 //!
 //! Folders cannot be represented by the v1 `.vault` header alone. Mount keeps
-//! an encrypted index file `.nullview-tree.index` (itself a regular `.vault`
+//! an encrypted index file `.cryptosneaker-tree.index` (itself a regular `.vault`
 //! container) that maps virtual paths such as `src/main.rs` to opaque
 //! `.vault` file names. Flat `.vault` files created by the explorer appear at
 //! the drive root automatically.
@@ -70,10 +70,10 @@ use crate::vault_format::{
 };
 
 /// Encrypted tree index stored in the vault folder.
-pub const INDEX_FILE_NAME: &str = ".nullview-tree.index";
+pub const INDEX_FILE_NAME: &str = ".cryptosneaker-tree.index";
 
 /// Internal original name used in the index container header.
-const INDEX_INTERNAL_NAME: &str = "nullview-tree.index";
+const INDEX_INTERNAL_NAME: &str = "cryptosneaker-tree.index";
 
 /// Index format version.
 const INDEX_VERSION: u32 = 1;
@@ -85,7 +85,7 @@ pub const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
 const MAX_VIRTUAL_PATH_BYTES: usize = 2048;
 
 /// Optional prefix for temporary files created by the mount writer.
-const TEMP_FILE_PREFIX: &str = ".nullview-mount-";
+const TEMP_FILE_PREFIX: &str = ".cryptosneaker-mount-";
 
 /// Engine used for a Work Session mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +374,7 @@ impl Shared {
                     )));
                 }
                 if !vault_dir.join(&file.vault_file).is_file() {
-                    // The backing file was removed outside NullView; drop the
+                    // The backing file was removed outside CryptoSneaker; drop the
                     // stale entry rather than showing a broken file.
                     continue;
                 }
@@ -1568,7 +1568,7 @@ impl MountedVault {
 
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
-            .name("nullview-mount-persist".to_owned())
+            .name("cryptosneaker-mount-persist".to_owned())
             .spawn(move || persistence_worker(worker_shared, command_rx))?;
         *shared
             .command_tx
@@ -1886,7 +1886,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos());
             let path = std::env::temp_dir().join(format!(
-                "nullview-mount-test-{label}-{}-{nanos}-{id}",
+                "cryptosneaker-mount-test-{label}-{}-{nanos}-{id}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -2281,7 +2281,7 @@ mod tests {
         let totp = totp_rs::Builder::new()
             .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
             .with_account_name("vault")
-            .with_issuer(Some("NullView"))
+            .with_issuer(Some("CryptoSneaker"))
             .build()
             .unwrap();
         let code = totp.generate(1_700_000_100).to_string();

@@ -1,4 +1,4 @@
-//! NullView — portable encrypted vault with screen-capture protection for
+//! CryptoSneaker — portable encrypted vault with screen-capture protection for
 //! Windows 10/11.
 //!
 //! # Implemented modules
@@ -25,12 +25,16 @@
 //!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
 //!   detection.
 //!
-//! Application state, the `eframe` UI and the binary entry point are added in
-//! the remaining part of stage 4 on top of this library.
+//! On Windows, `app` and `ui` provide the `eframe` desktop application and the
+//! `CryptoSneaker` binary entry point.
 
+#[cfg(windows)]
+pub mod app;
 pub mod auth;
 pub mod crypto;
 pub mod mount;
+#[cfg(windows)]
+pub mod ui;
 pub mod vault_format;
 
 #[cfg(windows)]
