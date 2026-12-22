@@ -70,7 +70,7 @@ fn argon2id_is_deterministic_and_separates_inputs() {
 fn debug_output_redacts_key_material() {
     let secret = SecretKey::from_bytes([0xab; 32]);
     let master = MasterKey::from_bytes([0xcd; 32]);
-    let keys = derive_file_keys(&master, &[0x5a; 16]).unwrap();
+    let keys = derive_file_keys(&master, &[0x5a; 16], 1).unwrap();
 
     let secret_debug = format!("{secret:?}");
     let master_debug = format!("{master:?}");
@@ -108,8 +108,8 @@ fn file_keys_are_deterministic_and_domain_separated() {
     let salt = [0x01u8; 16];
     let other_salt = [0x02u8; 16];
 
-    let first = derive_file_keys(&master, &salt).unwrap();
-    let second = derive_file_keys(&master, &salt).unwrap();
+    let first = derive_file_keys(&master, &salt, 1).unwrap();
+    let second = derive_file_keys(&master, &salt, 1).unwrap();
     assert_eq!(
         first.header_key().expose_secret(),
         second.header_key().expose_secret()
@@ -118,12 +118,36 @@ fn file_keys_are_deterministic_and_domain_separated() {
         first.body_key().expose_secret(),
         second.body_key().expose_secret()
     );
+    assert_eq!(
+        first.footer_key().expose_secret(),
+        second.footer_key().expose_secret()
+    );
     assert_ne!(
         first.header_key().expose_secret(),
         first.body_key().expose_secret()
     );
+    assert_ne!(
+        first.body_key().expose_secret(),
+        first.footer_key().expose_secret()
+    );
 
-    let other_salt_keys = derive_file_keys(&master, &other_salt).unwrap();
+    // Cipher-suite binding: the same master key and salt with another suite
+    // identifier must derive completely different keys.
+    let other_suite_keys = derive_file_keys(&master, &salt, 2).unwrap();
+    assert_ne!(
+        first.header_key().expose_secret(),
+        other_suite_keys.header_key().expose_secret()
+    );
+    assert_ne!(
+        first.body_key().expose_secret(),
+        other_suite_keys.body_key().expose_secret()
+    );
+    assert_ne!(
+        first.footer_key().expose_secret(),
+        other_suite_keys.footer_key().expose_secret()
+    );
+
+    let other_salt_keys = derive_file_keys(&master, &other_salt, 1).unwrap();
     assert_ne!(
         first.header_key().expose_secret(),
         other_salt_keys.header_key().expose_secret()
@@ -133,7 +157,7 @@ fn file_keys_are_deterministic_and_domain_separated() {
         other_salt_keys.body_key().expose_secret()
     );
 
-    let other_master_keys = derive_file_keys(&other_master, &salt).unwrap();
+    let other_master_keys = derive_file_keys(&other_master, &salt, 1).unwrap();
     assert_ne!(
         first.header_key().expose_secret(),
         other_master_keys.header_key().expose_secret()

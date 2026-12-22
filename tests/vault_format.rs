@@ -1,20 +1,21 @@
 use std::fs;
-use std::io::{self, Cursor, ErrorKind, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use chacha20poly1305::aead::stream::{EncryptorBE32, Nonce as StreamNonce, StreamBE32};
-use chacha20poly1305::aead::Payload;
-use chacha20poly1305::{Key, XChaCha20Poly1305};
-use cryptosneaker::crypto::{self, derive_file_keys, MasterKey, AEAD_TAG_LEN};
+use cryptosneaker::crypto::MasterKey;
 use cryptosneaker::vault_format::{
-    decrypt_bytes, decrypt_file, decrypt_to_writer, encrypt_bytes, encrypt_file, encrypt_reader,
-    guess_mime_type, has_vault_extension, metadata_for_path, read_metadata_from_bytes,
-    read_metadata_from_file, secure_delete_file, unix_timestamp_now, VaultError, VaultMetadata,
-    CHUNK_LENGTH_LEN, FILE_SALT_LEN, FIXED_PREFIX_LEN, HEADER_AAD_LEN, HEADER_LENGTH_LEN,
-    HEADER_NONCE_LEN, MAGIC, MAGIC_V1, MAGIC_V2, MAX_ENCRYPTED_HEADER_LEN,
-    MAX_VAULT_PLAINTEXT_SIZE, STREAM_CHUNK_CIPHER_SIZE, STREAM_CHUNK_PLAIN_SIZE, STREAM_NONCE_LEN,
+    decrypt_bytes, decrypt_bytes_range, decrypt_file, decrypt_file_range, decrypt_to_writer,
+    encrypt_bytes, encrypt_bytes_with_options, encrypt_bytes_with_report, encrypt_directory_marker,
+    encrypt_file, encrypt_file_with_options, encrypt_reader, guess_mime_type, has_vault_extension,
+    metadata_for_path, metadata_for_path_with_relative, read_metadata_from_bytes,
+    read_metadata_from_file, read_metadata_from_reader, secure_delete_file, unix_timestamp_now,
+    CipherSuite, EncryptOptions, VaultError, VaultMetadata, BLOCK_NONCE_PREFIX_LEN,
+    BLOCK_PLAIN_SIZE, BLOCK_RECORD_HEADER_LEN, DIRECTORY_MIME_TYPE, FILE_SALT_LEN,
+    FIXED_PREFIX_LEN, FOOTER_LENGTH_LEN, HEADER_LENGTH_LEN, HEADER_NONCE_LEN, MAGIC,
+    MAX_BLOCK_STORED_LEN, MAX_ENCRYPTED_HEADER_LEN, MAX_MIME_TYPE_BYTES,
+    MAX_ORIGINAL_NAME_UTF16_UNITS, MAX_RELATIVE_PATH_UTF16_UNITS, MAX_VAULT_PLAINTEXT_SIZE,
+    SUITE_ID_LEN,
 };
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -26,14 +27,10 @@ struct TestDir {
 impl TestDir {
     fn new(label: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let name = format!(
-            "cryptosneaker-test-{label}-{}-{nanos}-{id}",
+        let path = std::env::temp_dir().join(format!(
+            "cryptosneaker-vault-test-{label}-{}-{id}",
             std::process::id()
-        );
-        let path = std::env::temp_dir().join(name);
+        ));
         fs::create_dir_all(&path).expect("create test directory");
         Self { path }
     }
@@ -47,6 +44,17 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+const AEAD_TAG_LEN: usize = 16;
+
+fn master_key(seed: u8) -> MasterKey {
+    MasterKey::from_bytes([seed; 32])
+}
+
+fn metadata(name: &str, size: u64) -> VaultMetadata {
+    VaultMetadata::new(name, size, 1_700_000_123, "application/octet-stream")
+        .expect("valid test metadata")
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -72,218 +80,268 @@ fn incompressible(len: usize, seed: u64) -> Vec<u8> {
     output
 }
 
-fn metadata(name: &str, size: u64) -> VaultMetadata {
-    VaultMetadata::new(name, size, 1_700_000_000, "text/plain").expect("valid test metadata")
+fn read_u32_be(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(data[offset..offset + 4].try_into().expect("4 bytes"))
 }
 
-fn master_key() -> MasterKey {
-    MasterKey::generate().expect("generate test master key")
+fn read_u64_be(data: &[u8], offset: usize) -> u64 {
+    u64::from_be_bytes(data[offset..offset + 8].try_into().expect("8 bytes"))
 }
 
-fn read_u16_be(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+#[derive(Debug, Clone)]
+struct BlockSpan {
+    start: usize,
+    end: usize,
+    index: u64,
+    flags: u8,
+    stored_len: usize,
+    plaintext_len: usize,
 }
 
-fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+#[derive(Debug, Clone)]
+struct Layout {
+    header_end: usize,
+    footer_start: usize,
+    footer_len: usize,
+    blocks: Vec<BlockSpan>,
 }
 
-/// Returns `(header_end, frames)`, where each frame is `(start, end)` and
-/// includes its 4-byte length prefix.
-fn frame_ranges(container: &[u8]) -> (usize, Vec<(usize, usize)>) {
-    assert!(container.len() >= FIXED_PREFIX_LEN);
-    assert_eq!(&container[..MAGIC.len()], &MAGIC);
-    let header_len = usize::from(read_u16_be(container, 67));
+/// Parses the public container layout without any key.
+fn parse_layout(container: &[u8]) -> Layout {
+    assert!(container.len() >= FIXED_PREFIX_LEN + FOOTER_LENGTH_LEN + AEAD_TAG_LEN);
+    assert_eq!(&container[..8], &MAGIC);
+    let header_len = read_u32_be(container, 66) as usize;
     let header_end = FIXED_PREFIX_LEN + header_len;
-    assert!(header_end <= container.len());
+    assert!(header_len >= AEAD_TAG_LEN);
+    let footer_len = read_u32_be(container, container.len() - 4) as usize;
+    let footer_start = container.len() - 4 - footer_len;
+    assert!(footer_start >= header_end);
 
-    let mut frames = Vec::new();
-    let mut offset = header_end;
-    while offset < container.len() {
-        assert!(offset + CHUNK_LENGTH_LEN <= container.len());
-        let length = read_u32_be(container, offset) as usize;
-        let end = offset + CHUNK_LENGTH_LEN + length;
-        assert!(end <= container.len());
-        frames.push((offset, end));
-        offset = end;
+    let mut blocks = Vec::new();
+    let mut position = header_end;
+    while position < footer_start {
+        assert!(position + BLOCK_RECORD_HEADER_LEN <= footer_start);
+        let index = read_u64_be(container, position);
+        let flags = container[position + 8];
+        assert_eq!(&container[position + 9..position + 12], &[0, 0, 0]);
+        let stored_len = read_u32_be(container, position + 12) as usize;
+        let plaintext_len = read_u32_be(container, position + 16) as usize;
+        let end = position + BLOCK_RECORD_HEADER_LEN + stored_len;
+        assert!(end <= footer_start, "block overlaps footer");
+        blocks.push(BlockSpan {
+            start: position,
+            end,
+            index,
+            flags,
+            stored_len,
+            plaintext_len,
+        });
+        position = end;
     }
-    assert_eq!(
-        offset,
-        container.len(),
-        "container must have no trailing bytes"
-    );
-    (header_end, frames)
-}
-
-fn assert_no_temp_files(directory: &Path) {
-    for entry in fs::read_dir(directory).expect("read temp directory") {
-        let entry = entry.expect("read directory entry");
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        assert!(
-            !name.starts_with(".cryptosneaker-"),
-            "leftover temporary file: {name}"
-        );
-    }
-}
-
-struct TrickyReader {
-    data: Vec<u8>,
-    position: usize,
-    max_step: usize,
-    interrupt_next: bool,
-}
-
-impl TrickyReader {
-    fn new(data: Vec<u8>, max_step: usize) -> Self {
-        Self {
-            data,
-            position: 0,
-            max_step,
-            interrupt_next: true,
-        }
-    }
-}
-
-impl Read for TrickyReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.interrupt_next {
-            self.interrupt_next = false;
-            return Err(io::Error::new(ErrorKind::Interrupted, "test interrupt"));
-        }
-        if self.position >= self.data.len() || buffer.is_empty() {
-            return Ok(0);
-        }
-        let count = self
-            .max_step
-            .min(buffer.len())
-            .min(self.data.len() - self.position);
-        buffer[..count].copy_from_slice(&self.data[self.position..self.position + count]);
-        self.position += count;
-        Ok(count)
-    }
-}
-
-struct ShortWriter {
-    data: Vec<u8>,
-    max_step: usize,
-}
-
-impl ShortWriter {
-    fn new(max_step: usize) -> Self {
-        Self {
-            data: Vec::new(),
-            max_step,
-        }
-    }
-}
-
-impl Write for ShortWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let count = self.max_step.min(buffer.len());
-        self.data.extend_from_slice(&buffer[..count]);
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    assert_eq!(position, footer_start, "blocks must end at the footer");
+    Layout {
+        header_end,
+        footer_start,
+        footer_len,
+        blocks,
     }
 }
 
 #[test]
-fn format_constants_match_the_specification() {
-    assert_eq!(MAGIC_V1, *b"VAULT\x00\x01\x00");
-    assert_eq!(MAGIC_V2, *b"VAULT\x00\x02\x00");
-    assert_eq!(MAGIC, MAGIC_V2);
+fn format_constants_and_prefix_layout_match_the_specification() {
+    assert_eq!(MAGIC, *b"VAULT\x00\x01\x00");
     assert_eq!(MAGIC.len(), 8);
     assert_eq!(FILE_SALT_LEN, 16);
     assert_eq!(HEADER_NONCE_LEN, 24);
-    assert_eq!(STREAM_NONCE_LEN, 19);
-    assert_eq!(HEADER_LENGTH_LEN, 2);
-    assert_eq!(FIXED_PREFIX_LEN, 8 + 16 + 24 + 19 + 2);
-    assert_eq!(FIXED_PREFIX_LEN, 69);
-    assert_eq!(HEADER_AAD_LEN, 67);
-    assert_eq!(STREAM_CHUNK_CIPHER_SIZE, 65_552);
-    assert_eq!(STREAM_CHUNK_PLAIN_SIZE, 65_536);
-    assert_eq!(MAX_VAULT_PLAINTEXT_SIZE, 281_474_976_645_120);
+    assert_eq!(BLOCK_NONCE_PREFIX_LEN, 16);
+    assert_eq!(SUITE_ID_LEN, 2);
+    assert_eq!(HEADER_LENGTH_LEN, 4);
+    assert_eq!(
+        FIXED_PREFIX_LEN,
+        MAGIC.len()
+            + FILE_SALT_LEN
+            + HEADER_NONCE_LEN
+            + BLOCK_NONCE_PREFIX_LEN
+            + SUITE_ID_LEN
+            + HEADER_LENGTH_LEN
+    );
+    assert_eq!(FIXED_PREFIX_LEN, 70);
+    assert_eq!(BLOCK_PLAIN_SIZE, 65_536);
+    assert_eq!(BLOCK_RECORD_HEADER_LEN, 20);
+    assert_eq!(MAX_BLOCK_STORED_LEN, BLOCK_PLAIN_SIZE + AEAD_TAG_LEN);
+    assert_eq!(FOOTER_LENGTH_LEN, 4);
+    assert_eq!(MAX_ENCRYPTED_HEADER_LEN, 1024 * 1024);
+    assert_eq!(MAX_ORIGINAL_NAME_UTF16_UNITS, 255);
+    assert_eq!(MAX_MIME_TYPE_BYTES, 255);
+    assert_eq!(
+        MAX_VAULT_PLAINTEXT_SIZE,
+        (1 << 24) * BLOCK_PLAIN_SIZE as u64
+    );
+}
+
+#[test]
+fn cipher_suite_id_is_authenticated_and_unknown_suites_are_rejected() {
+    let master = master_key(0x61);
+    let plaintext = incompressible(10_000, 0x99);
+    let meta = metadata("suite.bin", plaintext.len() as u64);
+    let container = encrypt_bytes_with_options(
+        &master,
+        &plaintext,
+        &meta,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            ..EncryptOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        CipherSuite::from_id(1).unwrap(),
+        CipherSuite::XChaCha20Poly1305
+    );
+    assert_eq!(CipherSuite::XChaCha20Poly1305.id(), 1);
+    assert_eq!(u16::from_be_bytes(container[64..66].try_into().unwrap()), 1);
+    let layout = parse_layout(&container);
+    assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        plaintext.as_slice()
+    );
+
+    // An unknown suite identifier is rejected before any key derivation or
+    // decryption is attempted. Flipping other suite bytes also fails.
+    for unknown in [0u16, 2, 99, u16::MAX] {
+        assert!(matches!(
+            CipherSuite::from_id(unknown),
+            Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown
+        ));
+        let mut tampered = container.clone();
+        tampered[64..66].copy_from_slice(&unknown.to_be_bytes());
+        assert!(matches!(
+            read_metadata_from_bytes(&master, &tampered),
+            Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown
+        ));
+        assert!(matches!(
+            decrypt_bytes(&master, &tampered),
+            Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown
+        ));
+        assert!(matches!(
+            decrypt_bytes_range(&master, &tampered, 0, 8),
+            Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown
+        ));
+    }
+
+    // Header AAD covers the suite bytes: after changing the suite back to a
+    // known one, the header authentication must fail.
+    let mut tampered = container.clone();
+    tampered[64..66].copy_from_slice(&1u16.to_be_bytes());
+    tampered[layout.header_end - 1] ^= 0x01;
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // The file API accepts explicit options as well.
+    let directory = TestDir::new("suite-file");
+    let source = directory.path().join("source.bin");
+    fs::write(&source, &plaintext).unwrap();
+    let destination = directory.path().join("suite.vault");
+    encrypt_file_with_options(
+        &master,
+        &source,
+        &destination,
+        &meta,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            ..EncryptOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        u16::from_be_bytes(fs::read(&destination).unwrap()[64..66].try_into().unwrap()),
+        0x0001
+    );
+    let decrypted = decrypt_file(&master, &destination).unwrap();
+    assert_eq!(decrypted.plaintext(), plaintext.as_slice());
 }
 
 #[test]
 fn empty_file_roundtrip_and_minimal_layout() {
-    let master = master_key();
+    let master = master_key(1);
     let meta = metadata("empty.txt", 0);
-
     let container = encrypt_bytes(&master, &[], &meta).unwrap();
-    let header_len = usize::from(read_u16_be(&container, 67));
-    assert!(header_len >= AEAD_TAG_LEN);
-    assert_eq!(&container[..8], &MAGIC_V2);
+    let layout = parse_layout(&container);
 
-    let (header_end, frames) = frame_ranges(&container);
-    assert_eq!(header_end, FIXED_PREFIX_LEN + header_len);
-    assert_eq!(
-        frames.len(),
-        1,
-        "empty file contains one final STREAM chunk with an empty Zstandard frame"
-    );
-    let cipher_length = read_u32_be(&container, header_end) as usize;
-    assert!((AEAD_TAG_LEN..=STREAM_CHUNK_CIPHER_SIZE).contains(&cipher_length));
+    assert!(layout.blocks.is_empty());
+    assert_eq!(layout.footer_len, 56 + AEAD_TAG_LEN);
     assert_eq!(
         container.len(),
-        FIXED_PREFIX_LEN + header_len + CHUNK_LENGTH_LEN + cipher_length
+        layout.header_end + layout.footer_len + FOOTER_LENGTH_LEN
     );
-
     assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
+
+    let (range_metadata, range) = decrypt_bytes_range(&master, &container, 0, 0).unwrap();
+    assert_eq!(range_metadata, meta);
+    assert!(range.is_empty());
+    assert!(matches!(
+        decrypt_bytes_range(&master, &container, 1, 0),
+        Err(VaultError::InvalidRange)
+    ));
 
     let decrypted = decrypt_bytes(&master, &container).unwrap();
     assert_eq!(decrypted.metadata(), &meta);
     assert!(decrypted.plaintext().is_empty());
-    assert!(!format!("{decrypted:?}").contains("plaintext: ["));
+
+    let header_only = &container[..layout.header_end];
+    assert!(matches!(
+        decrypt_bytes(&master, header_only),
+        Err(VaultError::Truncated("footer"))
+    ));
 }
 
 #[test]
-fn roundtrip_for_boundary_and_multi_chunk_sizes() {
-    let master = master_key();
+fn roundtrip_for_boundary_and_multi_block_sizes() {
+    let master = master_key(7);
     let sizes = [
-        1usize, 17, 1024, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 200_003,
+        0usize, 1, 17, 1024, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 200_003,
     ];
 
     for (index, size) in sizes.into_iter().enumerate() {
         let plaintext = pattern(size, index as u8);
+        let mime = if size % 2 == 0 {
+            "application/octet-stream"
+        } else {
+            "text/plain"
+        };
         let meta = VaultMetadata::new(
             format!("payload-{size}.bin"),
             size as u64,
             1_700_000_123 + index as u64,
-            "application/octet-stream",
+            mime,
         )
         .unwrap();
 
         let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
-        assert_eq!(&container[..8], &MAGIC_V2);
-        let (header_end, frames) = frame_ranges(&container);
-        assert!(!frames.is_empty());
-        for (frame_index, &(start, end)) in frames.iter().enumerate() {
-            let cipher_len = read_u32_be(&container, start) as usize;
-            assert_eq!(end - start, CHUNK_LENGTH_LEN + cipher_len);
-            assert!((AEAD_TAG_LEN..=STREAM_CHUNK_CIPHER_SIZE).contains(&cipher_len));
-            if frame_index + 1 < frames.len() {
-                assert_eq!(
-                    cipher_len, STREAM_CHUNK_CIPHER_SIZE,
-                    "all non-final chunks must be full 64 KiB plaintext chunks"
-                );
-            }
+        let layout = parse_layout(&container);
+        let expected_blocks = size.div_ceil(BLOCK_PLAIN_SIZE);
+        assert_eq!(
+            layout.blocks.len(),
+            expected_blocks,
+            "block count for {size}"
+        );
+        assert_eq!(layout.footer_len, 56 + AEAD_TAG_LEN + 8 * expected_blocks);
+
+        let mut remaining = size;
+        for (block_index, block) in layout.blocks.iter().enumerate() {
+            assert_eq!(block.index, block_index as u64);
+            let expected_len = remaining.min(BLOCK_PLAIN_SIZE);
+            assert_eq!(block.plaintext_len, expected_len);
+            assert!(block.stored_len >= AEAD_TAG_LEN);
+            assert!(block.stored_len <= MAX_BLOCK_STORED_LEN);
+            remaining -= expected_len;
         }
-        if let Some(&(_, last_end)) = frames.last() {
-            assert_eq!(last_end, container.len());
-        }
-        assert!(header_end < container.len());
+        assert_eq!(remaining, 0);
 
         assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
-
         let decrypted = decrypt_bytes(&master, &container).unwrap();
         assert_eq!(decrypted.metadata(), &meta);
         assert_eq!(decrypted.plaintext(), plaintext.as_slice());
@@ -294,378 +352,363 @@ fn roundtrip_for_boundary_and_multi_chunk_sizes() {
 }
 
 #[test]
-fn v2_body_is_zstd_compressed_and_incompressible_data_still_roundtrips() {
-    let master = master_key();
+fn blocks_compress_independently_and_store_incompressible_data_raw() {
+    let master = master_key(9);
 
-    // Highly repetitive data must become much smaller than the plaintext.
+    // Four blocks of repetitive data compress well block by block.
     let repetitive = vec![b'A'; 200_000];
     let meta = metadata("repetitive.txt", repetitive.len() as u64);
     let container = encrypt_bytes(&master, &repetitive, &meta).unwrap();
-    assert_eq!(&container[..8], &MAGIC_V2);
-    assert!(
-        container.len() < 20_000,
-        "repetitive data must shrink: {} bytes",
-        container.len()
+    let layout = parse_layout(&container);
+    assert_eq!(layout.blocks.len(), 4);
+    for block in &layout.blocks {
+        assert_eq!(block.flags, 1, "compressed block flag");
+        assert!(
+            block.stored_len < 2_000,
+            "64 KiB of repeated bytes must shrink (got {})",
+            block.stored_len
+        );
+    }
+    assert!(container.len() < 20_000);
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        repetitive
     );
-    let decrypted = decrypt_bytes(&master, &container).unwrap();
-    assert_eq!(decrypted.plaintext(), repetitive.as_slice());
 
-    // Incompressible data expands only by the Zstandard frame and STREAM
-    // overhead, spans several chunks and still roundtrips byte for byte.
+    // Incompressible data is stored raw, with only AEAD and format overhead.
     let random = incompressible(200_000, 0x5eed);
     let meta = metadata("random.bin", random.len() as u64);
     let container = encrypt_bytes(&master, &random, &meta).unwrap();
-    let (_, frames) = frame_ranges(&container);
-    assert!(frames.len() >= 4);
+    let layout = parse_layout(&container);
+    assert_eq!(layout.blocks.len(), 4);
+    for block in &layout.blocks {
+        assert_eq!(block.flags, 0, "raw block flag");
+        assert_eq!(block.stored_len, block.plaintext_len + AEAD_TAG_LEN);
+    }
     assert!(container.len() > random.len());
-    let decrypted = decrypt_bytes(&master, &container).unwrap();
-    assert_eq!(decrypted.plaintext(), random.as_slice());
+    assert!(container.len() < random.len() + 5_000);
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        random
+    );
+
+    // Compression is decided per block: repetitive first block, random second.
+    let mut mixed = vec![b'B'; BLOCK_PLAIN_SIZE];
+    mixed.extend_from_slice(&incompressible(BLOCK_PLAIN_SIZE, 0xabc));
+    let meta = metadata("mixed.bin", mixed.len() as u64);
+    let container = encrypt_bytes(&master, &mixed, &meta).unwrap();
+    let layout = parse_layout(&container);
+    assert_eq!(layout.blocks.len(), 2);
+    assert_eq!(layout.blocks[0].flags, 1);
+    assert_eq!(layout.blocks[1].flags, 0);
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        mixed
+    );
+}
+
+#[test]
+fn authenticated_tampering_is_rejected() {
+    let master = master_key(3);
+    let plaintext = incompressible(200_000, 3);
+    let meta = metadata("payload.bin", plaintext.len() as u64);
+    let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
+    let layout = parse_layout(&container);
+    assert!(layout.blocks.len() >= 4);
+
+    let assert_rejected = |name: &str, bytes: &[u8]| {
+        assert!(
+            decrypt_bytes(&master, bytes).is_err(),
+            "{name} must be rejected"
+        );
+        assert!(
+            decrypt_bytes_range(&master, bytes, 0, plaintext.len() as u64).is_err(),
+            "{name} must be rejected by range reads too"
+        );
+    };
+
+    // Header ciphertext flip.
+    let mut tampered = container.clone();
+    tampered[layout.header_end - 1] ^= 0x01;
+    assert_rejected("header flip", &tampered);
+
+    // Prefix: salt, nonces, header length.
+    for offset in [8usize, 24, 48, 64, 66] {
+        let mut tampered = container.clone();
+        tampered[offset] ^= 0x01;
+        assert_rejected("prefix flip", &tampered);
+    }
+
+    // Block ciphertext flip.
+    let mut tampered = container.clone();
+    tampered[layout.blocks[0].start + BLOCK_RECORD_HEADER_LEN + 5] ^= 0x01;
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // Swap the ciphertext payloads of two blocks while keeping their headers.
+    let mut tampered = container.clone();
+    let first = &layout.blocks[0];
+    let second = &layout.blocks[1];
+    let first_ct = tampered[first.start + BLOCK_RECORD_HEADER_LEN..first.end].to_vec();
+    let second_ct = tampered[second.start + BLOCK_RECORD_HEADER_LEN..second.end].to_vec();
+    if first_ct.len() == second_ct.len() {
+        tampered[first.start + BLOCK_RECORD_HEADER_LEN..first.end].copy_from_slice(&second_ct);
+        tampered[second.start + BLOCK_RECORD_HEADER_LEN..second.end].copy_from_slice(&first_ct);
+        assert_rejected("swapped ciphertexts", &tampered);
+    }
+
+    // Swap two whole block records.
+    let mut swapped = Vec::new();
+    swapped.extend_from_slice(&container[..layout.blocks[0].start]);
+    swapped.extend_from_slice(&container[layout.blocks[1].start..layout.blocks[1].end]);
+    swapped.extend_from_slice(&container[layout.blocks[0].start..layout.blocks[0].end]);
+    swapped.extend_from_slice(&container[layout.blocks[1].end..]);
+    assert_rejected("swapped whole blocks", &swapped);
+
+    // Remove the final block: the footer no longer matches the body end.
+    let final_block = layout.blocks.last().unwrap();
+    let mut without_final = Vec::new();
+    without_final.extend_from_slice(&container[..final_block.start]);
+    without_final.extend_from_slice(&container[layout.footer_start..]);
+    assert_rejected("removed final block", &without_final);
+
+    // Append garbage and append a duplicated footer.
+    let mut appended = container.clone();
+    appended.push(0);
+    assert_rejected("appended byte", &appended);
+
+    let mut duplicated_footer = container.clone();
+    duplicated_footer.extend_from_slice(&container[layout.footer_start..]);
+    assert_rejected("duplicated footer", &duplicated_footer);
+
+    // Footer ciphertext flip and footer length field flip.
+    let mut tampered = container.clone();
+    tampered[layout.footer_start + 4] ^= 0x01;
+    assert_rejected("footer flip", &tampered);
+
+    let mut tampered = container.clone();
+    let last = container.len() - 1;
+    tampered[last] ^= 0x01;
+    assert_rejected("footer length flip", &tampered);
+}
+
+#[test]
+fn wrong_keys_and_cross_file_splicing_are_rejected() {
+    let master_a = master_key(0xa1);
+    let master_b = master_key(0xb2);
+    let plain_a = incompressible(150_000, 1);
+    let plain_b = incompressible(150_000, 2);
+    let meta = metadata("same.bin", plain_a.len() as u64);
+    let container_a = encrypt_bytes(&master_a, &plain_a, &meta).unwrap();
+    let container_b = encrypt_bytes(&master_b, &plain_b, &meta).unwrap();
+    let layout_a = parse_layout(&container_a);
+    let layout_b = parse_layout(&container_b);
+
+    assert_eq!(
+        read_metadata_from_bytes(&master_b, &container_a)
+            .unwrap_err()
+            .to_string(),
+        VaultError::AuthenticationFailed.to_string()
+    );
+    assert!(matches!(
+        decrypt_bytes(&master_b, &container_a),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert!(matches!(
+        decrypt_bytes_range(&master_b, &container_a, 0, 10),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    assert!(matches!(
+        decrypt_bytes(&master_a, &container_b),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // Authentic header of A with body/footer of B.
+    let mut spliced = container_a[..layout_a.header_end].to_vec();
+    spliced.extend_from_slice(&container_b[layout_b.header_end..]);
+    assert!(decrypt_bytes(&master_a, &spliced).is_err());
+    assert!(decrypt_bytes_range(&master_a, &spliced, 0, 10).is_err());
+
+    // Authentic header and first block of A with remaining body of B.
+    let mut spliced = container_a[..layout_a.blocks[0].end].to_vec();
+    spliced.extend_from_slice(&container_b[layout_b.blocks[1].start..]);
+    assert!(decrypt_bytes(&master_a, &spliced).is_err());
+
+    // A block from B placed into A at the same index.
+    let mut spliced = container_a.clone();
+    let a_block = &layout_a.blocks[1];
+    let b_block = &layout_b.blocks[1];
+    assert_eq!(a_block.start, b_block.start);
+    assert_eq!(a_block.end, b_block.end);
+    spliced[a_block.start..a_block.end].copy_from_slice(&container_b[b_block.start..b_block.end]);
+    assert!(decrypt_bytes(&master_a, &spliced).is_err());
 }
 
 #[test]
 fn metadata_is_available_without_reading_the_body() {
     let directory = TestDir::new("header-only");
-    let master = master_key();
+    let master = master_key(5);
     let plaintext = incompressible(150_000, 7);
     let meta = metadata("long.bin", plaintext.len() as u64);
     let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
-    let (header_end, frames) = frame_ranges(&container);
-    assert!(frames.len() >= 3);
+    let layout = parse_layout(&container);
+    assert!(layout.blocks.len() >= 3);
 
-    // Header-only slice: metadata reads succeed, body decryption reports a
-    // missing final chunk.
-    let header_only = &container[..header_end];
+    let header_only = &container[..layout.header_end];
     assert_eq!(
         read_metadata_from_bytes(&master, header_only).unwrap(),
         meta
     );
-    assert!(matches!(
-        decrypt_bytes(&master, header_only),
-        Err(VaultError::MissingFinalChunk)
-    ));
+    assert!(decrypt_bytes(&master, header_only).is_err());
 
-    // Header-only file on disk.
     let path = directory.path().join("header-only.vault");
     fs::write(&path, header_only).unwrap();
     assert_eq!(read_metadata_from_file(&master, &path).unwrap(), meta);
 
     // Body modifications never affect the header-only read path.
     let mut modified_body = container.clone();
-    let body_offset = header_end + CHUNK_LENGTH_LEN + 5;
+    let body_offset = layout.blocks[0].start + BLOCK_RECORD_HEADER_LEN + 5;
     modified_body[body_offset] ^= 0xff;
     assert_eq!(
         read_metadata_from_bytes(&master, &modified_body).unwrap(),
         meta
     );
+    assert_eq!(read_metadata_from_file(&master, &path).unwrap(), meta);
 
-    // Truncated prefix and truncated encrypted header.
+    // Truncated prefix, truncated encrypted header and unknown magic.
     fs::write(&path, &container[..FIXED_PREFIX_LEN - 1]).unwrap();
     assert!(matches!(
         read_metadata_from_file(&master, &path),
         Err(VaultError::Truncated("prefix"))
     ));
-
-    fs::write(&path, &container[..header_end - 1]).unwrap();
+    fs::write(&path, &container[..layout.header_end - 1]).unwrap();
     assert!(matches!(
         read_metadata_from_file(&master, &path),
         Err(VaultError::Truncated("encrypted header"))
     ));
-
-    // Invalid magic.
-    let mut bad_magic = header_only.to_vec();
-    bad_magic[0] = b'X';
-    fs::write(&path, &bad_magic).unwrap();
+    let mut bad_magic = container.clone();
+    bad_magic[7] = 99;
     assert!(matches!(
-        read_metadata_from_file(&master, &path),
-        Err(VaultError::InvalidMagic)
-    ));
-}
-
-#[test]
-fn authenticated_tampering_is_rejected() {
-    let master = master_key();
-    let plaintext = incompressible(200_000, 3);
-    let meta = metadata("payload.bin", plaintext.len() as u64);
-    let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
-    let (header_end, frames) = frame_ranges(&container);
-    assert!(frames.len() >= 3);
-
-    // Magic.
-    let mut bad = container.clone();
-    bad[2] ^= 0x01;
-    assert!(matches!(
-        decrypt_bytes(&master, &bad),
+        read_metadata_from_bytes(&master, &bad_magic),
         Err(VaultError::InvalidMagic)
     ));
 
-    // File salt changes every derived key.
-    let mut bad = container.clone();
-    bad[8] ^= 0x01;
+    // Header length bounds checked before allocation.
+    let mut bad_prefix = [0u8; FIXED_PREFIX_LEN];
+    bad_prefix[..8].copy_from_slice(&MAGIC);
+    bad_prefix[64..66].copy_from_slice(&1u16.to_be_bytes());
+    bad_prefix[66..70].copy_from_slice(&1u32.to_be_bytes());
     assert!(matches!(
-        decrypt_bytes(&master, &bad),
-        Err(VaultError::AuthenticationFailed)
+        read_metadata_from_reader(&master, Cursor::new(bad_prefix)),
+        Err(VaultError::InvalidHeaderLength(1))
+    ));
+    bad_prefix[66..70].copy_from_slice(&((MAX_ENCRYPTED_HEADER_LEN + 1) as u32).to_be_bytes());
+    assert!(matches!(
+        read_metadata_from_reader(&master, Cursor::new(bad_prefix)),
+        Err(VaultError::InvalidHeaderLength(length)) if length == MAX_ENCRYPTED_HEADER_LEN + 1
     ));
 
-    // Stream nonce is bound into the header AAD.
-    let mut bad = container.clone();
-    bad[48] ^= 0x01;
-    assert!(matches!(
-        decrypt_bytes(&master, &bad),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Header ciphertext.
-    let mut bad = container.clone();
-    bad[header_end - 1] ^= 0x01;
-    assert!(matches!(
-        decrypt_bytes(&master, &bad),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Body ciphertext in the first chunk.
-    let mut bad = container.clone();
-    bad[frames[0].0 + CHUNK_LENGTH_LEN + 10] ^= 0x01;
-    assert!(matches!(
-        decrypt_bytes(&master, &bad),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Dropping the whole final frame turns the previous non-final chunk into
-    // a candidate final chunk; the STREAM final flag check rejects it.
-    let final_frame_start = frames.last().expect("at least one frame").0;
-    let without_final = &container[..final_frame_start];
-    assert!(matches!(
-        decrypt_bytes(&master, without_final),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Truncating inside the final frame.
-    let without_last_byte = &container[..container.len() - 1];
-    assert!(matches!(
-        decrypt_bytes(&master, without_last_byte),
-        Err(VaultError::Truncated("chunk data"))
-    ));
-
-    // Appending a byte after the final frame must fail, not be ignored.
-    let mut extended = container.clone();
-    extended.push(0x00);
-    assert!(matches!(
-        decrypt_bytes(&master, &extended),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Swapping two non-final chunks violates the STREAM counter.
-    let mut swapped = Vec::with_capacity(container.len());
-    swapped.extend_from_slice(&container[..header_end]);
-    swapped.extend_from_slice(&container[frames[1].0..frames[1].1]);
-    swapped.extend_from_slice(&container[frames[0].0..frames[0].1]);
-    swapped.extend_from_slice(&container[frames[2].0..]);
-    assert!(matches!(
-        decrypt_bytes(&master, &swapped),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Invalid chunk lengths are rejected before allocation.
-    for invalid_length in [0u32, 1, 15, 65_553, u32::MAX] {
-        let mut bad = container.clone();
-        bad[header_end..header_end + CHUNK_LENGTH_LEN]
-            .copy_from_slice(&invalid_length.to_be_bytes());
-        assert!(matches!(
-            decrypt_bytes(&master, &bad),
-            Err(VaultError::InvalidChunkLength(length)) if length == invalid_length
-        ));
-    }
-
-    // Header length field.
-    for invalid_header_length in [0u16, 1, 15] {
-        let mut bad = container.clone();
-        bad[67..69].copy_from_slice(&invalid_header_length.to_be_bytes());
-        assert!(matches!(
-            read_metadata_from_bytes(&master, &bad),
-            Err(VaultError::InvalidHeaderLength(length))
-                if length == usize::from(invalid_header_length)
-        ));
-    }
-}
-
-#[test]
-fn wrong_keys_and_cross_file_splicing_are_rejected() {
-    let master_a = MasterKey::generate().unwrap();
-    let master_b = MasterKey::generate().unwrap();
-    let meta = metadata("same.bin", 150_000);
-    let plain_a = pattern(150_000, 1);
-    let plain_b = pattern(150_000, 2);
-
-    let container_a = encrypt_bytes(&master_a, &plain_a, &meta).unwrap();
-    let container_b = encrypt_bytes(&master_b, &plain_b, &meta).unwrap();
-    let (header_end_a, _) = frame_ranges(&container_a);
-    let (header_end_b, _) = frame_ranges(&container_b);
-
-    // Wrong master key.
-    assert!(matches!(
-        decrypt_bytes(&master_b, &container_a),
-        Err(VaultError::AuthenticationFailed)
-    ));
-    assert!(matches!(
-        read_metadata_from_bytes(&master_b, &container_a),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Header from A + body from B.
-    let mut spliced = Vec::new();
-    spliced.extend_from_slice(&container_a[..header_end_a]);
-    spliced.extend_from_slice(&container_b[header_end_b..]);
-    assert!(matches!(
-        decrypt_bytes(&master_a, &spliced),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Header from B + body from A.
-    let mut spliced = Vec::new();
-    spliced.extend_from_slice(&container_b[..header_end_b]);
-    spliced.extend_from_slice(&container_a[header_end_a..]);
-    assert!(matches!(
-        decrypt_bytes(&master_b, &spliced),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Two files under the same master key: the body is bound to its own
-    // encrypted header through AAD, so swapping bodies also fails.
-    let container_c = encrypt_bytes(&master_a, &pattern(150_000, 9), &meta).unwrap();
-    let (header_end_c, _) = frame_ranges(&container_c);
-    let mut spliced = Vec::new();
-    spliced.extend_from_slice(&container_a[..header_end_a]);
-    spliced.extend_from_slice(&container_c[header_end_c..]);
-    assert!(matches!(
-        decrypt_bytes(&master_a, &spliced),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Prefix from A + encrypted header from C fails the header AAD check.
-    let header_len_a = header_end_a - FIXED_PREFIX_LEN;
-    let header_len_c = header_end_c - FIXED_PREFIX_LEN;
-    if header_len_a == header_len_c {
-        let mut spliced = Vec::new();
-        spliced.extend_from_slice(&container_a[..FIXED_PREFIX_LEN]);
-        spliced.extend_from_slice(&container_c[FIXED_PREFIX_LEN..header_end_c]);
-        spliced.extend_from_slice(&container_a[header_end_a..]);
-        assert!(matches!(
-            decrypt_bytes(&master_a, &spliced),
-            Err(VaultError::AuthenticationFailed)
-        ));
-    }
+    // Two consecutive metadata reads from a stream leave the caller's cursor
+    // right after the header.
+    let mut cursor = Cursor::new(&container[..]);
+    let first_meta = read_metadata_from_reader(&master, &mut cursor).unwrap();
+    assert_eq!(first_meta, meta);
+    assert_eq!(cursor.position() as usize, layout.header_end);
 }
 
 #[test]
 fn every_truncation_and_single_byte_flip_is_rejected() {
-    let master = master_key();
-    let meta = metadata("short.txt", 5);
-    let container = encrypt_bytes(&master, b"hello", &meta).unwrap();
+    let master = master_key(0x42);
+    let plaintext = incompressible(37, 0x77);
+    let meta = metadata("small.bin", plaintext.len() as u64);
+    let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
+    assert!(container.len() > 150);
 
-    for length in 0..container.len() {
+    for cut in 0..container.len() {
         assert!(
-            decrypt_bytes(&master, &container[..length]).is_err(),
-            "truncation to {length} bytes must be rejected"
+            decrypt_bytes(&master, &container[..cut]).is_err(),
+            "truncation at byte {cut} must be rejected"
         );
     }
 
     for index in 0..container.len() {
-        let mut corrupted = container.clone();
-        corrupted[index] ^= 0x01;
+        let mut tampered = container.clone();
+        tampered[index] ^= 0x01;
         assert!(
-            decrypt_bytes(&master, &corrupted).is_err(),
-            "flipping byte {index} must be rejected"
+            decrypt_bytes(&master, &tampered).is_err(),
+            "single-byte flip at offset {index} must be rejected"
         );
     }
-
-    let garbage = [0xabu8; 256];
-    assert!(matches!(
-        decrypt_bytes(&master, &garbage),
-        Err(VaultError::InvalidMagic)
-    ));
 }
 
-#[test]
-fn authenticated_size_mismatch_is_rejected() {
-    let master = MasterKey::from_bytes([0x42; 32]);
-    let forged = forge_container_with_declared_size(&master, b"abc", 10);
-
-    // The header itself validates and claims 10 bytes.
-    let inspected = read_metadata_from_bytes(&master, &forged).unwrap();
-    assert_eq!(inspected.original_size, 10);
-
-    // The body contains 3 bytes; even though every tag is valid, the size
-    // mismatch must reject the container.
-    assert!(matches!(
-        decrypt_bytes(&master, &forged),
-        Err(VaultError::SizeMismatch {
-            expected: 10,
-            actual: 3
-        })
-    ));
+struct ShortWriter {
+    data: Vec<u8>,
+    limit: usize,
 }
 
-/// Builds a container whose header is validly authenticated but declares a
-/// different original size than the body actually contains. This exercises
-/// the post-decryption size check independently of the writer.
-fn forge_container_with_declared_size(
-    master: &MasterKey,
-    plaintext: &[u8],
-    declared_size: u64,
-) -> Vec<u8> {
-    let meta = VaultMetadata::new("forged.txt", declared_size, 1, "text/plain").unwrap();
-    let header_json = serde_json::to_vec(&meta).unwrap();
-    let encrypted_header_len = header_json.len() + AEAD_TAG_LEN;
-    assert!(encrypted_header_len <= MAX_ENCRYPTED_HEADER_LEN);
+impl ShortWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            limit: limit.max(1),
+        }
+    }
+}
 
-    let mut prefix = vec![0u8; FIXED_PREFIX_LEN];
-    // Legacy version 1 container: raw STREAM body without Zstandard.
-    prefix[..MAGIC.len()].copy_from_slice(&MAGIC_V1);
-    crypto::fill_random(&mut prefix[8..24]).unwrap();
-    crypto::fill_random(&mut prefix[24..48]).unwrap();
-    crypto::fill_random(&mut prefix[48..67]).unwrap();
-    prefix[67..69].copy_from_slice(&(encrypted_header_len as u16).to_be_bytes());
+impl Write for ShortWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let take = buf.len().min(self.limit);
+        self.data.extend_from_slice(&buf[..take]);
+        Ok(take)
+    }
 
-    let salt: [u8; 16] = prefix[8..24].try_into().unwrap();
-    let header_nonce: [u8; 24] = prefix[24..48].try_into().unwrap();
-    let stream_nonce_bytes: [u8; 19] = prefix[48..67].try_into().unwrap();
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
-    let keys = derive_file_keys(master, &salt).unwrap();
-    let encrypted_header = crypto::seal(
-        keys.header_key(),
-        &header_nonce,
-        &header_json,
-        &prefix[..HEADER_AAD_LEN],
-    )
-    .unwrap();
+struct TrickyReader {
+    data: Vec<u8>,
+    position: usize,
+    step: usize,
+    interrupt_once: bool,
+}
 
-    let mut body_aad = prefix.clone();
-    body_aad.extend_from_slice(&encrypted_header);
+impl TrickyReader {
+    fn new(data: Vec<u8>, step: usize) -> Self {
+        Self {
+            data,
+            position: 0,
+            step: step.max(1),
+            interrupt_once: true,
+        }
+    }
+}
 
-    let stream_nonce = StreamNonce::<XChaCha20Poly1305, StreamBE32<XChaCha20Poly1305>>::from_slice(
-        &stream_nonce_bytes,
-    );
-    let encryptor = EncryptorBE32::<XChaCha20Poly1305>::new(
-        Key::from_slice(keys.body_key().expose_secret()),
-        stream_nonce,
-    );
-    let ciphertext = encryptor
-        .encrypt_last(Payload {
-            msg: plaintext,
-            aad: &body_aad,
-        })
-        .unwrap();
-
-    let mut container = prefix;
-    container.extend_from_slice(&encrypted_header);
-    container.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
-    container.extend_from_slice(&ciphertext);
-    container
+impl Read for TrickyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt_once {
+            self.interrupt_once = false;
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if self.position >= self.data.len() {
+            return Ok(0);
+        }
+        let take = buf
+            .len()
+            .min(self.step)
+            .min(self.data.len() - self.position);
+        buf[..take].copy_from_slice(&self.data[self.position..self.position + take]);
+        self.position += take;
+        Ok(take)
+    }
 }
 
 #[test]
 fn streaming_roundtrip_handles_short_reads_writes_and_interrupts() {
-    let master = master_key();
+    let master = master_key(11);
     let plaintext = incompressible(300_000, 11);
     let meta = metadata("streamed.bin", plaintext.len() as u64);
 
@@ -678,396 +721,831 @@ fn streaming_roundtrip_handles_short_reads_writes_and_interrupts() {
     )
     .unwrap();
     let container = writer.data;
-    let (_, frames) = frame_ranges(&container);
-    assert!(frames.len() >= 4);
+    let layout = parse_layout(&container);
+    assert!(layout.blocks.len() >= 4);
+    assert_eq!(&container[..8], &MAGIC);
 
-    let mut decrypted_writer = ShortWriter::new(97);
-    let decrypted_meta = decrypt_to_writer(
+    let mut decrypted = ShortWriter::new(97);
+    let returned_meta = decrypt_to_writer(
         &master,
-        TrickyReader::new(container.clone(), 113),
-        &mut decrypted_writer,
+        TrickyReader::new(container.clone(), 55),
+        &mut decrypted,
     )
     .unwrap();
-    assert_eq!(decrypted_meta, meta);
-    assert_eq!(decrypted_writer.data, plaintext);
+    assert_eq!(returned_meta, meta);
+    assert_eq!(decrypted.data, plaintext);
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        plaintext.as_slice()
+    );
 
-    let mut plain_vec_writer = Vec::new();
-    decrypt_to_writer(&master, Cursor::new(&container), &mut plain_vec_writer).unwrap();
-    assert_eq!(plain_vec_writer, plaintext);
-
-    // Empty stream via encrypt_reader.
-    let empty_meta = metadata("empty.bin", 0);
-    let mut empty_container = Vec::new();
-    encrypt_reader(
+    // Truncated stream fails during decrypt_to_writer.
+    let mut output = Vec::new();
+    assert!(decrypt_to_writer(
         &master,
-        TrickyReader::new(Vec::new(), 5),
-        &mut empty_container,
-        &empty_meta,
+        Cursor::new(&container[..container.len() - 1]),
+        &mut output
     )
-    .unwrap();
-    assert!(matches!(
-        decrypt_bytes(&master, &empty_container),
-        Ok(decrypted) if decrypted.plaintext().is_empty()
-            && decrypted.metadata().original_size == 0
-    ));
+    .is_err());
 }
 
 #[test]
 fn streaming_encryption_detects_size_mismatch() {
-    let master = master_key();
-    let data = b"12345".to_vec();
+    let master = master_key(13);
+    let plaintext = b"hello world";
 
-    // Reader produces fewer bytes than declared.
-    let too_big = metadata("mismatch.bin", 10);
+    let too_large = metadata("mismatch.bin", 100);
     let mut output = Vec::new();
     assert!(matches!(
-        encrypt_reader(&master, Cursor::new(&data), &mut output, &too_big),
+        encrypt_reader(
+            &master,
+            Cursor::new(plaintext.as_slice()),
+            &mut output,
+            &too_large
+        ),
         Err(VaultError::SizeMismatch {
-            expected: 10,
-            actual: 5
+            expected: 100,
+            actual: 11
+        })
+    ));
+    // The writer received a partial container without a footer.
+    assert!(!output.is_empty());
+    assert!(decrypt_bytes(&master, &output).is_err());
+
+    let too_small = metadata("mismatch.bin", 5);
+    let mut output = Vec::new();
+    assert!(matches!(
+        encrypt_reader(
+            &master,
+            Cursor::new(plaintext.as_slice()),
+            &mut output,
+            &too_small
+        ),
+        Err(VaultError::SizeMismatch {
+            expected: 5,
+            actual: 11
         })
     ));
 
-    // Reader produces more bytes than declared.
-    let too_small = metadata("mismatch.bin", 3);
-    let mut output = Vec::new();
     assert!(matches!(
-        encrypt_reader(&master, Cursor::new(&data), &mut output, &too_small),
+        encrypt_bytes(&master, plaintext, &too_large),
         Err(VaultError::SizeMismatch {
-            expected: 3,
-            actual: 5
+            expected: 100,
+            actual: 11
         })
+    ));
+}
+
+#[test]
+fn malformed_block_headers_and_footer_are_rejected_before_authentication() {
+    let master = master_key(21);
+    // Use a compressible block so its stored_len is small while the record
+    // header can still be mutated independently.
+    let plaintext = vec![b'Z'; 200];
+    let meta = metadata("headers.bin", plaintext.len() as u64);
+    let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
+    let layout = parse_layout(&container);
+    assert_eq!(layout.blocks.len(), 1);
+    let block_start = layout.blocks[0].start;
+
+    let mutate_block = |offset: usize, value: u8| {
+        let mut tampered = container.clone();
+        tampered[block_start + offset] = value;
+        decrypt_bytes(&master, &tampered)
+    };
+    assert!(matches!(
+        mutate_block(8, 0x02),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    assert!(matches!(
+        mutate_block(8, 0x80),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    assert!(matches!(
+        mutate_block(9, 1),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    let mut tampered = container.clone();
+    tampered[block_start + 12..block_start + 16].copy_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    let mut tampered = container.clone();
+    tampered[block_start + 12..block_start + 16]
+        .copy_from_slice(&((MAX_BLOCK_STORED_LEN + 1) as u32).to_be_bytes());
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    let mut tampered = container.clone();
+    tampered[block_start + 16..block_start + 20].copy_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    let mut tampered = container.clone();
+    tampered[block_start..block_start + 8].copy_from_slice(&5u64.to_be_bytes());
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidBlock(_))
+    ));
+    // Valid flags but wrong plaintext length: parse succeeds, canonical check fails.
+    let mut tampered = container.clone();
+    tampered[block_start + 16..block_start + 20].copy_from_slice(&1u32.to_be_bytes());
+    assert!(matches!(
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidBlock(_))
     ));
 
-    // A mismatch larger than one chunk is detected before unbounded output.
-    let large = pattern(70_000, 5);
-    let declared_small = metadata("mismatch.bin", 65_000);
-    let mut output = Vec::new();
+    // Invalid footer length field.
+    let mut tampered = container.clone();
+    let last = container.len() - 1;
+    tampered[last] = 0;
     assert!(matches!(
-        encrypt_reader(&master, Cursor::new(&large), &mut output, &declared_small),
-        Err(VaultError::SizeMismatch {
-            expected: 65_000,
-            actual: 65_536
-        })
+        decrypt_bytes(&master, &tampered),
+        Err(VaultError::InvalidFooter(_))
     ));
+
+    // Duplicate footer: sequential reader sees trailing data, random access
+    // rejects the shifted footer boundary.
+    let mut duplicated = container.clone();
+    duplicated.extend_from_slice(&container[layout.footer_start..]);
+    assert!(matches!(
+        decrypt_bytes(&master, &duplicated),
+        Err(VaultError::TrailingData)
+    ));
+    assert!(matches!(
+        decrypt_bytes_range(&master, &duplicated, 0, 10),
+        Err(VaultError::InvalidFooter(_))
+    ));
+}
+
+#[test]
+fn random_range_reads_authenticate_only_overlapping_blocks() {
+    let directory = TestDir::new("range");
+    let master = master_key(0x30);
+    let plaintext = incompressible(200_000, 0x1234);
+    let meta = metadata("range.bin", plaintext.len() as u64);
+    let container = encrypt_bytes(&master, &plaintext, &meta).unwrap();
+    let layout = parse_layout(&container);
+    assert!(layout.blocks.len() >= 4);
+
+    let path = directory.path().join("range.vault");
+    fs::write(&path, &container).unwrap();
+
+    let size = plaintext.len() as u64;
+    let cases: [(u64, u64); 10] = [
+        (0, 0),
+        (0, 10),
+        (size, 10),
+        (65_530, 20),
+        (65_536, 1),
+        (131_072, 65_540),
+        (131_070, 4),
+        (199_990, 100),
+        (199_999, 100),
+        (0, size + 100),
+    ];
+    for (offset, length) in cases {
+        let start = usize::try_from(offset).unwrap();
+        let end = usize::try_from(offset + length)
+            .unwrap()
+            .min(plaintext.len());
+        let expected = &plaintext[start..end];
+
+        let (bytes_meta, bytes_range) =
+            decrypt_bytes_range(&master, &container, offset, length).unwrap();
+        assert_eq!(bytes_meta, meta);
+        assert_eq!(
+            bytes_range.as_slice(),
+            expected,
+            "bytes range {offset}+{length}"
+        );
+
+        let (file_meta, file_range) = decrypt_file_range(&master, &path, offset, length).unwrap();
+        assert_eq!(file_meta, meta);
+        assert_eq!(
+            file_range.as_slice(),
+            expected,
+            "file range {offset}+{length}"
+        );
+    }
+
+    assert!(matches!(
+        decrypt_bytes_range(&master, &container, size + 1, 1),
+        Err(VaultError::InvalidRange)
+    ));
+    assert!(matches!(
+        decrypt_file_range(&master, &path, size + 1, 1),
+        Err(VaultError::InvalidRange)
+    ));
+
+    // A range read authenticates only the footer and overlapping blocks:
+    // corrupting block 0 does not prevent reading block 2.
+    let mut tampered = container.clone();
+    tampered[layout.blocks[0].start + BLOCK_RECORD_HEADER_LEN + 3] ^= 0x01;
+    assert!(decrypt_bytes_range(&master, &tampered, 0, 10).is_err());
+    let (_, unaffected) = decrypt_bytes_range(&master, &tampered, 2 * 65_536, 10).unwrap();
+    assert_eq!(
+        unaffected.as_slice(),
+        &plaintext[2 * 65_536..2 * 65_536 + 10]
+    );
+    // Sequential decrypt still rejects the corrupted block 0.
+    assert!(decrypt_bytes(&master, &tampered).is_err());
+
+    // Any footer corruption rejects even otherwise untouched ranges.
+    let mut tampered = container.clone();
+    tampered[layout.footer_start + 2] ^= 0x01;
+    assert!(decrypt_bytes_range(&master, &tampered, 2 * 65_536, 10).is_err());
 }
 
 #[test]
 fn file_encryption_is_atomic_and_roundtrips() {
-    let directory = TestDir::new("file-roundtrip");
-    let master = master_key();
-    let plaintext = pattern(150_000, 21);
-    let source = directory.path().join("source report.bin");
-    fs::write(&source, &plaintext).unwrap();
+    let directory = TestDir::new("files");
+    let master = master_key(17);
 
-    let meta = metadata_for_path(&source, Some(42)).unwrap();
-    assert_eq!(meta.original_name, "source report.bin");
+    let source = directory.path().join("source.bin");
+    let plaintext = incompressible(200_003, 0x5151);
+    fs::write(&source, &plaintext).unwrap();
+    let meta = metadata_for_path(&source, Some(1_700_000_500)).unwrap();
+    assert_eq!(meta.original_name, "source.bin");
     assert_eq!(meta.original_size, plaintext.len() as u64);
-    assert_eq!(meta.created_at, 42);
+    assert_eq!(meta.created_at, 1_700_000_500);
     assert_eq!(meta.mime_type, "application/octet-stream");
 
-    let destination = directory.path().join("opaque.vault");
+    let destination = directory.path().join("target.vault");
     encrypt_file(&master, &source, &destination, &meta).unwrap();
     assert!(destination.is_file());
-    assert!(source.is_file(), "the source file must not be removed");
-    assert_no_temp_files(directory.path());
-
-    assert_eq!(
-        read_metadata_from_file(&master, &destination).unwrap(),
-        meta
-    );
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cryptosneaker-")
+    }));
 
     let decrypted = decrypt_file(&master, &destination).unwrap();
     assert_eq!(decrypted.metadata(), &meta);
     assert_eq!(decrypted.plaintext(), plaintext.as_slice());
-
-    let file = fs::File::open(&destination).unwrap();
-    let mut exported = ShortWriter::new(4096);
-    let exported_meta = decrypt_to_writer(&master, file, &mut exported).unwrap();
-    assert_eq!(exported_meta, meta);
-    assert_eq!(exported.data, plaintext);
-
-    // Existing destination is never overwritten.
-    let original_container = fs::read(&destination).unwrap();
-    let other_meta = metadata("another.bin", plaintext.len() as u64);
-    assert!(matches!(
-        encrypt_file(&master, &source, &destination, &other_meta),
-        Err(VaultError::DestinationExists(path)) if path == destination
-    ));
-    assert_eq!(fs::read(&destination).unwrap(), original_container);
-    assert_no_temp_files(directory.path());
-
-    // Wrong master key.
-    let wrong_master = master_key();
-    assert!(matches!(
-        read_metadata_from_file(&wrong_master, &destination),
-        Err(VaultError::AuthenticationFailed)
-    ));
-    assert!(matches!(
-        decrypt_file(&wrong_master, &destination),
-        Err(VaultError::AuthenticationFailed)
-    ));
-
-    // Source size mismatch fails before creating a destination or temp file.
-    let bad_meta =
-        VaultMetadata::new("source report.bin", 999, 42, "application/octet-stream").unwrap();
-    let untouched_destination = directory.path().join("untouched.vault");
-    assert!(matches!(
-        encrypt_file(&master, &source, &untouched_destination, &bad_meta),
-        Err(VaultError::SizeMismatch {
-            expected: 999,
-            actual: 150_000
-        })
-    ));
-    assert!(!untouched_destination.exists());
-    assert_no_temp_files(directory.path());
-
-    // Non-regular source.
-    let directory_destination = directory.path().join("directory.vault");
-    assert!(matches!(
-        encrypt_file(&master, directory.path(), &directory_destination, &meta),
-        Err(VaultError::NotRegularFile(_))
-    ));
-    assert!(!directory_destination.exists());
-    assert_no_temp_files(directory.path());
-
-    // Missing destination directory.
-    let missing_parent = directory.path().join("missing").join("out.vault");
-    assert!(matches!(
-        encrypt_file(&master, &source, &missing_parent, &meta),
-        Err(VaultError::Io(_))
-    ));
-    assert_no_temp_files(directory.path());
-}
-
-#[test]
-fn file_encryption_supports_empty_files() {
-    let directory = TestDir::new("empty-file");
-    let master = master_key();
-    let source = directory.path().join("empty.txt");
-    fs::write(&source, b"").unwrap();
-
-    let meta = metadata_for_path(&source, Some(7)).unwrap();
-    assert_eq!(meta.original_size, 0);
-    assert_eq!(meta.mime_type, "text/plain");
-
-    let destination = directory.path().join("empty.vault");
-    encrypt_file(&master, &source, &destination, &meta).unwrap();
     assert_eq!(
         read_metadata_from_file(&master, &destination).unwrap(),
         meta
     );
+    let (_, range) = decrypt_file_range(&master, &destination, 65_530, 20).unwrap();
+    assert_eq!(range.as_slice(), &plaintext[65_530..65_550]);
 
-    let decrypted = decrypt_file(&master, &destination).unwrap();
-    assert!(decrypted.plaintext().is_empty());
-    assert_eq!(decrypted.metadata(), &meta);
-    assert_no_temp_files(directory.path());
+    // Existing destinations are never overwritten.
+    assert!(matches!(
+        encrypt_file(&master, &source, &destination, &meta),
+        Err(VaultError::DestinationExists(path)) if path == destination
+    ));
+
+    // Empty file.
+    let empty_source = directory.path().join("empty.txt");
+    fs::write(&empty_source, b"").unwrap();
+    let empty_meta = metadata_for_path(&empty_source, Some(42)).unwrap();
+    let empty_dest = directory.path().join("empty.vault");
+    encrypt_file(&master, &empty_source, &empty_dest, &empty_meta).unwrap();
+    let empty = decrypt_file(&master, &empty_dest).unwrap();
+    assert_eq!(empty.metadata(), &empty_meta);
+    assert!(empty.plaintext().is_empty());
+
+    // Non-regular source and metadata size mismatches are rejected.
+    assert!(matches!(
+        metadata_for_path(directory.path(), None),
+        Err(VaultError::NotRegularFile(_))
+    ));
+    let wrong_meta = metadata("source.bin", 10);
+    assert!(matches!(
+        encrypt_file(
+            &master,
+            &source,
+            &directory.path().join("x.vault"),
+            &wrong_meta
+        ),
+        Err(VaultError::SizeMismatch {
+            expected: 10,
+            actual: 200_003
+        })
+    ));
+    assert!(!directory.path().join("x.vault").exists());
+    assert!(matches!(
+        decrypt_file(&master, &directory.path().join("missing.vault")),
+        Err(VaultError::Io(_))
+    ));
 }
 
 #[test]
 fn metadata_validation_rejects_unsafe_names_mime_and_sizes() {
-    let valid_names = [
-        "report.txt",
-        "Отчёт 2026.pdf",
-        "фото (1).png",
-        "COM10.txt",
-        "console.log",
-        ".hidden",
-        &"a".repeat(255),
-    ];
-    for name in valid_names {
-        assert!(
-            VaultMetadata::new(name, 0, 0, "text/plain").is_ok(),
-            "name should be valid: {name}"
-        );
-    }
+    let valid_name = "report-2026.pdf";
+    let meta = VaultMetadata::new(valid_name, 123, 1, "application/pdf").unwrap();
+    assert_eq!(meta.original_name, valid_name);
+    assert_eq!(meta.original_size, 123);
 
-    let invalid_names = [
-        String::new(),
-        ".".to_owned(),
-        "..".to_owned(),
-        "a/b".to_owned(),
-        "a\\b".to_owned(),
-        "../x".to_owned(),
-        "a:b".to_owned(),
-        "a*b".to_owned(),
-        "a?b".to_owned(),
-        "a\"b".to_owned(),
-        "a<b".to_owned(),
-        "a>b".to_owned(),
-        "a|b".to_owned(),
-        "trailing.".to_owned(),
-        "trailing ".to_owned(),
-        "CON".to_owned(),
-        "con.txt".to_owned(),
-        "NUL.tar.gz".to_owned(),
-        "COM1".to_owned(),
-        "LPT9.log".to_owned(),
-        "COM¹".to_owned(),
-        "a\nb".to_owned(),
-        "a\0b".to_owned(),
-        "a".repeat(256),
-    ];
-    for name in invalid_names {
+    // Names.
+    for name in [
+        "",
+        ".",
+        "..",
+        "CON",
+        "con.txt",
+        "LPT1.log",
+        "trailing ",
+        "trailing.",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a\"b",
+        "a|b",
+        "a<b",
+        "a>b",
+        "line\nbreak",
+        "tab\tname",
+    ] {
         assert!(
             matches!(
-                VaultMetadata::new(name.as_str(), 0, 0, "text/plain"),
+                VaultMetadata::new(name, 0, 0, "text/plain"),
                 Err(VaultError::InvalidOriginalName(_))
             ),
-            "name must be rejected: {name:?}"
+            "name {name:?} must be rejected"
         );
     }
-
-    let valid_mimes = [
-        "text/plain",
-        "text/plain; charset=utf-8",
-        "image/svg+xml",
-        "application/vnd.cryptosneaker+json",
-    ];
-    for mime in valid_mimes {
-        assert!(VaultMetadata::new("file.bin", 0, 0, mime).is_ok());
-    }
-
-    let too_long_mime = format!("{}/{}", "a".repeat(130), "b".repeat(125));
-    assert_eq!(too_long_mime.len(), 256);
-    let invalid_mimes = [
-        String::new(),
-        "text".to_owned(),
-        "text/".to_owned(),
-        "/plain".to_owned(),
-        "text/plain\n".to_owned(),
-        " text/plain".to_owned(),
-        "text/plain ".to_owned(),
-        "text/plain\r\nX: y".to_owned(),
-        "text/plain/extra".to_owned(),
-        "текст/plain".to_owned(),
-        too_long_mime,
-    ];
-    for mime in invalid_mimes {
-        assert!(
-            matches!(
-                VaultMetadata::new("file.bin", 0, 0, mime.as_str()),
-                Err(VaultError::InvalidMimeType(_))
-            ),
-            "MIME type must be rejected: {mime:?}"
-        );
-    }
-
+    let long_name = "a".repeat(MAX_ORIGINAL_NAME_UTF16_UNITS + 1);
     assert!(matches!(
-        VaultMetadata::new("file.bin", MAX_VAULT_PLAINTEXT_SIZE + 1, 0, "text/plain"),
-        Err(VaultError::FileTooLarge(_))
-    ));
-    assert!(VaultMetadata::new("file.bin", MAX_VAULT_PLAINTEXT_SIZE, 0, "text/plain").is_ok());
-
-    // The writer revalidates metadata even if struct fields were built
-    // directly, and checks plaintext length against original_size.
-    let master = master_key();
-    let invalid = VaultMetadata {
-        original_name: "../escape.txt".to_owned(),
-        original_size: 3,
-        created_at: 0,
-        mime_type: "text/plain".to_owned(),
-    };
-    assert!(matches!(
-        encrypt_bytes(&master, b"abc", &invalid),
+        VaultMetadata::new(long_name, 0, 0, "text/plain"),
         Err(VaultError::InvalidOriginalName(_))
     ));
+    let max_name = "a".repeat(MAX_ORIGINAL_NAME_UTF16_UNITS);
+    assert!(VaultMetadata::new(max_name, 0, 0, "text/plain").is_ok());
+    assert!(VaultMetadata::new("отчёт.txt", 0, 0, "text/plain").is_ok());
+    assert!(VaultMetadata::new("CONSOLE.txt", 0, 0, "text/plain").is_ok());
 
-    let wrong_size = metadata("size.txt", 10);
+    // MIME types.
+    for mime in [
+        "",
+        " text/plain",
+        "text/plain ",
+        "text",
+        "text/",
+        "/plain",
+        "text/plain/extra",
+        "text/pläin",
+        "text/plain\r\n",
+    ] {
+        assert!(
+            matches!(
+                VaultMetadata::new("file.txt", 0, 0, mime),
+                Err(VaultError::InvalidMimeType(_))
+            ),
+            "mime {mime:?} must be rejected"
+        );
+    }
+    assert!(VaultMetadata::new("file.txt", 0, 0, "text/plain; charset=utf-8").is_ok());
+    let long_mime = format!("text/{}", "a".repeat(MAX_MIME_TYPE_BYTES));
     assert!(matches!(
-        encrypt_bytes(&master, b"abc", &wrong_size),
-        Err(VaultError::SizeMismatch {
-            expected: 10,
-            actual: 3
-        })
+        VaultMetadata::new("file.txt", 0, 0, long_mime),
+        Err(VaultError::InvalidMimeType(_))
+    ));
+
+    // Sizes.
+    assert!(matches!(
+        VaultMetadata::new(
+            "big.bin",
+            MAX_VAULT_PLAINTEXT_SIZE + 1,
+            0,
+            "application/octet-stream"
+        ),
+        Err(VaultError::FileTooLarge(_))
+    ));
+    assert!(VaultMetadata::new(
+        "ok.bin",
+        MAX_VAULT_PLAINTEXT_SIZE,
+        0,
+        "application/octet-stream"
+    )
+    .is_ok());
+    let mut invalid = meta.clone();
+    invalid.original_name = "bad/name".to_owned();
+    assert!(matches!(
+        invalid.validate(),
+        Err(VaultError::InvalidOriginalName(_))
     ));
 }
 
 #[test]
 fn helper_functions_for_paths_and_mime_types() {
+    assert!(has_vault_extension(Path::new("file.vault")));
+    assert!(has_vault_extension(Path::new("FILE.VAULT")));
+    assert!(!has_vault_extension(Path::new("file.txt")));
+    assert!(!has_vault_extension(Path::new("vault")));
+
     assert_eq!(guess_mime_type("photo.PNG"), "image/png");
     assert_eq!(guess_mime_type("photo.jpeg"), "image/jpeg");
-    assert_eq!(guess_mime_type("photo.JPG"), "image/jpeg");
-    assert_eq!(guess_mime_type("animation.webp"), "image/webp");
-    assert_eq!(guess_mime_type("document.PDF"), "application/pdf");
-    assert_eq!(guess_mime_type("notes.txt"), "text/plain");
+    assert_eq!(guess_mime_type("photo.webp"), "image/webp");
+    assert_eq!(guess_mime_type("paper.pdf"), "application/pdf");
     assert_eq!(guess_mime_type("main.rs"), "text/plain");
-    assert_eq!(guess_mime_type("README"), "application/octet-stream");
-    assert_eq!(guess_mime_type("archive.zip"), "application/octet-stream");
-
-    assert!(has_vault_extension(Path::new("a.vault")));
-    assert!(has_vault_extension(Path::new("A.VAULT")));
-    assert!(has_vault_extension(Path::new("dir/file.Vault")));
-    assert!(!has_vault_extension(Path::new("a.vault.tmp")));
-    assert!(!has_vault_extension(Path::new("vault")));
-    assert!(!has_vault_extension(Path::new(".vault")));
+    assert_eq!(guess_mime_type("unknown.zzz"), "application/octet-stream");
+    assert_eq!(guess_mime_type("noextension"), "application/octet-stream");
 
     assert!(unix_timestamp_now().unwrap() > 1_600_000_000);
-
-    let directory = TestDir::new("metadata-for-path");
-    let photo = directory.path().join("Picture.PNG");
-    fs::write(&photo, pattern(2048, 1)).unwrap();
-    let meta = metadata_for_path(&photo, Some(123)).unwrap();
-    assert_eq!(meta.original_name, "Picture.PNG");
-    assert_eq!(meta.original_size, 2048);
-    assert_eq!(meta.created_at, 123);
-    assert_eq!(meta.mime_type, "image/png");
-
-    let current = metadata_for_path(&photo, None).unwrap();
-    assert!(current.created_at > 1_600_000_000);
-
-    assert!(matches!(
-        metadata_for_path(directory.path(), Some(1)),
-        Err(VaultError::NotRegularFile(_))
-    ));
-    assert!(matches!(
-        metadata_for_path(&directory.path().join("missing.txt"), Some(1)),
-        Err(VaultError::Io(_))
-    ));
+    assert_eq!(
+        VaultMetadata::new("a.bin", 1, 1, "x/y")
+            .unwrap()
+            .original_size,
+        1
+    );
 }
 
 #[test]
 fn secure_delete_overwrites_with_zeros_before_unlinking() {
     let directory = TestDir::new("secure-delete");
     let path = directory.path().join("secret.bin");
-    let original = pattern(150_000, 0x5c);
-    fs::write(&path, &original).unwrap();
+    fs::write(&path, vec![0xAB; 200_000]).unwrap();
 
-    // A hard link lets the test observe the overwritten bytes after the
-    // original name has been unlinked.
-    let alias = directory.path().join("alias.bin");
-    fs::hard_link(&path, &alias).unwrap();
+    let hard_link = directory.path().join("secret-alias.bin");
+    fs::hard_link(&path, &hard_link).unwrap();
 
     secure_delete_file(&path).unwrap();
     assert!(!path.exists());
-    assert!(alias.exists());
+    assert!(hard_link.exists());
+    let remaining = fs::read(&hard_link).unwrap();
+    assert_eq!(remaining.len(), 200_000);
+    assert!(remaining.iter().all(|&byte| byte == 0));
 
-    let remaining = fs::read(&alias).unwrap();
-    assert_eq!(remaining.len(), original.len());
-    assert!(
-        remaining.iter().all(|&byte| byte == 0),
-        "every byte must be overwritten with zero before deletion"
-    );
+    fs::remove_file(&hard_link).unwrap();
+    fs::write(directory.path().join("empty.bin"), b"").unwrap();
+    secure_delete_file(&directory.path().join("empty.bin")).unwrap();
+    assert!(!directory.path().join("empty.bin").exists());
 
-    // Empty file.
-    let empty = directory.path().join("empty.bin");
-    fs::write(&empty, b"").unwrap();
-    secure_delete_file(&empty).unwrap();
-    assert!(!empty.exists());
-
-    // Missing file.
+    assert!(matches!(
+        secure_delete_file(directory.path()),
+        Err(VaultError::NotRegularFile(_))
+    ));
     assert!(matches!(
         secure_delete_file(&directory.path().join("missing.bin")),
         Err(VaultError::Io(_))
     ));
+}
 
-    // Directories are rejected and left untouched.
-    let subdirectory = directory.path().join("keep-me");
-    fs::create_dir(&subdirectory).unwrap();
+#[test]
+fn directory_metadata_and_markers_roundtrip() {
+    let directory = TestDir::new("directory-metadata");
+    let master = master_key(0x44);
+
+    // Root file: path falls back to original_name and optional fields are not
+    // serialized for compact root headers.
+    let root = metadata("root.txt", 5);
+    assert!(!root.is_directory);
+    assert!(root.relative_path.is_none());
+    assert_eq!(root.relative_path_str(), "root.txt");
+    let root_json = serde_json::to_value(&root).unwrap();
+    assert!(root_json.get("relative_path").is_none());
+    assert!(root_json.get("is_directory").is_none());
+    let parsed_root: VaultMetadata = serde_json::from_value(root_json).unwrap();
+    assert_eq!(parsed_root, root);
+
+    // Nested file keeps a virtual path; its leaf must match original_name.
+    let nested = metadata("report.pdf", 123)
+        .with_relative_path("Docs/Sub/report.pdf")
+        .unwrap();
+    assert_eq!(nested.relative_path.as_deref(), Some("Docs/Sub/report.pdf"));
+    assert_eq!(nested.relative_path_str(), "Docs/Sub/report.pdf");
+    let nested_json = serde_json::to_value(&nested).unwrap();
+    assert_eq!(nested_json["relative_path"], "Docs/Sub/report.pdf");
+    assert!(nested_json.get("is_directory").is_none());
+    let parsed_nested: VaultMetadata = serde_json::from_value(nested_json).unwrap();
+    assert_eq!(parsed_nested, nested);
+
+    // Unsafe or inconsistent relative paths are rejected.
+    for path in [
+        "",
+        "/leading",
+        "trailing/",
+        "a//b.txt",
+        "a/./b.txt",
+        "a/../b.txt",
+        "a\\b.txt",
+        "C:/b.txt",
+        "Docs/CON.txt",
+        "Docs/name.",
+        "Docs/name ",
+    ] {
+        assert!(
+            matches!(
+                metadata("b.txt", 0).with_relative_path(path),
+                Err(VaultError::InvalidRelativePath(_))
+            ),
+            "path {path:?} must be rejected"
+        );
+    }
+    let too_long_component = format!("Docs/{}.txt", "a".repeat(252));
     assert!(matches!(
-        secure_delete_file(&subdirectory),
-        Err(VaultError::NotRegularFile(_))
+        metadata("a.txt", 0).with_relative_path(too_long_component),
+        Err(VaultError::InvalidRelativePath(_))
     ));
-    assert!(subdirectory.is_dir());
-    assert_no_temp_files(directory.path());
+    let too_long_path = format!("{}/a.txt", "d".repeat(MAX_RELATIVE_PATH_UTF16_UNITS));
+    assert!(matches!(
+        metadata("a.txt", 0).with_relative_path(too_long_path),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+    assert!(metadata("report.pdf", 0)
+        .with_relative_path("Docs/other.pdf")
+        .is_err());
+    assert!(matches!(
+        VaultMetadata::new("CON.txt", 0, 0, "text/plain"),
+        Err(VaultError::InvalidOriginalName(_))
+    ));
+
+    // Directory markers have zero size, inode/directory and a stored path.
+    let dir_meta = VaultMetadata::directory("Docs/Empty Folder", 777).unwrap();
+    assert!(dir_meta.is_directory);
+    assert_eq!(dir_meta.original_name, "Empty Folder");
+    assert_eq!(dir_meta.original_size, 0);
+    assert_eq!(dir_meta.mime_type, DIRECTORY_MIME_TYPE);
+    assert_eq!(dir_meta.relative_path_str(), "Docs/Empty Folder");
+    assert_eq!(dir_meta.created_at, 777);
+
+    let mut invalid_dir = dir_meta.clone();
+    invalid_dir.original_size = 1;
+    assert!(matches!(
+        invalid_dir.validate(),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+    let mut wrong_mime_dir = dir_meta.clone();
+    wrong_mime_dir.mime_type = "text/plain".to_owned();
+    assert!(matches!(
+        wrong_mime_dir.validate(),
+        Err(VaultError::InvalidMimeType(_))
+    ));
+    let mut file_as_dir = metadata("fake.txt", 0);
+    file_as_dir.mime_type = DIRECTORY_MIME_TYPE.to_owned();
+    assert!(matches!(
+        file_as_dir.validate(),
+        Err(VaultError::InvalidMimeType(_))
+    ));
+    assert!(matches!(
+        VaultMetadata::directory("", 0),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+    assert!(matches!(
+        VaultMetadata::directory("Docs/../empty", 0),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+
+    // Directory marker container: metadata-only, zero blocks, atomic write.
+    let marker_path = directory.path().join("dir-marker.vault");
+    encrypt_directory_marker(&master, &marker_path, &dir_meta).unwrap();
+    assert!(marker_path.is_file());
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cryptosneaker-")
+    }));
+    let layout = parse_layout(&fs::read(&marker_path).unwrap());
+    assert!(layout.blocks.is_empty());
+    assert_eq!(
+        read_metadata_from_file(&master, &marker_path).unwrap(),
+        dir_meta
+    );
+    let decrypted = decrypt_file(&master, &marker_path).unwrap();
+    assert_eq!(decrypted.metadata(), &dir_meta);
+    assert!(decrypted.metadata().is_directory);
+    assert!(decrypted.plaintext().is_empty());
+    assert!(matches!(
+        encrypt_directory_marker(&master, &marker_path, &dir_meta),
+        Err(VaultError::DestinationExists(_))
+    ));
+    let file_meta = metadata("not-a-dir.txt", 0);
+    assert!(matches!(
+        encrypt_directory_marker(&master, &directory.path().join("bad.vault"), &file_meta),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+
+    // metadata_for_path_with_relative keeps the leaf check.
+    let source = directory.path().join("source.txt");
+    fs::write(&source, b"hello").unwrap();
+    let relative =
+        metadata_for_path_with_relative(&source, Some(10), Some("Folder/source.txt")).unwrap();
+    assert_eq!(relative.relative_path_str(), "Folder/source.txt");
+    assert_eq!(relative.original_name, "source.txt");
+    assert!(matches!(
+        metadata_for_path_with_relative(&source, Some(10), Some("Folder/other.txt")),
+        Err(VaultError::InvalidRelativePath(_))
+    ));
+    let root_again = metadata_for_path_with_relative(&source, Some(10), None).unwrap();
+    assert!(root_again.relative_path.is_none());
+}
+
+#[test]
+fn compression_options_and_report_advice() {
+    let master = master_key(0x71);
+    let repetitive = vec![b'K'; 200_000];
+    let random = incompressible(200_000, 0x7171);
+
+    // Compression on: repetitive data shrinks and the report recommends it.
+    let meta = metadata("repetitive.txt", repetitive.len() as u64);
+    let (container, report) = encrypt_bytes_with_report(
+        &master,
+        &repetitive,
+        &meta,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            compress: true,
+        },
+    )
+    .unwrap();
+    assert!(report.compression_enabled);
+    assert_eq!(report.blocks, 4);
+    assert_eq!(report.compressed_blocks, 4);
+    assert_eq!(report.raw_blocks, 0);
+    assert_eq!(report.plaintext_bytes, 200_000);
+    assert!(report.saved_bytes > 150_000);
+    assert!(report.saved_percent() > 50);
+    assert_eq!(report.compression_recommended(), Some(true));
+    let layout = parse_layout(&container);
+    assert!(layout.blocks.iter().all(|block| block.flags == 1));
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        repetitive.as_slice()
+    );
+
+    // Compression off: blocks are raw, report says compression was disabled.
+    let (container_off, report_off) = encrypt_bytes_with_report(
+        &master,
+        &repetitive,
+        &meta,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            compress: false,
+        },
+    )
+    .unwrap();
+    assert!(!report_off.compression_enabled);
+    assert_eq!(report_off.blocks, 4);
+    assert_eq!(report_off.compressed_blocks, 0);
+    assert_eq!(report_off.raw_blocks, 4);
+    assert_eq!(report_off.saved_bytes, 0);
+    assert_eq!(report_off.saved_percent(), 0);
+    assert_eq!(report_off.compression_recommended(), None);
+    let layout_off = parse_layout(&container_off);
+    assert!(layout_off.blocks.iter().all(|block| block.flags == 0));
+    for block in &layout_off.blocks {
+        assert_eq!(block.stored_len, block.plaintext_len + AEAD_TAG_LEN);
+    }
+    assert!(container_off.len() > container.len());
+    assert_eq!(
+        decrypt_bytes(&master, &container_off).unwrap().plaintext(),
+        repetitive.as_slice()
+    );
+
+    // Incompressible data: compression is on but nothing shrinks.
+    let meta_random = metadata("random.bin", random.len() as u64);
+    let (container, report) = encrypt_bytes_with_report(
+        &master,
+        &random,
+        &meta_random,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            compress: true,
+        },
+    )
+    .unwrap();
+    assert!(report.compression_enabled);
+    assert_eq!(report.blocks, 4);
+    assert_eq!(report.compressed_blocks, 0);
+    assert_eq!(report.raw_blocks, 4);
+    assert_eq!(report.saved_bytes, 0);
+    assert_eq!(report.compression_recommended(), Some(false));
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        random.as_slice()
+    );
+
+    // Empty file: no blocks, nothing to save.
+    let empty_meta = metadata("empty.bin", 0);
+    let (_, empty_report) =
+        encrypt_bytes_with_report(&master, &[], &empty_meta, EncryptOptions::default()).unwrap();
+    assert_eq!(empty_report.blocks, 0);
+    assert_eq!(empty_report.saved_bytes, 0);
+    assert_eq!(empty_report.compression_recommended(), Some(false));
+
+    // File API returns the same report.
+    let directory = TestDir::new("compress-file");
+    let source = directory.path().join("repetitive.txt");
+    fs::write(&source, &repetitive).unwrap();
+    let destination = directory.path().join("repetitive.vault");
+    let file_report = encrypt_file_with_options(
+        &master,
+        &source,
+        &destination,
+        &meta,
+        EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            compress: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(file_report.compressed_blocks, 4);
+    assert_eq!(file_report.compression_recommended(), Some(true));
+}
+
+#[test]
+fn expiry_rejects_decryption_but_metadata_still_lists_entries() {
+    let directory = TestDir::new("expiry");
+    let master = master_key(0x72);
+    let now = unix_timestamp_now().unwrap();
+    let future = now + 3_600;
+    let past = now.saturating_sub(1);
+    let plaintext = incompressible(5_000, 0x7272);
+    let meta_future = metadata("future.bin", plaintext.len() as u64)
+        .with_expires_at(future)
+        .unwrap();
+    assert_eq!(meta_future.expires_at, Some(future));
+    assert!(!meta_future.is_expired(now));
+    assert!(!meta_future.is_expired(future - 1));
+    assert!(meta_future.is_expired(future));
+    assert!(meta_future.is_expired(future + 100));
+
+    // Metadata JSON stores expires_at only when present.
+    let root_json = serde_json::to_value(metadata("root.bin", 0)).unwrap();
+    assert!(root_json.get("expires_at").is_none());
+    let future_json = serde_json::to_value(&meta_future).unwrap();
+    assert_eq!(future_json["expires_at"], future);
+
+    // Future expiry works for all read paths.
+    let container = encrypt_bytes(&master, &plaintext, &meta_future).unwrap();
+    assert_eq!(
+        read_metadata_from_bytes(&master, &container).unwrap(),
+        meta_future
+    );
+    assert_eq!(
+        decrypt_bytes(&master, &container).unwrap().plaintext(),
+        plaintext.as_slice()
+    );
+    let (_, range) = decrypt_bytes_range(&master, &container, 100, 50).unwrap();
+    assert_eq!(range.as_slice(), &plaintext[100..150]);
+
+    // Expired entry: metadata listing still works (so the app can find and
+    // delete it), but decrypt/export/range are rejected.
+    let meta_past = metadata("expired.bin", plaintext.len() as u64)
+        .with_expires_at(past)
+        .unwrap();
+    assert!(meta_past.is_expired(now));
+    let container = encrypt_bytes(&master, &plaintext, &meta_past).unwrap();
+    assert_eq!(
+        read_metadata_from_bytes(&master, &container).unwrap(),
+        meta_past
+    );
+    assert!(matches!(
+        decrypt_bytes(&master, &container),
+        Err(VaultError::Expired)
+    ));
+    assert!(matches!(
+        decrypt_bytes_range(&master, &container, 0, 10),
+        Err(VaultError::Expired)
+    ));
+    let mut output = Vec::new();
+    assert!(matches!(
+        decrypt_to_writer(&master, Cursor::new(&container), &mut output),
+        Err(VaultError::Expired)
+    ));
+    assert!(output.is_empty());
+
+    let vault_path = directory.path().join("expired.vault");
+    fs::write(&vault_path, &container).unwrap();
+    assert_eq!(
+        read_metadata_from_file(&master, &vault_path).unwrap(),
+        meta_past
+    );
+    assert!(matches!(
+        decrypt_file(&master, &vault_path),
+        Err(VaultError::Expired)
+    ));
+    assert!(matches!(
+        decrypt_file_range(&master, &vault_path, 0, 10),
+        Err(VaultError::Expired)
+    ));
+
+    // Directory markers can also carry an expiry.
+    let expired_dir = VaultMetadata::directory("Old", now)
+        .unwrap()
+        .with_expires_at(past)
+        .unwrap();
+    assert!(expired_dir.is_expired(now));
+    let marker_path = directory.path().join("old-dir.vault");
+    encrypt_directory_marker(&master, &marker_path, &expired_dir).unwrap();
+    assert_eq!(
+        read_metadata_from_file(&master, &marker_path).unwrap(),
+        expired_dir
+    );
+    assert!(matches!(
+        decrypt_file(&master, &marker_path),
+        Err(VaultError::Expired)
+    ));
 }

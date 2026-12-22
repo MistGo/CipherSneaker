@@ -1,5 +1,5 @@
-//! Vault settings, envelope keys, two-factor authentication, recovery codes
-//! and mouse-entropy collection.
+//! Vault settings, envelope keys, optional two-factor authentication, recovery
+//! codes and failed-attempt throttling.
 //!
 //! # Key model
 //!
@@ -30,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hkdf::Hkdf;
 use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use totp_rs::{Algorithm, Builder, Totp};
 use zeroize::Zeroizing;
 
@@ -41,6 +41,12 @@ use crate::crypto::{
 
 /// Default file name of the vault settings inside the vault directory.
 pub const VAULT_CONFIG_FILE: &str = ".vault-config.json";
+
+/// Default file name of the runtime attempt state inside the vault directory.
+pub const VAULT_STATE_FILE: &str = ".vault-state.json";
+
+/// Maximum accepted attempt state file size (bytes).
+const MAX_STATE_FILE_BYTES: u64 = 4 * 1024;
 
 /// Current vault settings format version.
 pub const CONFIG_VERSION: u32 = 1;
@@ -76,24 +82,6 @@ pub const TOTP_ACCOUNT: &str = "vault";
 /// valid UTF-8 input, or 12 bytes for arbitrary binary input.
 pub const MIN_PASSWORD_LEN: usize = 12;
 
-/// Number of pointer events required before the setup entropy collector can
-/// produce a seed.
-pub const ENTROPY_EVENTS_REQUIRED: usize = 512;
-
-/// Number of columns in the pointer-entropy coverage grid.
-pub const ENTROPY_ZONE_COLUMNS: usize = 4;
-
-/// Number of rows in the pointer-entropy coverage grid.
-pub const ENTROPY_ZONE_ROWS: usize = 3;
-
-/// Number of grid zones that must be visited (out of 12).
-pub const ENTROPY_ZONES_REQUIRED: usize = 11;
-
-/// Number of direction reversals required while moving the pointer.
-pub const ENTROPY_DIRECTION_CHANGES_REQUIRED: usize = 36;
-
-const ENTROPY_MIN_STEP: f32 = 0.004;
-
 /// Maximum accepted vault settings file size (bytes).
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
@@ -101,11 +89,14 @@ const AAD_WRAP_MASTER_PASSWORD: &[u8] = b"cryptosneaker/v1/config/wrap-master-ke
 const AAD_WRAP_MASTER_RECOVERY: &[u8] = b"cryptosneaker/v1/config/wrap-master-key/recovery";
 const AAD_TOTP_SECRET: &[u8] = b"cryptosneaker/v1/config/totp-secret";
 
+/// Failed unlock/recovery attempts that are allowed without any delay.
+pub const FREE_FAILED_ATTEMPTS: u32 = 4;
+/// Maximum delay between attempts, in seconds.
+pub const MAX_ATTEMPT_DELAY_SECS: u64 = 3_600;
+
 const INFO_PASSWORD_KEK: &[u8] = b"cryptosneaker/v1/config/password-kek";
 const INFO_RECOVERY_KEK: &[u8] = b"cryptosneaker/v1/config/recovery-kek";
 const INFO_TOTP_KEY: &[u8] = b"cryptosneaker/v1/config/totp-key";
-const INFO_SETUP_KDF_SALT: &[u8] = b"cryptosneaker/v1/config/kdf-salt";
-const INFO_ENTROPY_SEED: &[u8] = b"cryptosneaker/v1/setup/entropy-seed";
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const QR_QUIET_ZONE_MODULES: usize = 4;
@@ -135,20 +126,19 @@ pub enum AuthError {
     InvalidPasswordOrKeyfile,
     /// The TOTP code is malformed, expired, or does not match.
     InvalidTotpCode,
+    /// TOTP two-factor authentication is disabled for this vault.
+    TotpDisabled,
+    /// TOTP two-factor authentication is already enabled for this vault.
+    TotpAlreadyEnabled,
     /// The recovery code is malformed or does not match.
     InvalidRecoveryCode,
+    /// Too many failed attempts: the vault is temporarily locked.
+    TooManyAttempts {
+        /// Seconds left until the next attempt is allowed.
+        retry_after_secs: u64,
+    },
     /// AEAD authentication failed while opening internal settings data.
     AuthenticationFailed,
-    /// The entropy collector has not received enough pointer events yet.
-    NotEnoughEntropy {
-        /// Events collected so far.
-        collected: usize,
-        /// Events required.
-        required: usize,
-    },
-    /// Enough raw events were collected, but the pointer movement did not
-    /// cover enough zones or change direction often enough.
-    EntropyNotDiverse,
     /// TOTP configuration was rejected by the TOTP library.
     TotpSetupFailed,
     /// The `otpauth://` URI could not be encoded as a QR code.
@@ -180,18 +170,16 @@ impl fmt::Display for AuthError {
             Self::InvalidKeyfile(reason) => write!(formatter, "invalid key file: {reason}"),
             Self::InvalidPasswordOrKeyfile => formatter.write_str("invalid password or key file"),
             Self::InvalidTotpCode => formatter.write_str("invalid or expired TOTP code"),
+            Self::TotpDisabled => formatter.write_str("TOTP two-factor authentication is disabled"),
+            Self::TotpAlreadyEnabled => {
+                formatter.write_str("TOTP two-factor authentication is already enabled")
+            }
             Self::InvalidRecoveryCode => formatter.write_str("invalid recovery code"),
-            Self::AuthenticationFailed => formatter.write_str("settings authentication failed"),
-            Self::NotEnoughEntropy {
-                collected,
-                required,
-            } => write!(
+            Self::TooManyAttempts { retry_after_secs } => write!(
                 formatter,
-                "not enough entropy collected: {collected} of {required} events"
+                "too many failed attempts; try again in {retry_after_secs} seconds"
             ),
-            Self::EntropyNotDiverse => formatter.write_str(
-                "entropy movement is not diverse enough: cover more of the box and change direction",
-            ),
+            Self::AuthenticationFailed => formatter.write_str("settings authentication failed"),
             Self::TotpSetupFailed => formatter.write_str("could not configure TOTP"),
             Self::QrEncodingFailed => formatter.write_str("could not build the TOTP QR code"),
             Self::SetupNotConfirmed => {
@@ -252,6 +240,10 @@ struct RecoveryData {
     wrapped_master_key: SealedBox,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VaultConfigData {
@@ -260,7 +252,10 @@ struct VaultConfigData {
     keyfile_enabled: bool,
     wrapped_master_key: SealedBox,
     recovery: RecoveryData,
-    totp: SealedBox,
+    #[serde(default = "default_true")]
+    totp_enabled: bool,
+    #[serde(default)]
+    totp: Option<SealedBox>,
 }
 
 /// A 64-byte key file (`master.key`) that can be stored on a separate USB
@@ -537,9 +532,52 @@ impl VaultConfigData {
             KEY_LEN,
             "invalid recovery key wrap",
         )?;
-        validate_sealed(&self.totp, TOTP_SECRET_LEN, "invalid TOTP secret box")?;
+        match (self.totp_enabled, &self.totp) {
+            (true, Some(sealed)) => {
+                validate_sealed(sealed, TOTP_SECRET_LEN, "invalid TOTP secret box")?;
+            }
+            (true, None) => {
+                return Err(AuthError::CorruptConfig(
+                    "TOTP is enabled but the secret is missing",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(AuthError::CorruptConfig(
+                    "TOTP is disabled but a secret is still stored",
+                ));
+            }
+            (false, None) => {}
+        }
         Ok(())
     }
+}
+
+/// Delay in seconds applied after `failed_attempts` consecutive failures.
+///
+/// The first [`FREE_FAILED_ATTEMPTS`] failures are free; after that the delay
+/// follows a phone-like schedule: 30 s, 1 min, 2 min, 5 min, 15 min, 30 min,
+/// then one hour.
+#[must_use]
+pub fn attempt_delay_secs(failed_attempts: u32) -> u64 {
+    match failed_attempts {
+        0..=4 => 0,
+        5 => 30,
+        6 => 60,
+        7 => 120,
+        8 => 300,
+        9 => 900,
+        10 => 1_800,
+        _ => MAX_ATTEMPT_DELAY_SECS,
+    }
+}
+
+fn is_credential_failure(error: &AuthError) -> bool {
+    matches!(
+        error,
+        AuthError::InvalidPasswordOrKeyfile
+            | AuthError::InvalidTotpCode
+            | AuthError::InvalidRecoveryCode
+    )
 }
 
 fn new_sealed(key: &SecretKey, plaintext: &[u8], aad: &[u8]) -> Result<SealedBox, AuthError> {
@@ -813,15 +851,160 @@ impl fmt::Debug for UnlockedVault {
     }
 }
 
+/// Runtime failed-attempt state, stored separately from the cryptographic
+/// vault settings in `.vault-state.json`.
+///
+/// This is a best-effort UI throttle: deleting or editing the state file can
+/// reset it, and offline attacks on `.vault-config.json` are not limited by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptState {
+    #[serde(default)]
+    failed_attempts: u32,
+    #[serde(default)]
+    last_failed_at: u64,
+}
+
+impl AttemptState {
+    /// Creates a clean attempt state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            failed_attempts: 0,
+            last_failed_at: 0,
+        }
+    }
+
+    /// Full path of `.vault-state.json` inside `directory`.
+    #[must_use]
+    pub fn path_in_dir(directory: &Path) -> PathBuf {
+        directory.join(VAULT_STATE_FILE)
+    }
+
+    /// Number of consecutive failed unlock/recovery attempts.
+    #[must_use]
+    pub const fn failed_attempts(&self) -> u32 {
+        self.failed_attempts
+    }
+
+    /// Seconds left until the next unlock or recovery attempt is allowed.
+    #[must_use]
+    pub fn retry_after_seconds(&self, unix_time: u64) -> u64 {
+        let delay = attempt_delay_secs(self.failed_attempts);
+        if delay == 0 || self.last_failed_at == 0 {
+            return 0;
+        }
+        let elapsed = unix_time.saturating_sub(self.last_failed_at);
+        delay.saturating_sub(elapsed)
+    }
+
+    fn check_throttle(&self, unix_time: u64) -> Result<(), AuthError> {
+        let remaining = self.retry_after_seconds(unix_time);
+        if remaining > 0 {
+            Err(AuthError::TooManyAttempts {
+                retry_after_secs: remaining,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_failure(&mut self, unix_time: u64) {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        self.last_failed_at = unix_time;
+    }
+
+    fn reset(&mut self) {
+        self.failed_attempts = 0;
+        self.last_failed_at = 0;
+    }
+
+    /// Loads `.vault-state.json` from `directory`. A missing file returns a
+    /// clean state; malformed files return [`AuthError::CorruptConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors or [`AuthError::CorruptConfig`].
+    pub fn load_from_dir(directory: &Path) -> Result<Self, AuthError> {
+        let path = Self::path_in_dir(directory);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::new()),
+            Err(error) => return Err(AuthError::Io(error)),
+        };
+        if !metadata.is_file() || metadata.len() > MAX_STATE_FILE_BYTES {
+            return Err(AuthError::CorruptConfig("invalid attempt state file"));
+        }
+        let bytes = fs::read(&path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| AuthError::CorruptConfig("attempt state is not valid UTF-8"))?;
+        serde_json::from_str(text)
+            .map_err(|_| AuthError::CorruptConfig("attempt state is not valid JSON"))
+    }
+
+    /// Atomically saves the attempt state to `directory/.vault-state.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O, encoding or temporary-file errors.
+    pub fn save_to_dir(&self, directory: &Path) -> Result<(), AuthError> {
+        let path = Self::path_in_dir(directory);
+        let serialized = serde_json::to_vec(self).map_err(|_| AuthError::ConfigEncodingFailed)?;
+        if serialized.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(AuthError::ConfigEncodingFailed);
+        }
+        atomic_write(&path, &serialized, ".cryptosneaker-state-")
+    }
+}
+
 /// Loaded vault settings. All secrets inside are encrypted ("wrapped").
+/// Runtime failed-attempt state is kept separately in [`AttemptState`].
+#[derive(Clone)]
 pub struct VaultConfig {
     data: VaultConfigData,
+    attempts: AttemptState,
 }
 
 impl VaultConfig {
     fn from_data(data: VaultConfigData) -> Result<Self, AuthError> {
         data.validate()?;
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            attempts: AttemptState::new(),
+        })
+    }
+
+    /// Loads `.vault-state.json` from `directory` into this settings object.
+    /// A missing state file resets the counter; a corrupt file is ignored by
+    /// callers that treat throttling as best effort.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O or parse errors from the state file.
+    pub fn load_attempts_from_dir(&mut self, directory: &Path) -> Result<(), AuthError> {
+        self.attempts = AttemptState::load_from_dir(directory)?;
+        Ok(())
+    }
+
+    /// Atomically saves the current attempt state to `.vault-state.json` in
+    /// `directory` without touching `.vault-config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O, encoding or temporary-file errors.
+    pub fn save_attempts_to_dir(&self, directory: &Path) -> Result<(), AuthError> {
+        self.attempts.save_to_dir(directory)
+    }
+
+    /// Resets the in-memory failed-attempt counter.
+    pub fn reset_attempts(&mut self) {
+        self.attempts.reset();
+    }
+
+    /// Borrows the runtime attempt state.
+    #[must_use]
+    pub const fn attempts(&self) -> &AttemptState {
+        &self.attempts
     }
 
     /// Full path of the vault settings file inside `directory`.
@@ -884,25 +1067,7 @@ impl VaultConfig {
         if serialized.len() as u64 > MAX_CONFIG_FILE_BYTES {
             return Err(AuthError::ConfigEncodingFailed);
         }
-
-        let (temp_path, mut temp_file) = create_config_temp_file(path)?;
-        let write_result = (|| -> io::Result<()> {
-            temp_file.write_all(&serialized)?;
-            temp_file.flush()?;
-            temp_file.sync_all()
-        })();
-        drop(temp_file);
-
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(AuthError::Io(error));
-        }
-
-        if let Err(error) = fs::rename(&temp_path, path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(AuthError::Io(error));
-        }
-        Ok(())
+        atomic_write(path, &serialized, ".cryptosneaker-config-")
     }
 
     /// Saves the settings to `directory/.vault-config.json`.
@@ -978,79 +1143,236 @@ impl VaultConfig {
         }
     }
 
+    /// Returns `true` when unlocking requires a TOTP code.
+    #[must_use]
+    pub fn totp_enabled(&self) -> bool {
+        self.data.totp_enabled
+    }
+
+    /// Number of consecutive failed unlock/recovery attempts recorded in the
+    /// runtime attempt state.
+    #[must_use]
+    pub fn failed_attempts(&self) -> u32 {
+        self.attempts.failed_attempts()
+    }
+
+    /// Seconds left until the next unlock or recovery attempt is allowed.
+    ///
+    /// The timer is derived from the attempt counter and last failure time.
+    /// Moving the clock backwards never shortens it: while `unix_time` is
+    /// earlier than the recorded failure time, the full current delay applies.
+    #[must_use]
+    pub fn retry_after_seconds(&self, unix_time: u64) -> u64 {
+        self.attempts.retry_after_seconds(unix_time)
+    }
+
+    fn check_throttle(&self, unix_time: u64) -> Result<(), AuthError> {
+        self.attempts.check_throttle(unix_time)
+    }
+
+    fn record_failure(&mut self, unix_time: u64) {
+        self.attempts.record_failure(unix_time);
+    }
+
+    fn reset_failures(&mut self) {
+        self.attempts.reset();
+    }
+
     fn totp_for_master(&self, master_key: &MasterKey) -> Result<Totp, AuthError> {
+        let Some(sealed) = self.data.totp.as_ref() else {
+            return Err(AuthError::TotpDisabled);
+        };
         let totp_key = master_key.derive_subkey(None, INFO_TOTP_KEY)?;
         let secret =
-            open_sealed(&self.data.totp, &totp_key, AAD_TOTP_SECRET).map_err(
-                |error| match error {
-                    AuthError::AuthenticationFailed => {
-                        AuthError::CorruptConfig("TOTP secret failed authentication")
-                    }
-                    other => other,
-                },
-            )?;
+            open_sealed(sealed, &totp_key, AAD_TOTP_SECRET).map_err(|error| match error {
+                AuthError::AuthenticationFailed => {
+                    AuthError::CorruptConfig("TOTP secret failed authentication")
+                }
+                other => other,
+            })?;
         build_totp(&secret[..])
     }
 
-    /// Unlocks the vault with the master password, optional key file and a
-    /// TOTP code checked against the current system time.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::KeyfileRequired`],
-    /// [`AuthError::InvalidPasswordOrKeyfile`], [`AuthError::InvalidTotpCode`],
-    /// [`AuthError::ClockBeforeUnixEpoch`] or configuration errors.
-    pub fn unlock(
-        &self,
-        password: &[u8],
-        keyfile: Option<&Keyfile>,
-        totp_code: &str,
-    ) -> Result<UnlockedVault, AuthError> {
-        self.unlock_with_time(password, keyfile, totp_code, current_unix_time()?)
-    }
-
-    /// Like [`VaultConfig::unlock`], but verifies the TOTP code against the
-    /// supplied Unix timestamp in seconds. Intended for deterministic tests.
-    ///
-    /// # Errors
-    ///
-    /// See [`VaultConfig::unlock`].
-    pub fn unlock_with_time(
+    fn attempt_master_key(
         &self,
         password: &[u8],
         keyfile: Option<&Keyfile>,
         totp_code: &str,
         unix_time: u64,
-    ) -> Result<UnlockedVault, AuthError> {
+    ) -> Result<MasterKey, AuthError> {
         let master_key = self.unwrap_master_with_password(password, keyfile)?;
-        let totp = self.totp_for_master(&master_key)?;
-        let normalized = normalize_totp_code(totp_code).ok_or(AuthError::InvalidTotpCode)?;
-        if totp.check(&normalized, unix_time).is_none() {
-            return Err(AuthError::InvalidTotpCode);
+        if self.data.totp_enabled {
+            let totp = self.totp_for_master(&master_key)?;
+            let normalized = normalize_totp_code(totp_code).ok_or(AuthError::InvalidTotpCode)?;
+            if totp.check(&normalized, unix_time).is_none() {
+                return Err(AuthError::InvalidTotpCode);
+            }
         }
+        Ok(master_key)
+    }
+
+    fn finish_attempt(
+        &mut self,
+        outcome: Result<MasterKey, AuthError>,
+        unix_time: u64,
+    ) -> Result<MasterKey, AuthError> {
+        match outcome {
+            Ok(master_key) => {
+                self.reset_failures();
+                Ok(master_key)
+            }
+            Err(error) if is_credential_failure(&error) => {
+                self.record_failure(unix_time);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Unlocks the vault with the master password, optional key file and, when
+    /// TOTP is enabled, a TOTP code checked against the current system time.
+    ///
+    /// Failed credential attempts are counted in memory. Call
+    /// [`VaultConfig::save`] afterwards to persist the attempt counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::KeyfileRequired`],
+    /// [`AuthError::InvalidPasswordOrKeyfile`], [`AuthError::InvalidTotpCode`],
+    /// [`AuthError::TooManyAttempts`], [`AuthError::ClockBeforeUnixEpoch`] or
+    /// configuration errors.
+    pub fn unlock(
+        &mut self,
+        password: &[u8],
+        keyfile: Option<&Keyfile>,
+        totp_code: &str,
+    ) -> Result<UnlockedVault, AuthError> {
+        let now = current_unix_time()?;
+        self.unlock_with_time(password, keyfile, totp_code, now)
+    }
+
+    /// Like [`VaultConfig::unlock`], but verifies the TOTP code and the retry
+    /// timer against the supplied Unix timestamp in seconds.
+    ///
+    /// The password is tried exactly once, as typed. A single call records at
+    /// most one failed attempt.
+    ///
+    /// # Errors
+    ///
+    /// See [`VaultConfig::unlock`].
+    pub fn unlock_with_time(
+        &mut self,
+        password: &[u8],
+        keyfile: Option<&Keyfile>,
+        totp_code: &str,
+        unix_time: u64,
+    ) -> Result<UnlockedVault, AuthError> {
+        self.check_throttle(unix_time)?;
+        let outcome = self.attempt_master_key(password, keyfile, totp_code, unix_time);
+        let master_key = self.finish_attempt(outcome, unix_time)?;
         Ok(UnlockedVault::new(master_key))
     }
 
     /// Recovers the master key using a 24-character recovery code, bypassing
     /// the password, key file and TOTP.
     ///
+    /// Failed recovery attempts share the persistent attempt counter.
+    ///
     /// # Errors
     ///
     /// Returns [`AuthError::InvalidRecoveryCode`] for a malformed or incorrect
-    /// code, or configuration errors.
-    pub fn recover_master_key(&self, recovery_code: &str) -> Result<MasterKey, AuthError> {
-        let code = RecoveryCode::parse(recovery_code)?;
-        let salt = self.recovery_salt()?;
-        let kek = derive_recovery_kek(code.as_str(), &salt)?;
+    /// code, [`AuthError::TooManyAttempts`] while the retry timer is active, or
+    /// configuration errors.
+    pub fn recover_master_key(&mut self, recovery_code: &str) -> Result<MasterKey, AuthError> {
+        let now = current_unix_time()?;
+        self.recover_master_key_with_time(recovery_code, now)
+    }
 
-        match unwrap_master_key(
-            &self.data.recovery.wrapped_master_key,
-            &kek,
-            AAD_WRAP_MASTER_RECOVERY,
-        ) {
-            Err(AuthError::AuthenticationFailed) => Err(AuthError::InvalidRecoveryCode),
-            other => other,
+    /// Like [`VaultConfig::recover_master_key`], with an explicit timestamp
+    /// for deterministic tests.
+    ///
+    /// # Errors
+    ///
+    /// See [`VaultConfig::recover_master_key`].
+    pub fn recover_master_key_with_time(
+        &mut self,
+        recovery_code: &str,
+        unix_time: u64,
+    ) -> Result<MasterKey, AuthError> {
+        self.check_throttle(unix_time)?;
+        let outcome = (|| -> Result<MasterKey, AuthError> {
+            let code = RecoveryCode::parse(recovery_code)?;
+            let salt = self.recovery_salt()?;
+            let kek = derive_recovery_kek(code.as_str(), &salt)?;
+
+            match unwrap_master_key(
+                &self.data.recovery.wrapped_master_key,
+                &kek,
+                AAD_WRAP_MASTER_RECOVERY,
+            ) {
+                Err(AuthError::AuthenticationFailed) => Err(AuthError::InvalidRecoveryCode),
+                other => other,
+            }
+        })();
+        self.finish_attempt(outcome, unix_time)
+    }
+
+    /// Returns a new settings object with TOTP disabled and its sealed secret
+    /// removed. `master_key` must be the unlocked master key of this vault; the
+    /// current TOTP code is verified before TOTP is turned off.
+    ///
+    /// The caller is responsible for saving the returned settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::TotpDisabled`] when TOTP is already off,
+    /// [`AuthError::InvalidTotpCode`] for a wrong code, or configuration/crypto
+    /// errors.
+    pub fn disable_totp(
+        &self,
+        master_key: &MasterKey,
+        totp_code: &str,
+        unix_time: u64,
+    ) -> Result<Self, AuthError> {
+        if !self.data.totp_enabled {
+            return Err(AuthError::TotpDisabled);
         }
+        let totp = self.totp_for_master(master_key)?;
+        let normalized = normalize_totp_code(totp_code).ok_or(AuthError::InvalidTotpCode)?;
+        if totp.check(&normalized, unix_time).is_none() {
+            return Err(AuthError::InvalidTotpCode);
+        }
+        let mut data = self.data.clone();
+        data.totp_enabled = false;
+        data.totp = None;
+        Self::from_data(data)
+    }
+
+    /// Starts enrolling a new TOTP secret for a vault where TOTP is currently
+    /// disabled. The returned [`TotpEnrollment`] must be confirmed with the
+    /// first code before its settings may be saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::TotpAlreadyEnabled`] when TOTP is already enabled,
+    /// or crypto/configuration errors.
+    pub fn prepare_totp_enrollment(
+        &self,
+        master_key: &MasterKey,
+    ) -> Result<TotpEnrollment, AuthError> {
+        if self.data.totp_enabled {
+            return Err(AuthError::TotpAlreadyEnabled);
+        }
+        let (totp, sealed, provisioning) = generate_totp_material(master_key)?;
+        let mut data = self.data.clone();
+        data.totp_enabled = true;
+        data.totp = Some(sealed);
+        let config = Self::from_data(data)?;
+        Ok(TotpEnrollment {
+            config,
+            totp,
+            provisioning,
+        })
     }
 
     /// Changes the master password (and optionally the key file) without
@@ -1102,7 +1424,7 @@ impl fmt::Debug for VaultConfig {
     }
 }
 
-fn create_config_temp_file(path: &Path) -> Result<(PathBuf, File), AuthError> {
+fn create_atomic_temp_file(path: &Path, prefix: &str) -> Result<(PathBuf, File), AuthError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1112,7 +1434,7 @@ fn create_config_temp_file(path: &Path) -> Result<(PathBuf, File), AuthError> {
     for _ in 0..16 {
         let mut random = [0u8; 8];
         fill_random(&mut random)?;
-        let mut name = String::from(".cryptosneaker-config-");
+        let mut name = prefix.to_owned();
         for byte in random {
             name.push(char::from(HEX[usize::from(byte >> 4)]));
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -1133,12 +1455,34 @@ fn create_config_temp_file(path: &Path) -> Result<(PathBuf, File), AuthError> {
     Err(AuthError::TempFileCreationFailed)
 }
 
+fn atomic_write(path: &Path, bytes: &[u8], temp_prefix: &str) -> Result<(), AuthError> {
+    let (temp_path, mut temp_file) = create_atomic_temp_file(path, temp_prefix)?;
+    let write_result = (|| -> io::Result<()> {
+        temp_file.write_all(bytes)?;
+        temp_file.flush()?;
+        temp_file.sync_all()
+    })();
+    drop(temp_file);
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AuthError::Io(error));
+    }
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AuthError::Io(error));
+    }
+    Ok(())
+}
+
 fn build_setup_from_master(
     master_key: MasterKey,
     password: &[u8],
     keyfile: Option<&Keyfile>,
     params: KdfParams,
     kdf_salt: [u8; SALT_LEN],
+    totp_enabled: bool,
 ) -> Result<VaultSetup, AuthError> {
     validate_new_password(password)?;
 
@@ -1150,7 +1494,12 @@ fn build_setup_from_master(
     let recovery_kek = derive_recovery_kek(recovery_code.as_str(), &recovery_salt)?;
     let wrapped_recovery = seal_master_key(&recovery_kek, &master_key, AAD_WRAP_MASTER_RECOVERY)?;
 
-    let (totp, totp_sealed, provisioning) = generate_totp_material(&master_key)?;
+    let (totp, totp_sealed, provisioning) = if totp_enabled {
+        let (totp, sealed, provisioning) = generate_totp_material(&master_key)?;
+        (Some(totp), Some(sealed), Some(provisioning))
+    } else {
+        (None, None, None)
+    };
 
     let data = VaultConfigData {
         version: CONFIG_VERSION,
@@ -1166,6 +1515,7 @@ fn build_setup_from_master(
             salt: encode_hex(&recovery_salt),
             wrapped_master_key: wrapped_recovery,
         },
+        totp_enabled,
         totp: totp_sealed,
     };
     let config = VaultConfig::from_data(data)?;
@@ -1175,7 +1525,7 @@ fn build_setup_from_master(
         totp,
         provisioning,
         recovery_code,
-        confirmed: false,
+        confirmed: !totp_enabled,
     })
 }
 
@@ -1186,19 +1536,17 @@ fn build_setup_from_master(
 /// enrollment.
 pub struct VaultSetup {
     config: VaultConfig,
-    totp: Totp,
-    provisioning: TotpProvisioning,
+    totp: Option<Totp>,
+    provisioning: Option<TotpProvisioning>,
     recovery_code: RecoveryCode,
     confirmed: bool,
 }
 
 impl VaultSetup {
-    /// Starts a new vault: generates a random master key, wraps it under the
-    /// password (+ optional key file) and under a new recovery code, and
-    /// creates a fresh TOTP secret.
-    ///
-    /// `entropy_seed` is the output of [`EntropyCollector::derive_seed`]. It
-    /// is mixed with a random value to derive the Argon2id salt.
+    /// Starts a new vault with TOTP enabled: generates a random master key,
+    /// wraps it under the password (+ optional key file) and under a new
+    /// recovery code, and creates a fresh TOTP secret. The Argon2id salt is
+    /// generated from the OS CSPRNG.
     ///
     /// The settings are not written to disk until [`VaultSetup::confirm_totp`]
     /// succeeds and [`VaultSetup::save`] is called.
@@ -1210,28 +1558,51 @@ impl VaultSetup {
         password: &[u8],
         params: KdfParams,
         keyfile: Option<&Keyfile>,
-        entropy_seed: &SecretKey,
+    ) -> Result<Self, AuthError> {
+        Self::new_with_totp(password, params, keyfile, true)
+    }
+
+    /// Like [`VaultSetup::new`], but TOTP two-factor authentication can be
+    /// disabled for the new vault. When `totp_enabled` is `false`, no TOTP
+    /// secret is generated and no TOTP confirmation is required before saving.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::WeakPassword`] or crypto/configuration errors.
+    pub fn new_with_totp(
+        password: &[u8],
+        params: KdfParams,
+        keyfile: Option<&Keyfile>,
+        totp_enabled: bool,
     ) -> Result<Self, AuthError> {
         validate_new_password(password)?;
 
-        let os_random = random_array::<SALT_LEN>()?;
-        let mixed_salt = derive_subkey(entropy_seed, Some(&os_random), INFO_SETUP_KDF_SALT)?;
-        let mut kdf_salt = [0u8; SALT_LEN];
-        kdf_salt.copy_from_slice(&mixed_salt.expose_secret()[..SALT_LEN]);
-
+        let kdf_salt = random_array::<SALT_LEN>()?;
         let master_key = MasterKey::generate()?;
-        build_setup_from_master(master_key, password, keyfile, params, kdf_salt)
+        build_setup_from_master(
+            master_key,
+            password,
+            keyfile,
+            params,
+            kdf_salt,
+            totp_enabled,
+        )
     }
 
     /// Verifies a TOTP code against a supplied Unix timestamp, marking the
-    /// setup as confirmed on success.
+    /// setup as confirmed on success. When TOTP is disabled the setup is
+    /// already confirmed and this method returns `Ok(())`.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::InvalidTotpCode`] for a malformed or wrong code.
     pub fn confirm_totp(&mut self, code: &str, unix_time: u64) -> Result<(), AuthError> {
+        let Some(totp) = &self.totp else {
+            self.confirmed = true;
+            return Ok(());
+        };
         let normalized = normalize_totp_code(code).ok_or(AuthError::InvalidTotpCode)?;
-        if self.totp.check(&normalized, unix_time).is_some() {
+        if totp.check(&normalized, unix_time).is_some() {
             self.confirmed = true;
             Ok(())
         } else {
@@ -1262,10 +1633,11 @@ impl VaultSetup {
         &self.config
     }
 
-    /// TOTP enrollment data to show in the setup wizard.
+    /// TOTP enrollment data to show in the setup wizard, or `None` when TOTP
+    /// is disabled for this setup.
     #[must_use]
-    pub fn provisioning(&self) -> &TotpProvisioning {
-        &self.provisioning
+    pub fn provisioning(&self) -> Option<&TotpProvisioning> {
+        self.provisioning.as_ref()
     }
 
     /// The new 24-character recovery code to show once to the user.
@@ -1301,28 +1673,122 @@ impl VaultSetup {
     }
 
     /// Starts a recovery reset: the recovery code unwraps the existing master
-    /// key, then a new password wrap, a new TOTP secret and a new recovery
-    /// code are generated. Existing `.vault` files stay readable because the
-    /// master key itself does not change.
+    /// key, then a new password wrap, a new recovery code and, when
+    /// `totp_enabled` is `true`, a new TOTP secret are generated. Existing
+    /// `.vault` files stay readable because the master key itself does not
+    /// change.
     ///
-    /// The returned setup must be confirmed with the new TOTP code and saved
-    /// over the old settings. Until then the old settings remain in force.
+    /// The returned setup must be confirmed with the new TOTP code (when
+    /// enabled) and saved over the old settings. Until then the old settings
+    /// remain in force. Failed recovery attempts share the persistent unlock
+    /// attempt counter in `config`.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::WeakPassword`],
-    /// [`AuthError::InvalidRecoveryCode`] or configuration/crypto errors.
+    /// [`AuthError::InvalidRecoveryCode`], [`AuthError::TooManyAttempts`] or
+    /// configuration/crypto errors.
     pub fn reset_with_recovery(
-        config: &VaultConfig,
+        config: &mut VaultConfig,
         recovery_code: &str,
         new_password: &[u8],
         new_keyfile: Option<&Keyfile>,
+        totp_enabled: bool,
+    ) -> Result<Self, AuthError> {
+        let now = current_unix_time()?;
+        Self::reset_with_recovery_at(
+            config,
+            recovery_code,
+            new_password,
+            new_keyfile,
+            totp_enabled,
+            now,
+        )
+    }
+
+    /// Deterministic variant of [`VaultSetup::reset_with_recovery`].
+    ///
+    /// # Errors
+    ///
+    /// See [`VaultSetup::reset_with_recovery`].
+    pub fn reset_with_recovery_at(
+        config: &mut VaultConfig,
+        recovery_code: &str,
+        new_password: &[u8],
+        new_keyfile: Option<&Keyfile>,
+        totp_enabled: bool,
+        unix_time: u64,
     ) -> Result<Self, AuthError> {
         validate_new_password(new_password)?;
-        let master_key = config.recover_master_key(recovery_code)?;
+        let master_key = config.recover_master_key_with_time(recovery_code, unix_time)?;
         let params = config.kdf_params()?;
         let kdf_salt = random_array::<SALT_LEN>()?;
-        build_setup_from_master(master_key, new_password, new_keyfile, params, kdf_salt)
+        build_setup_from_master(
+            master_key,
+            new_password,
+            new_keyfile,
+            params,
+            kdf_salt,
+            totp_enabled,
+        )
+    }
+}
+
+/// Pending enrollment of a new TOTP secret for an unlocked vault where TOTP
+/// is currently disabled. Use [`TotpEnrollment::confirm`] and save the returned
+/// [`VaultConfig`].
+pub struct TotpEnrollment {
+    config: VaultConfig,
+    totp: Totp,
+    provisioning: TotpProvisioning,
+}
+
+impl TotpEnrollment {
+    /// Enrollment data (QR code, manual secret, `otpauth://` URI) to display.
+    #[must_use]
+    pub fn provisioning(&self) -> &TotpProvisioning {
+        &self.provisioning
+    }
+
+    /// Returns the settings that will be valid once the enrollment is
+    /// confirmed. Do not save these before calling [`TotpEnrollment::confirm`].
+    #[must_use]
+    pub fn pending_config(&self) -> &VaultConfig {
+        &self.config
+    }
+
+    /// Verifies the first TOTP code and returns the new settings with TOTP
+    /// enabled. A wrong code leaves the enrollment usable for another try.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidTotpCode`] for a malformed or wrong code.
+    pub fn confirm(&self, code: &str, unix_time: u64) -> Result<VaultConfig, AuthError> {
+        let normalized = normalize_totp_code(code).ok_or(AuthError::InvalidTotpCode)?;
+        if self.totp.check(&normalized, unix_time).is_none() {
+            return Err(AuthError::InvalidTotpCode);
+        }
+        Ok(self.config.clone())
+    }
+
+    /// Verifies the first TOTP code against the current system time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidTotpCode`] or
+    /// [`AuthError::ClockBeforeUnixEpoch`].
+    pub fn confirm_now(&self, code: &str) -> Result<VaultConfig, AuthError> {
+        self.confirm(code, current_unix_time()?)
+    }
+}
+
+impl fmt::Debug for TotpEnrollment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TotpEnrollment")
+            .field("config", &self.config)
+            .field("provisioning", &self.provisioning)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1336,197 +1802,6 @@ impl fmt::Debug for VaultSetup {
             .field("recovery_code", &self.recovery_code)
             .finish_non_exhaustive()
     }
-}
-
-/// Collects pointer movements for the setup wizard and mixes them with the OS
-/// CSPRNG.
-///
-/// Coordinates passed to [`EntropyCollector::add_event`] are normalized to
-/// `0.0..=1.0` relative to the collection canvas. Each movement event
-/// contributes its coordinates and a 128-bit nanosecond timestamp to SHA-256.
-/// Completion requires three conditions at once:
-///
-/// * at least [`ENTROPY_EVENTS_REQUIRED`] movement events;
-/// * visits to at least [`ENTROPY_ZONES_REQUIRED`] of the 12 equal grid zones
-///   ([`ENTROPY_ZONE_COLUMNS`] × [`ENTROPY_ZONE_ROWS`]);
-/// * at least [`ENTROPY_DIRECTION_CHANGES_REQUIRED`] direction reversals
-///   (successive movement vectors with a negative dot product).
-///
-/// Progress is a weighted score: 50% events, 30% zone coverage, 20% direction
-/// reversals. Wiggling the mouse in one corner therefore stalls well below
-/// 100%.
-pub struct EntropyCollector {
-    hasher: Sha256,
-    events: usize,
-    visited_zones: u16,
-    direction_changes: usize,
-    last_point: Option<(f32, f32)>,
-    last_direction: Option<(f32, f32)>,
-}
-
-impl Default for EntropyCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EntropyCollector {
-    /// Creates an empty collector.
-    #[must_use]
-    pub fn new() -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"cryptosneaker/v1/setup/pointer-entropy");
-        Self {
-            hasher,
-            events: 0,
-            visited_zones: 0,
-            direction_changes: 0,
-            last_point: None,
-            last_direction: None,
-        }
-    }
-
-    /// Adds one pointer event with normalized canvas coordinates in
-    /// `0.0..=1.0` and a monotonic nanosecond timestamp.
-    pub fn add_event(&mut self, x: f32, y: f32, timestamp_nanos: u128) {
-        self.hasher.update(x.to_bits().to_le_bytes());
-        self.hasher.update(y.to_bits().to_le_bytes());
-        self.hasher.update(timestamp_nanos.to_le_bytes());
-
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-
-        if let Some((last_x, last_y)) = self.last_point {
-            let dx = x - last_x;
-            let dy = y - last_y;
-            if dx * dx + dy * dy < ENTROPY_MIN_STEP * ENTROPY_MIN_STEP {
-                return;
-            }
-            if let Some((last_dx, last_dy)) = self.last_direction {
-                if last_dx * dx + last_dy * dy < 0.0 {
-                    self.direction_changes = self.direction_changes.saturating_add(1);
-                }
-            }
-            self.last_direction = Some((dx, dy));
-        }
-
-        let column = ((x.clamp(0.0, 0.999_999) * ENTROPY_ZONE_COLUMNS as f32) as usize)
-            .min(ENTROPY_ZONE_COLUMNS - 1);
-        let row = ((y.clamp(0.0, 0.999_999) * ENTROPY_ZONE_ROWS as f32) as usize)
-            .min(ENTROPY_ZONE_ROWS - 1);
-        let zone = row * ENTROPY_ZONE_COLUMNS + column;
-        self.visited_zones |= 1u16 << zone;
-
-        self.last_point = Some((x, y));
-        self.events = self.events.saturating_add(1);
-    }
-
-    /// Number of movement events counted so far.
-    #[must_use]
-    pub fn events(&self) -> usize {
-        self.events
-    }
-
-    /// Number of grid zones visited so far.
-    #[must_use]
-    pub fn zones_visited(&self) -> usize {
-        self.visited_zones.count_ones() as usize
-    }
-
-    /// Number of direction reversals detected so far.
-    #[must_use]
-    pub fn direction_changes(&self) -> usize {
-        self.direction_changes
-    }
-
-    /// Number of events required before a seed can be derived.
-    #[must_use]
-    pub const fn required_events(&self) -> usize {
-        ENTROPY_EVENTS_REQUIRED
-    }
-
-    /// Number of grid zones required.
-    #[must_use]
-    pub const fn required_zones(&self) -> usize {
-        ENTROPY_ZONES_REQUIRED
-    }
-
-    /// Number of direction reversals required.
-    #[must_use]
-    pub const fn required_direction_changes(&self) -> usize {
-        ENTROPY_DIRECTION_CHANGES_REQUIRED
-    }
-
-    /// Weighted completion fraction in `0.0..=1.0` (events, zones, turns).
-    #[must_use]
-    pub fn progress(&self) -> f32 {
-        if self.is_ready() {
-            return 1.0;
-        }
-        let events_score = (self.events as f32 / ENTROPY_EVENTS_REQUIRED as f32).min(1.0);
-        let zones_score = (self.zones_visited() as f32 / ENTROPY_ZONES_REQUIRED as f32).min(1.0);
-        let turns_score =
-            (self.direction_changes as f32 / ENTROPY_DIRECTION_CHANGES_REQUIRED as f32).min(1.0);
-        (0.5 * events_score + 0.3 * zones_score + 0.2 * turns_score).min(0.999)
-    }
-
-    /// Completion percentage in `0..=100`.
-    #[must_use]
-    pub fn progress_percent(&self) -> u32 {
-        (self.progress() * 100.0).round() as u32
-    }
-
-    /// Returns `true` once events, zone coverage and direction changes all
-    /// meet their minimums.
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.events >= ENTROPY_EVENTS_REQUIRED
-            && self.zones_visited() >= ENTROPY_ZONES_REQUIRED
-            && self.direction_changes >= ENTROPY_DIRECTION_CHANGES_REQUIRED
-    }
-
-    /// Finalizes the collected events and mixes them with the OS CSPRNG into a
-    /// 256-bit setup seed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::NotEnoughEntropy`] if fewer than
-    /// [`ENTROPY_EVENTS_REQUIRED`] movement events were collected,
-    /// [`AuthError::EntropyNotDiverse`] if the movement did not cover enough
-    /// zones or change direction often enough, or a crypto error if the OS
-    /// CSPRNG or HKDF fails.
-    pub fn derive_seed(self) -> Result<SecretKey, AuthError> {
-        if self.events < ENTROPY_EVENTS_REQUIRED {
-            return Err(AuthError::NotEnoughEntropy {
-                collected: self.events,
-                required: ENTROPY_EVENTS_REQUIRED,
-            });
-        }
-        if !self.is_ready() {
-            return Err(AuthError::EntropyNotDiverse);
-        }
-
-        let user_digest: [u8; 32] = self.hasher.finalize().into();
-        let os_random = Zeroizing::new(random_array::<32>()?);
-        mix_entropy(&user_digest, self.events, &os_random)
-    }
-}
-
-fn mix_entropy(
-    user_digest: &[u8; 32],
-    event_count: usize,
-    os_random: &[u8; 32],
-) -> Result<SecretKey, AuthError> {
-    let mut input = Zeroizing::new([0u8; 32 + 8]);
-    input[..32].copy_from_slice(user_digest);
-    input[32..].copy_from_slice(&(event_count as u64).to_be_bytes());
-
-    let hkdf = Hkdf::<Sha256>::new(Some(os_random.as_slice()), &input[..]);
-    let mut output = Zeroizing::new([0u8; KEY_LEN]);
-    hkdf.expand(INFO_ENTROPY_SEED, &mut output[..])
-        .map_err(|_| AuthError::Crypto(CryptoError::HkdfExpandFailed))?;
-    Ok(SecretKey::from_zeroizing(output))
 }
 
 #[cfg(test)]
@@ -1580,24 +1855,6 @@ mod tests {
             decode_hex_exact::<4>(&encoded),
             Err(AuthError::CorruptConfig(_))
         ));
-    }
-
-    #[test]
-    fn entropy_mixing_is_deterministic_and_domain_separated() {
-        let user = [0x11u8; 32];
-        let os_random = [0x22u8; 32];
-        let first = mix_entropy(&user, 256, &os_random).unwrap();
-        let second = mix_entropy(&user, 256, &os_random).unwrap();
-        assert_eq!(first.expose_secret(), second.expose_secret());
-
-        let other_os = mix_entropy(&user, 256, &[0x23u8; 32]).unwrap();
-        assert_ne!(first.expose_secret(), other_os.expose_secret());
-
-        let other_events = mix_entropy(&user, 257, &os_random).unwrap();
-        assert_ne!(first.expose_secret(), other_events.expose_secret());
-
-        let other_user = mix_entropy(&[0x12u8; 32], 256, &os_random).unwrap();
-        assert_ne!(first.expose_secret(), other_user.expose_secret());
     }
 
     #[test]

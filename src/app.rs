@@ -1,6 +1,7 @@
 //! Application state and workflows for the CryptoSneaker desktop application.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,13 +12,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth::{AuthError, EntropyCollector, Keyfile, VaultConfig, VaultSetup};
-use crate::crypto::{self, KdfParams, MasterKey, SecretKey};
+use crate::auth::{current_unix_time, AuthError, Keyfile, TotpEnrollment, VaultConfig, VaultSetup};
+use crate::crypto::{self, KdfParams, MasterKey};
 use crate::integrity::{self, IntegrityStatus};
-use crate::mount::{lock_session, MountedVault};
 use crate::vault_format::{
-    decrypt_file, encrypt_file, metadata_for_path, read_metadata_from_file, secure_delete_file,
-    VaultMetadata,
+    decrypt_file, encrypt_directory_marker, encrypt_file_with_options,
+    metadata_for_path_with_relative, read_metadata_from_file, secure_delete_file,
+    unix_timestamp_now, CipherSuite, EncryptOptions, EncryptReport, VaultMetadata,
 };
 use crate::win_security::{self, SecurityEvent, SecurityState, ThreatMonitor};
 
@@ -85,17 +86,18 @@ pub struct SecureViewer {
     pub content: ViewerContent,
     /// `true` while content is hidden because of a screenshot alarm.
     pub hidden: bool,
+    /// Optional expiry timestamp of the opened entry; the viewer closes itself
+    /// when the entry expires.
+    pub expires_at: Option<u64>,
 }
 
 /// Steps of the first-run setup wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupStep {
-    /// Collect pointer entropy.
+    /// Choose the master password, optional key file and TOTP option.
     #[default]
-    Entropy,
-    /// Choose the master password and optional key file.
     Password,
-    /// Scan TOTP QR, save recovery code and confirm the first code.
+    /// Scan TOTP QR (when enabled), save recovery code and confirm the first code.
     Totp,
 }
 
@@ -103,14 +105,6 @@ pub enum SetupStep {
 pub struct SetupUiState {
     /// Current wizard step.
     pub step: SetupStep,
-    /// Pointer entropy collector.
-    pub collector: EntropyCollector,
-    /// Derived seed, available at 100% entropy.
-    pub seed: Option<SecretKey>,
-    /// Timestamp source for pointer events.
-    pub started: Instant,
-    /// Last normalized pointer position added to the collector.
-    pub last_pointer: Option<(f32, f32)>,
     /// Master password.
     pub password: String,
     /// Repeated master password.
@@ -121,6 +115,8 @@ pub struct SetupUiState {
     pub show_confirm_password: bool,
     /// Whether the user wants a key file.
     pub use_keyfile: bool,
+    /// Whether the new vault requires TOTP two-factor authentication.
+    pub totp_enabled: bool,
     /// Generated key file (not yet written unless saved).
     pub keyfile: Option<Keyfile>,
     /// Destination path chosen for the key file.
@@ -144,16 +140,13 @@ pub struct SetupUiState {
 impl Default for SetupUiState {
     fn default() -> Self {
         Self {
-            step: SetupStep::Entropy,
-            collector: EntropyCollector::new(),
-            seed: None,
-            started: Instant::now(),
-            last_pointer: None,
+            step: SetupStep::Password,
             password: String::new(),
             confirm_password: String::new(),
             show_password: false,
             show_confirm_password: false,
             use_keyfile: false,
+            totp_enabled: true,
             keyfile: None,
             keyfile_path: None,
             pending_setup: None,
@@ -178,7 +171,6 @@ impl SetupUiState {
 }
 
 /// Lock screen UI state.
-#[derive(Default)]
 pub struct LockUiState {
     /// Master password input.
     pub password: String,
@@ -202,6 +194,8 @@ pub struct LockUiState {
     pub confirm_new_password: String,
     /// Pending reset setup waiting for TOTP confirmation.
     pub pending_reset: Option<VaultSetup>,
+    /// Whether TOTP should be enabled after the recovery reset.
+    pub reset_totp_enabled: bool,
     /// New TOTP code for reset confirmation.
     pub reset_totp_code: String,
     /// New recovery code is temporarily revealed until this instant.
@@ -214,6 +208,31 @@ pub struct LockUiState {
     pub error: Option<String>,
     /// Informational notice.
     pub notice: Option<String>,
+}
+
+impl Default for LockUiState {
+    fn default() -> Self {
+        Self {
+            password: String::new(),
+            show_password: false,
+            password_hint: None,
+            totp_code: String::new(),
+            keyfile: None,
+            keyfile_name: None,
+            recovery_open: false,
+            recovery_code: String::new(),
+            new_password: String::new(),
+            confirm_new_password: String::new(),
+            pending_reset: None,
+            reset_totp_enabled: true,
+            reset_totp_code: String::new(),
+            reset_recovery_reveal_until: None,
+            reset_recovery_saved: false,
+            reset_recovery_notice: None,
+            error: None,
+            notice: None,
+        }
+    }
 }
 
 impl LockUiState {
@@ -230,9 +249,32 @@ impl LockUiState {
         self.keyfile_name = None;
         self.pending_reset = None;
         self.recovery_open = false;
+        self.reset_totp_enabled = true;
         self.reset_recovery_reveal_until = None;
         self.reset_recovery_saved = false;
         self.reset_recovery_notice = None;
+    }
+}
+
+/// State for enabling or disabling TOTP on an existing unlocked vault.
+#[derive(Default)]
+pub struct TotpSettingsUiState {
+    /// Code entered to confirm disabling TOTP.
+    pub code: String,
+    /// Pending enrollment when enabling TOTP.
+    pub enrollment: Option<TotpEnrollment>,
+    /// Code entered to confirm a new TOTP enrollment.
+    pub confirm_code: String,
+    /// Last TOTP settings error.
+    pub error: Option<String>,
+}
+
+impl TotpSettingsUiState {
+    fn clear(&mut self) {
+        self.code.zeroize();
+        self.confirm_code.zeroize();
+        self.enrollment = None;
+        self.error = None;
     }
 }
 
@@ -248,6 +290,8 @@ pub struct CryptoSneakerApp {
     pub setup: SetupUiState,
     /// Lock screen state.
     pub lock: LockUiState,
+    /// TOTP enable/disable state for the unlocked vault.
+    pub totp_settings: TotpSettingsUiState,
     /// Explorer entries.
     pub entries: Vec<VaultEntry>,
     /// Selected explorer entry index.
@@ -256,10 +300,8 @@ pub struct CryptoSneakerApp {
     pub pending_delete: Option<PathBuf>,
     /// Active Secure Viewer.
     pub viewer: Option<SecureViewer>,
-    /// Unlocked master key (shared with the mount session while mounted).
+    /// Unlocked master key. Wiped when the vault locks or the application exits.
     pub master_key: Option<Arc<MasterKey>>,
-    /// Active Work Session mount.
-    pub mount: Option<MountedVault>,
     /// Background threat monitor.
     pub monitor: Option<ThreatMonitor>,
     /// Latest monitor state snapshot.
@@ -268,6 +310,10 @@ pub struct CryptoSneakerApp {
     pub monitor_error: Option<String>,
     /// Status message for the explorer.
     pub status_message: Option<String>,
+    /// Whether new imports enable per-block compression when beneficial.
+    pub compress_imports: bool,
+    /// Optional TTL for new imports, entered as a number of days (empty = never).
+    pub import_ttl_days: String,
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
     /// Capture protection was successfully enabled.
@@ -330,16 +376,18 @@ impl CryptoSneakerApp {
             screen: Screen::Setup,
             setup: SetupUiState::default(),
             lock: LockUiState::default(),
+            totp_settings: TotpSettingsUiState::default(),
             entries: Vec::new(),
             selected_entry: None,
             pending_delete: None,
             viewer: None,
             master_key: None,
-            mount: None,
             monitor,
             security: SecurityState::default(),
             monitor_error,
             status_message: None,
+            compress_imports: true,
+            import_ttl_days: String::new(),
             lock_reason: None,
             capture_protection_ok,
             capture_warning,
@@ -350,7 +398,7 @@ impl CryptoSneakerApp {
         };
 
         if VaultConfig::exists_in_dir(&app.vault_dir) {
-            match VaultConfig::load_from_dir(&app.vault_dir) {
+            match load_config_with_attempts(&app.vault_dir) {
                 Ok(config) => {
                     app.config = Some(config);
                     app.screen = Screen::Lock;
@@ -396,6 +444,17 @@ impl CryptoSneakerApp {
                 viewer.hidden = true;
             }
         }
+        let viewer_expired = self.viewer.as_ref().is_some_and(|viewer| {
+            viewer
+                .expires_at
+                .is_some_and(|expires_at| unix_timestamp_now().is_ok_and(|now| now >= expires_at))
+        });
+        if viewer_expired {
+            self.viewer = None;
+            let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
+            self.status_message = Some("The open file expired and was closed.".to_owned());
+            self.refresh_entries();
+        }
 
         if self.master_key.is_some() && self.screen == Screen::Explorer {
             if let Some(hwnd) = self.hwnd {
@@ -412,7 +471,7 @@ impl CryptoSneakerApp {
                     return;
                 }
             }
-            if self.last_refresh.elapsed() >= Duration::from_secs(3) && self.mount.is_none() {
+            if self.last_refresh.elapsed() >= Duration::from_secs(3) {
                 self.last_refresh = Instant::now();
                 self.refresh_entries();
             }
@@ -460,8 +519,26 @@ impl CryptoSneakerApp {
                 }
             }
         }
-        entries.sort_by_key(|entry| entry.metadata.original_name.to_ascii_lowercase());
+        entries.sort_by(|left, right| {
+            left.metadata
+                .relative_path_str()
+                .to_ascii_lowercase()
+                .cmp(&right.metadata.relative_path_str().to_ascii_lowercase())
+                .then_with(|| {
+                    left.metadata
+                        .relative_path_str()
+                        .cmp(right.metadata.relative_path_str())
+                })
+        });
+        let (removed, purge_errors) = purge_expired_entries(&mut entries);
         self.entries = entries;
+        if removed > 0 {
+            let mut message = format!("Removed {removed} expired container(s).");
+            if !purge_errors.is_empty() {
+                message.push_str(&format!(" Errors: {}", purge_errors.join("; ")));
+            }
+            self.status_message = Some(message);
+        }
         if let Some(selected) = self.selected_entry {
             if selected >= self.entries.len() {
                 self.selected_entry = None;
@@ -469,38 +546,105 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Imports dropped files into the vault using atomic encryption.
+    /// Imports dropped files and directories into the vault using atomic
+    /// encryption. Directory trees keep their virtual relative paths and
+    /// include directory marker entries, so empty folders survive too.
     pub fn import_files(&mut self, paths: &[PathBuf]) {
         let Some(key) = self.master_key.clone() else {
             return;
         };
-        let mut imported = 0usize;
+        let expires_at = match compute_import_expiry(&self.import_ttl_days) {
+            Ok(expires_at) => expires_at,
+            Err(message) => {
+                self.status_message = Some(format!("Import cancelled: {message}"));
+                return;
+            }
+        };
+        let options = EncryptOptions {
+            suite: CipherSuite::default(),
+            compress: self.compress_imports,
+        };
+        let mut stats = ImportTreeStats::default();
         let mut errors = Vec::new();
 
         for source in paths {
-            let result = (|| -> Result<(), String> {
-                let metadata =
-                    metadata_for_path(source, None).map_err(|error| error.to_string())?;
-                let destination =
-                    unique_vault_path(&self.vault_dir).map_err(|error| error.to_string())?;
-                encrypt_file(&key, source, &destination, &metadata)
-                    .map_err(|error| error.to_string())
-            })();
-            match result {
-                Ok(()) => imported += 1,
-                Err(error) => errors.push(format!("{}: {error}", source.display())),
+            let metadata = match fs::symlink_metadata(source) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", source.display()));
+                    continue;
+                }
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                errors.push(format!(
+                    "{}: symbolic links are not imported",
+                    source.display()
+                ));
+            } else if file_type.is_dir() {
+                let directory_stats = import_directory_tree(
+                    &key,
+                    &self.vault_dir,
+                    source,
+                    options,
+                    expires_at,
+                    &mut errors,
+                );
+                stats.files += directory_stats.files;
+                stats.directories += directory_stats.directories;
+                stats.files_checked_for_compression +=
+                    directory_stats.files_checked_for_compression;
+                stats.compression_saved_bytes += directory_stats.compression_saved_bytes;
+                stats.files_without_compression_benefit +=
+                    directory_stats.files_without_compression_benefit;
+            } else if file_type.is_file() {
+                match import_file_entry(&key, &self.vault_dir, source, None, options, expires_at) {
+                    Ok(report) => {
+                        stats.files += 1;
+                        record_import_report(&mut stats, &report);
+                    }
+                    Err(error) => errors.push(format!("{}: {error}", source.display())),
+                }
+            } else {
+                errors.push(format!(
+                    "{}: not a regular file or directory",
+                    source.display()
+                ));
             }
         }
 
         self.refresh_entries();
+        let mut summary = format!(
+            "Imported {} file(s) and {} director{}.",
+            stats.files,
+            stats.directories,
+            if stats.directories == 1 { "y" } else { "ies" }
+        );
+        if stats.files > 0 {
+            if self.compress_imports {
+                if stats.compression_saved_bytes > 0 {
+                    summary.push_str(&format!(
+                        " Compression saved {} bytes.",
+                        stats.compression_saved_bytes
+                    ));
+                }
+                if stats.files_without_compression_benefit > 0 {
+                    summary.push_str(&format!(
+                        " {} file(s) would not benefit from compression.",
+                        stats.files_without_compression_benefit
+                    ));
+                }
+            } else {
+                summary.push_str(" Compression disabled for this import.");
+            }
+        }
+        if let Some(expires_at) = expires_at {
+            summary.push_str(&format!(" New entries expire at Unix time {expires_at}."));
+        }
         self.status_message = Some(if errors.is_empty() {
-            format!("Imported {imported} file(s).")
+            summary
         } else {
-            format!(
-                "Imported {imported} file(s). {} failed: {}",
-                errors.len(),
-                errors.join("; ")
-            )
+            format!("{summary} {} failed: {}", errors.len(), errors.join("; "))
         });
     }
 
@@ -509,6 +653,16 @@ impl CryptoSneakerApp {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
+        if entry.metadata.is_directory {
+            self.status_message =
+                Some("This is a directory entry. Open a file inside it instead.".to_owned());
+            return;
+        }
+        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
+            self.refresh_entries();
+            self.status_message = Some("This file has expired and was removed.".to_owned());
+            return;
+        }
         let Some(key) = &self.master_key else {
             return;
         };
@@ -570,14 +724,25 @@ impl CryptoSneakerApp {
             title,
             content,
             hidden: false,
+            expires_at: metadata.expires_at,
         });
     }
 
-    /// Exports (decrypts) an entry to a user-selected path.
+    /// Exports (decrypts) an entry to a user-selected path, or exports a whole
+    /// virtual directory tree when the selected entry is a directory marker.
     pub fn export_entry(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
+        if entry.metadata.is_directory {
+            self.export_directory_entry(index);
+            return;
+        }
+        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
+            self.refresh_entries();
+            self.status_message = Some("This file has expired and was removed.".to_owned());
+            return;
+        }
         let Some(key) = &self.master_key else {
             return;
         };
@@ -590,8 +755,10 @@ impl CryptoSneakerApp {
         match decrypt_file(key, &entry.disk_path) {
             Ok(decrypted) => match fs::write(&target, decrypted.plaintext()) {
                 Ok(()) => {
-                    self.status_message =
-                        Some(format!("Exported plaintext copy to {}", target.display()));
+                    self.status_message = Some(format!(
+                        "Exported plaintext copy to {} (AEAD and SHA-256 verified).",
+                        target.display()
+                    ));
                 }
                 Err(error) => {
                     self.status_message = Some(format!("Export failed: {error}"));
@@ -603,101 +770,123 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Best-effort secure deletion of an entry.
-    pub fn delete_entry(&mut self, disk_path: &Path) {
-        match secure_delete_file(disk_path) {
-            Ok(()) => {
-                self.status_message = Some("File overwritten with zeros and deleted.".to_owned())
-            }
-            Err(error) => self.status_message = Some(format!("Delete failed: {error}")),
+    fn export_directory_entry(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        let Some(key) = self.master_key.as_deref() else {
+            return;
+        };
+        let Some(parent) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let root = entry.metadata.relative_path_str().to_owned();
+        let stats = export_directory_entries(key, &self.entries, &root, &parent);
+        let mut summary = format!(
+            "Exported directory tree to {}: {} file(s), {} director{}.",
+            parent.display(),
+            stats.files,
+            stats.directories,
+            if stats.directories == 1 { "y" } else { "ies" }
+        );
+        if stats.skipped_expired > 0 {
+            summary.push_str(&format!(
+                " Skipped {} expired file(s).",
+                stats.skipped_expired
+            ));
         }
+        if !stats.errors.is_empty() {
+            summary.push_str(&format!(
+                " {} error(s): {}",
+                stats.errors.len(),
+                stats.errors.join("; ")
+            ));
+        }
+        self.status_message = Some(summary);
+        self.refresh_entries();
+    }
+
+    /// Best-effort secure deletion of an entry. Deleting a directory marker
+    /// also deletes every entry whose virtual path is inside that directory.
+    pub fn delete_entry(&mut self, disk_path: &Path) {
+        let directory_prefix = self
+            .entries
+            .iter()
+            .find(|entry| entry.disk_path == disk_path && entry.metadata.is_directory)
+            .map(|entry| format!("{}/", entry.metadata.relative_path_str()));
+        let targets: Vec<PathBuf> = match &directory_prefix {
+            Some(prefix) => self
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.disk_path == disk_path
+                        || entry.metadata.relative_path_str().starts_with(prefix)
+                })
+                .map(|entry| entry.disk_path.clone())
+                .collect(),
+            None => vec![disk_path.to_path_buf()],
+        };
+
+        let mut deleted = 0usize;
+        let mut errors = Vec::new();
+        for target in &targets {
+            match secure_delete_file(target) {
+                Ok(()) => deleted += 1,
+                Err(error) => errors.push(format!("{}: {error}", target.display())),
+            }
+        }
+        self.status_message = Some(if errors.is_empty() {
+            if directory_prefix.is_some() {
+                format!("Directory and {deleted} container(s) overwritten with zeros and deleted.")
+            } else {
+                "File overwritten with zeros and deleted.".to_owned()
+            }
+        } else {
+            format!(
+                "Deleted {deleted} of {} container(s). Errors: {}",
+                targets.len(),
+                errors.join("; ")
+            )
+        });
         self.pending_delete = None;
         self.refresh_entries();
     }
 
-    /// Mounts or unmounts the Work Session drive.
-    pub fn toggle_mount(&mut self) {
-        if let Some(mounted) = self.mount.take() {
-            match mounted.normal_unmount() {
-                Ok(()) => {
-                    self.status_message =
-                        Some("Drive unmounted. Pending changes were saved.".to_owned());
-                }
-                Err(error) => {
-                    self.status_message = Some(format!("Unmount finished with an error: {error}"));
-                }
-            }
-            self.refresh_entries();
-            return;
-        }
-
-        let Some(key) = self.master_key.clone() else {
-            return;
-        };
-        match MountedVault::mount(key, &self.vault_dir, None) {
-            Ok(mounted) => {
-                self.status_message = Some(format!(
-                    "Mounted at {} using {:?}.{}",
-                    mounted.info().drive_path,
-                    mounted.info().engine,
-                    if mounted.info().winfsp_detected {
-                        " WinFsp detected; native engine is not implemented yet, using WebDAV."
-                    } else {
-                        ""
-                    }
-                ));
-                self.mount = Some(mounted);
-            }
-            Err(error) => {
-                self.status_message = Some(format!(
-                    "Mount failed: {error}. Windows WebClient (WebDAV) service and drive-letter access may be required."
-                ));
-            }
-        }
-    }
-
-    /// Panic Lock: forced unmount and cache wipe strictly before the master key
-    /// is erased. Also called for minimize and idle auto-lock.
+    /// Panic Lock: wipes all in-memory plaintext views and caches strictly
+    /// before the master key is erased. Also called for minimize and idle
+    /// auto-lock. The future mount session must unmount and wipe its caches at
+    /// the same point, before `master_key` is dropped.
     pub fn lock_now(&mut self, reason: Option<String>) {
         let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
         self.clipboard_clear_deadline = None;
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
-        if self.config.is_none() && self.master_key.is_none() && self.mount.is_none() {
+        if self.config.is_none() && self.master_key.is_none() {
             self.viewer = None;
             self.lock.clear_credentials();
+            self.totp_settings.clear();
             self.setup.reset();
             self.screen = Screen::Setup;
             return;
         }
-        // Ordering is enforced by lock_session: mount caches are wiped and the
-        // mount's key reference is dropped before the application's master key.
-        lock_session(&mut self.mount, &mut self.master_key);
         self.viewer = None;
         self.entries.clear();
         self.selected_entry = None;
         self.pending_delete = None;
         self.lock.clear_credentials();
+        self.totp_settings.clear();
         self.setup.reset();
+        // The master key is erased only after every in-memory plaintext view
+        // and cache above has been dropped.
+        self.master_key = None;
         self.lock_reason = reason;
         if let Some(monitor) = &self.monitor {
             monitor.acknowledge_screenshot();
         }
         if self.config.is_none() && VaultConfig::exists_in_dir(&self.vault_dir) {
-            self.config = VaultConfig::load_from_dir(&self.vault_dir).ok();
+            self.config = load_config_with_attempts(&self.vault_dir).ok();
         }
         self.screen = Screen::Lock;
-    }
-
-    /// Derives the setup entropy seed once the collector reaches 100%.
-    pub fn setup_poll_entropy(&mut self) {
-        if self.setup.seed.is_none() && self.setup.collector.is_ready() {
-            let collector = std::mem::take(&mut self.setup.collector);
-            match collector.derive_seed() {
-                Ok(seed) => self.setup.seed = Some(seed),
-                Err(error) => self.setup.error = Some(error.to_string()),
-            }
-        }
     }
 
     /// Generates a fresh key file and writes it to the selected path.
@@ -721,13 +910,6 @@ impl CryptoSneakerApp {
     /// and advances the wizard to the TOTP step.
     pub fn setup_generate(&mut self) {
         self.setup.error = None;
-        // The seed is derived exactly once at 100% entropy and the collector
-        // is taken (reset) at that moment, so the seed is the authoritative
-        // "entropy step completed" marker.
-        if self.setup.seed.is_none() {
-            self.setup.error = Some("Finish the entropy step first.".to_owned());
-            return;
-        }
         if let Err(message) =
             validate_new_password_input(&self.setup.password, &self.setup.confirm_password)
         {
@@ -738,19 +920,16 @@ impl CryptoSneakerApp {
             self.setup.error = Some("Choose a location for master.key first.".to_owned());
             return;
         }
-        let Some(seed) = &self.setup.seed else {
-            return;
-        };
         let keyfile = if self.setup.use_keyfile {
             self.setup.keyfile.as_ref()
         } else {
             None
         };
-        match VaultSetup::new(
+        match VaultSetup::new_with_totp(
             self.setup.password.as_bytes(),
             KdfParams::default(),
             keyfile,
-            seed,
+            self.setup.totp_enabled,
         ) {
             Ok(setup) => {
                 self.setup.pending_setup = Some(setup);
@@ -788,15 +967,20 @@ impl CryptoSneakerApp {
             return;
         }
         match setup.save_to_dir(&self.vault_dir) {
-            Ok(()) => match VaultConfig::load_from_dir(&self.vault_dir) {
-                Ok(config) => {
+            Ok(()) => match load_config_with_attempts(&self.vault_dir) {
+                Ok(mut config) => {
+                    let totp_enabled = config.totp_enabled();
+                    config.reset_attempts();
+                    let _ = config.save_attempts_to_dir(&self.vault_dir);
                     self.config = Some(config);
                     self.setup.reset();
                     self.screen = Screen::Lock;
                     self.lock.error = None;
-                    self.lock.notice = Some(
-                        "Vault created. Unlock with your password and authenticator.".to_owned(),
-                    );
+                    self.lock.notice = Some(if totp_enabled {
+                        "Vault created. Unlock with your password and authenticator.".to_owned()
+                    } else {
+                        "Vault created with TOTP disabled. Unlock with your password.".to_owned()
+                    });
                 }
                 Err(error) => {
                     self.setup.error =
@@ -809,60 +993,55 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Unlocks the vault from the lock screen.
-    ///
-    /// If the exact password fails and the input has leading or trailing
-    /// whitespace, the trimmed password is tried as a fallback. This protects
-    /// users from accidental spaces without breaking intentionally padded
-    /// passwords, which still succeed through the exact attempt.
+    /// Unlocks the vault from the lock screen. The password is tried once,
+    /// exactly as typed; leading or trailing whitespace is never stripped.
     pub fn unlock(&mut self) {
         self.lock.error = None;
         self.lock.password_hint = None;
-        let whitespace_present = self.lock.password.trim().len() != self.lock.password.len();
+        let whitespace_present = has_outer_whitespace(&self.lock.password);
 
         let outcome = {
-            let Some(config) = &self.config else {
+            let Some(config) = self.config.as_mut() else {
                 self.lock.error = Some("Vault settings are not loaded.".to_owned());
                 return;
             };
-            let keyfile = self.lock.keyfile.as_ref();
-            let raw = config.unlock(self.lock.password.as_bytes(), keyfile, &self.lock.totp_code);
-            match raw {
-                Ok(unlocked) => Ok((unlocked, false)),
-                Err(AuthError::InvalidPasswordOrKeyfile) if whitespace_present => {
-                    let trimmed = self.lock.password.trim();
-                    if trimmed.is_empty() {
-                        Err(AuthError::InvalidPasswordOrKeyfile)
-                    } else {
-                        config
-                            .unlock(trimmed.as_bytes(), keyfile, &self.lock.totp_code)
-                            .map(|unlocked| (unlocked, true))
-                    }
-                }
-                Err(error) => Err(error),
-            }
+            config.unlock(
+                self.lock.password.as_bytes(),
+                self.lock.keyfile.as_ref(),
+                &self.lock.totp_code,
+            )
         };
+        // Attempt state lives in its own .vault-state.json file, separate from
+        // the cryptographic settings, so the backoff survives restarts without
+        // rewriting .vault-config.json.
+        let persist_error = self
+            .config
+            .as_ref()
+            .and_then(|config| config.save_attempts_to_dir(&self.vault_dir).err());
 
         match outcome {
-            Ok((unlocked, whitespace_ignored)) => {
+            Ok(unlocked) => {
                 self.master_key = Some(Arc::new(unlocked.into_master_key()));
                 self.lock.clear_credentials();
                 self.lock.error = None;
                 self.lock.password_hint = None;
                 self.lock.notice = None;
                 self.lock_reason = None;
+                self.totp_settings.clear();
                 self.screen = Screen::Explorer;
                 self.last_refresh = Instant::now();
                 self.refresh_entries();
-                self.status_message = Some(if whitespace_ignored {
-                    "Vault unlocked. Leading/trailing whitespace in the password was ignored."
-                        .to_owned()
-                } else {
-                    "Vault unlocked. Drop files here to encrypt them.".to_owned()
-                });
+                let mut status = "Vault unlocked. Drop files here to encrypt them.".to_owned();
+                if let Some(error) = persist_error {
+                    status.push_str(&format!(
+                        " Warning: the attempt counter could not be saved: {error}"
+                    ));
+                }
+                self.status_message = Some(status);
             }
             Err(error) => {
-                self.lock.error = Some(match error {
+                let throttled = matches!(error, AuthError::TooManyAttempts { .. });
+                let mut message = match error {
                     AuthError::KeyfileRequired => {
                         "Select the master.key file to unlock.".to_owned()
                     }
@@ -870,11 +1049,20 @@ impl CryptoSneakerApp {
                         "Invalid password or key file.".to_owned()
                     }
                     AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
+                    AuthError::TooManyAttempts { retry_after_secs } => format!(
+                        "Too many failed attempts. Try again in {retry_after_secs} seconds."
+                    ),
                     other => other.to_string(),
-                });
-                if whitespace_present {
+                };
+                if let Some(error) = persist_error {
+                    message.push_str(&format!(
+                        " Warning: the attempt counter could not be saved: {error}"
+                    ));
+                }
+                self.lock.error = Some(message);
+                if whitespace_present && !throttled {
                     self.lock.password_hint = Some(
-                        "The password starts or ends with whitespace. The trimmed variant was tried too; remove accidental spaces or check Caps Lock and keyboard layout."
+                        "The password starts or ends with whitespace. Whitespace is not stripped, so remove accidental spaces and check Caps Lock and keyboard layout."
                             .to_owned(),
                     );
                 }
@@ -882,39 +1070,168 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Starts a recovery reset using the 24-character recovery code.
-    pub fn recovery_start(&mut self) {
+    /// Seconds left before another unlock or recovery attempt is accepted.
+    #[must_use]
+    pub fn lock_retry_after_seconds(&self) -> u64 {
         let Some(config) = &self.config else {
+            return 0;
+        };
+        let Ok(now) = current_unix_time() else {
+            return 0;
+        };
+        config.retry_after_seconds(now)
+    }
+
+    fn persist_config_after_attempt(&self) -> Option<String> {
+        self.config
+            .as_ref()
+            .and_then(|config| config.save_attempts_to_dir(&self.vault_dir).err())
+            .map(|error| format!("Warning: attempt counter could not be saved: {error}"))
+    }
+
+    /// Disables TOTP for the currently unlocked vault after verifying the
+    /// current authenticator code.
+    pub fn disable_totp(&mut self) {
+        self.totp_settings.error = None;
+        let Some(config) = self.config.as_ref() else {
             return;
         };
+        let Some(master_key) = self.master_key.as_deref() else {
+            self.totp_settings.error = Some("Unlock the vault first.".to_owned());
+            return;
+        };
+        let now = match current_unix_time() {
+            Ok(now) => now,
+            Err(error) => {
+                self.totp_settings.error = Some(error.to_string());
+                return;
+            }
+        };
+        match config.disable_totp(master_key, &self.totp_settings.code, now) {
+            Ok(new_config) => match new_config.save_to_dir(&self.vault_dir) {
+                Ok(()) => {
+                    self.config = Some(new_config);
+                    self.totp_settings.code.zeroize();
+                    self.totp_settings.error = None;
+                    self.status_message =
+                        Some("TOTP two-factor authentication disabled for this vault.".to_owned());
+                }
+                Err(error) => {
+                    self.totp_settings.error =
+                        Some(format!("Could not save vault settings: {error}"));
+                }
+            },
+            Err(error) => {
+                self.totp_settings.error = Some(match error {
+                    AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
+                    other => other.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Starts enrolling a new TOTP secret for the unlocked vault.
+    pub fn begin_enable_totp(&mut self) {
+        self.totp_settings.error = None;
+        self.totp_settings.code.zeroize();
+        self.totp_settings.confirm_code.zeroize();
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let Some(master_key) = self.master_key.as_deref() else {
+            self.totp_settings.error = Some("Unlock the vault first.".to_owned());
+            return;
+        };
+        match config.prepare_totp_enrollment(master_key) {
+            Ok(enrollment) => {
+                self.totp_settings.enrollment = Some(enrollment);
+            }
+            Err(error) => {
+                self.totp_settings.error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Confirms the first code of a pending TOTP enrollment and saves settings.
+    pub fn confirm_enable_totp(&mut self) {
+        self.totp_settings.error = None;
+        let Some(enrollment) = self.totp_settings.enrollment.as_ref() else {
+            return;
+        };
+        match enrollment.confirm_now(&self.totp_settings.confirm_code) {
+            Ok(new_config) => match new_config.save_to_dir(&self.vault_dir) {
+                Ok(()) => {
+                    self.config = Some(new_config);
+                    self.totp_settings.clear();
+                    self.status_message =
+                        Some("TOTP two-factor authentication enabled for this vault.".to_owned());
+                }
+                Err(error) => {
+                    self.totp_settings.error =
+                        Some(format!("Could not save vault settings: {error}"));
+                }
+            },
+            Err(error) => {
+                self.totp_settings.error = Some(match error {
+                    AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
+                    other => other.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Cancels a pending TOTP enrollment.
+    pub fn cancel_enable_totp(&mut self) {
+        self.totp_settings.clear();
+    }
+
+    /// Starts a recovery reset using the 24-character recovery code.
+    pub fn recovery_start(&mut self) {
         if let Err(message) =
             validate_new_password_input(&self.lock.new_password, &self.lock.confirm_new_password)
         {
             self.lock.error = Some(message.to_owned());
             return;
         }
-        match VaultSetup::reset_with_recovery(
-            config,
-            &self.lock.recovery_code,
-            self.lock.new_password.as_bytes(),
-            None,
-        ) {
+        let totp_enabled = self.lock.reset_totp_enabled;
+        let outcome = {
+            let Some(config) = self.config.as_mut() else {
+                return;
+            };
+            VaultSetup::reset_with_recovery(
+                config,
+                &self.lock.recovery_code,
+                self.lock.new_password.as_bytes(),
+                None,
+                totp_enabled,
+            )
+        };
+        // Failed recovery guesses use the same persistent attempt counter.
+        let persist_error = self.persist_config_after_attempt();
+        match outcome {
             Ok(setup) => {
                 self.lock.pending_reset = Some(setup);
-                self.lock.error = None;
+                self.lock.error = persist_error;
                 self.lock.reset_totp_code.zeroize();
                 self.lock.reset_recovery_reveal_until = None;
                 self.lock.reset_recovery_saved = false;
                 self.lock.reset_recovery_notice = None;
             }
             Err(error) => {
-                self.lock.error = Some(match error {
+                let mut message = match error {
                     AuthError::InvalidRecoveryCode => "Invalid recovery code.".to_owned(),
                     AuthError::WeakPassword => {
                         "The new password must have at least 12 characters.".to_owned()
                     }
+                    AuthError::TooManyAttempts { retry_after_secs } => format!(
+                        "Too many failed attempts. Try again in {retry_after_secs} seconds."
+                    ),
                     other => other.to_string(),
-                });
+                };
+                if let Some(warning) = persist_error {
+                    message.push_str(&format!(" {warning}"));
+                }
+                self.lock.error = Some(message);
             }
         }
     }
@@ -935,15 +1252,21 @@ impl CryptoSneakerApp {
             return;
         }
         match setup.save_to_dir(&self.vault_dir) {
-            Ok(()) => match VaultConfig::load_from_dir(&self.vault_dir) {
-                Ok(config) => {
+            Ok(()) => match load_config_with_attempts(&self.vault_dir) {
+                Ok(mut config) => {
+                    let totp_enabled = config.totp_enabled();
+                    config.reset_attempts();
+                    let _ = config.save_attempts_to_dir(&self.vault_dir);
                     self.config = Some(config);
                     self.lock.clear_credentials();
                     self.lock.error = None;
-                    self.lock.notice = Some(
+                    self.lock.notice = Some(if totp_enabled {
                         "Recovery complete. Unlock with the new password, new authenticator and new recovery code."
-                            .to_owned(),
-                    );
+                            .to_owned()
+                    } else {
+                        "Recovery complete with TOTP disabled. Unlock with the new password and new recovery code."
+                            .to_owned()
+                    });
                 }
                 Err(error) => {
                     self.lock.error = Some(format!("Settings saved but not reloaded: {error}"))
@@ -985,13 +1308,11 @@ impl CryptoSneakerApp {
 
 impl Drop for CryptoSneakerApp {
     fn drop(&mut self) {
-        if let Some(mut mounted) = self.mount.take() {
-            mounted.force_unmount();
-        }
-        self.master_key = None;
         self.viewer = None;
         self.entries.clear();
+        self.master_key = None;
         self.lock.clear_credentials();
+        self.totp_settings.clear();
         self.setup.reset();
     }
 }
@@ -1142,6 +1463,377 @@ fn load_pdf_textures(
     Ok((textures, total_pages))
 }
 
+#[derive(Default)]
+struct ImportTreeStats {
+    files: usize,
+    directories: usize,
+    files_checked_for_compression: usize,
+    compression_saved_bytes: u64,
+    files_without_compression_benefit: usize,
+}
+
+fn record_import_report(stats: &mut ImportTreeStats, report: &EncryptReport) {
+    if !report.compression_enabled {
+        return;
+    }
+    stats.files_checked_for_compression += 1;
+    stats.compression_saved_bytes = stats
+        .compression_saved_bytes
+        .saturating_add(report.saved_bytes);
+    if report.blocks > 0 && report.compressed_blocks == 0 {
+        stats.files_without_compression_benefit += 1;
+    }
+}
+
+fn compute_import_expiry(ttl_text: &str) -> Result<Option<u64>, String> {
+    let trimmed = ttl_text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let days: u64 = trimmed
+        .parse()
+        .map_err(|_| "TTL must be a whole number of days.".to_owned())?;
+    if days == 0 {
+        return Ok(None);
+    }
+    let seconds = days
+        .checked_mul(86_400)
+        .ok_or_else(|| "TTL is too large.".to_owned())?;
+    let now = unix_timestamp_now().map_err(|error| error.to_string())?;
+    let expires_at = now
+        .checked_add(seconds)
+        .ok_or_else(|| "TTL is too large.".to_owned())?;
+    Ok(Some(expires_at))
+}
+
+fn import_file_entry(
+    key: &MasterKey,
+    vault_dir: &Path,
+    source: &Path,
+    relative_path: Option<&str>,
+    options: EncryptOptions,
+    expires_at: Option<u64>,
+) -> Result<EncryptReport, String> {
+    let mut metadata = metadata_for_path_with_relative(source, None, relative_path)
+        .map_err(|error| error.to_string())?;
+    if let Some(expires_at) = expires_at {
+        metadata = metadata
+            .with_expires_at(expires_at)
+            .map_err(|error| error.to_string())?;
+    }
+    let destination = unique_vault_path(vault_dir).map_err(|error| error.to_string())?;
+    encrypt_file_with_options(key, source, &destination, &metadata, options)
+        .map_err(|error| error.to_string())
+}
+
+fn import_directory_marker(
+    key: &MasterKey,
+    vault_dir: &Path,
+    relative_path: &str,
+    expires_at: Option<u64>,
+    stats: &mut ImportTreeStats,
+    errors: &mut Vec<String>,
+) -> bool {
+    let created_at = match unix_timestamp_now() {
+        Ok(value) => value,
+        Err(error) => {
+            errors.push(format!("{relative_path}: {error}"));
+            return false;
+        }
+    };
+    let metadata = match VaultMetadata::directory(relative_path, created_at) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            errors.push(format!("{relative_path}: {error}"));
+            return false;
+        }
+    };
+    let metadata = match expires_at {
+        Some(expires_at) => match metadata.with_expires_at(expires_at) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(format!("{relative_path}: {error}"));
+                return false;
+            }
+        },
+        None => metadata,
+    };
+    let destination = match unique_vault_path(vault_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            errors.push(format!("{relative_path}: {error}"));
+            return false;
+        }
+    };
+    match encrypt_directory_marker(key, &destination, &metadata) {
+        Ok(()) => {
+            stats.directories += 1;
+            true
+        }
+        Err(error) => {
+            errors.push(format!("{relative_path}: {error}"));
+            false
+        }
+    }
+}
+
+struct ImportWalk<'a> {
+    key: &'a MasterKey,
+    vault_dir: &'a Path,
+    options: EncryptOptions,
+    expires_at: Option<u64>,
+}
+
+fn import_directory_tree(
+    key: &MasterKey,
+    vault_dir: &Path,
+    source_dir: &Path,
+    options: EncryptOptions,
+    expires_at: Option<u64>,
+    errors: &mut Vec<String>,
+) -> ImportTreeStats {
+    let mut stats = ImportTreeStats::default();
+    let Some(root_name) = source_dir.file_name().and_then(|name| name.to_str()) else {
+        errors.push(format!(
+            "{}: directory name is missing or not valid Unicode",
+            source_dir.display()
+        ));
+        return stats;
+    };
+    let relative_root = root_name.to_owned();
+    if import_directory_marker(
+        key,
+        vault_dir,
+        &relative_root,
+        expires_at,
+        &mut stats,
+        errors,
+    ) {
+        let walk = ImportWalk {
+            key,
+            vault_dir,
+            options,
+            expires_at,
+        };
+        import_directory_contents(&walk, source_dir, &relative_root, &mut stats, errors);
+    }
+    stats
+}
+
+fn import_directory_contents(
+    walk: &ImportWalk<'_>,
+    source_dir: &Path,
+    virtual_dir: &str,
+    stats: &mut ImportTreeStats,
+    errors: &mut Vec<String>,
+) {
+    let read_dir = match fs::read_dir(source_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            errors.push(format!("{}: {error}", source_dir.display()));
+            return;
+        }
+    };
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errors.push(format!("{}: {error}", source_dir.display())),
+        }
+    }
+    entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+
+    for entry in entries {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            errors.push(format!("{}: name is not valid Unicode", path.display()));
+            continue;
+        };
+        let relative_path = format!("{virtual_dir}/{name}");
+        let file_type = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            errors.push(format!(
+                "{}: symbolic links are not imported",
+                path.display()
+            ));
+        } else if file_type.is_dir() {
+            if import_directory_marker(
+                walk.key,
+                walk.vault_dir,
+                &relative_path,
+                walk.expires_at,
+                stats,
+                errors,
+            ) {
+                import_directory_contents(walk, &path, &relative_path, stats, errors);
+            }
+        } else if file_type.is_file() {
+            match import_file_entry(
+                walk.key,
+                walk.vault_dir,
+                &path,
+                Some(&relative_path),
+                walk.options,
+                walk.expires_at,
+            ) {
+                Ok(report) => {
+                    stats.files += 1;
+                    record_import_report(stats, &report);
+                }
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        } else {
+            errors.push(format!(
+                "{}: not a regular file or directory",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// Deletes expired entries (and everything under an expired directory marker)
+/// on a best-effort basis and removes them from `entries`.
+fn purge_expired_entries(entries: &mut Vec<VaultEntry>) -> (usize, Vec<String>) {
+    let Ok(now) = unix_timestamp_now() else {
+        return (0, Vec::new());
+    };
+    let expired_dirs: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.metadata.is_directory && entry.metadata.is_expired(now))
+        .map(|entry| format!("{}/", entry.metadata.relative_path_str()))
+        .collect();
+    let mut targets: Vec<(PathBuf, String)> = Vec::new();
+    for entry in entries.iter() {
+        let relative = entry.metadata.relative_path_str();
+        let expired = entry.metadata.is_expired(now)
+            || expired_dirs
+                .iter()
+                .any(|prefix| relative.starts_with(prefix));
+        if expired {
+            targets.push((entry.disk_path.clone(), relative.to_owned()));
+        }
+    }
+    if targets.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let mut removed_paths = Vec::new();
+    let mut errors = Vec::new();
+    for (path, relative) in &targets {
+        match secure_delete_file(path) {
+            Ok(()) => removed_paths.push(path.clone()),
+            Err(error) => errors.push(format!("{relative}: {error}")),
+        }
+    }
+    entries.retain(|entry| !removed_paths.contains(&entry.disk_path));
+    (removed_paths.len(), errors)
+}
+
+#[derive(Default)]
+struct ExportStats {
+    files: usize,
+    directories: usize,
+    skipped_expired: usize,
+    errors: Vec<String>,
+}
+
+fn export_directory_entries(
+    key: &MasterKey,
+    entries: &[VaultEntry],
+    root: &str,
+    parent: &Path,
+) -> ExportStats {
+    let prefix = format!("{root}/");
+    let now = unix_timestamp_now().unwrap_or(0);
+    let expired_roots: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.metadata.is_directory && entry.metadata.is_expired(now))
+        .map(|entry| entry.metadata.relative_path_str().to_owned())
+        .collect();
+    let mut stats = ExportStats::default();
+
+    for entry in entries {
+        let relative = entry.metadata.relative_path_str();
+        if relative != root && !relative.starts_with(&prefix) {
+            continue;
+        }
+        if expired_roots.iter().any(|expired| {
+            relative == expired
+                || relative
+                    .strip_prefix(expired)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            stats.skipped_expired += 1;
+            continue;
+        }
+
+        let mut destination = parent.to_path_buf();
+        for component in relative.split('/') {
+            destination.push(component);
+        }
+        if entry.metadata.is_directory {
+            match fs::create_dir_all(&destination) {
+                Ok(()) => stats.directories += 1,
+                Err(error) => stats.errors.push(format!("{relative}: {error}")),
+            }
+            continue;
+        }
+        if entry.metadata.is_expired(now) {
+            stats.skipped_expired += 1;
+            continue;
+        }
+        let decrypted = match decrypt_file(key, &entry.disk_path) {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                stats.errors.push(format!("{relative}: {error}"));
+                continue;
+            }
+        };
+        if let Some(directory) = destination.parent() {
+            if let Err(error) = fs::create_dir_all(directory) {
+                stats.errors.push(format!("{relative}: {error}"));
+                continue;
+            }
+        }
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                stats.errors.push(format!("{relative}: {error}"));
+                continue;
+            }
+        };
+        if let Err(error) = file
+            .write_all(decrypted.plaintext())
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+        {
+            stats.errors.push(format!("{relative}: {error}"));
+            let _ = fs::remove_file(&destination);
+            continue;
+        }
+        stats.files += 1;
+    }
+    stats
+}
+
+fn load_config_with_attempts(directory: &Path) -> Result<VaultConfig, AuthError> {
+    let mut config = VaultConfig::load_from_dir(directory)?;
+    // Attempt state is best effort: a missing or corrupt state file starts
+    // from a clean counter instead of blocking the lock screen forever.
+    let _ = config.load_attempts_from_dir(directory);
+    Ok(config)
+}
+
 fn unique_vault_path(vault_dir: &Path) -> Result<PathBuf, crypto::CryptoError> {
     for _ in 0..32 {
         let mut random = [0u8; 16];
@@ -1269,5 +1961,168 @@ mod tests {
         assert_eq!(viewer_kind(&pdf), Some("pdf"));
         assert_eq!(viewer_kind(&text), Some("text"));
         assert_eq!(viewer_kind(&binary), None);
+    }
+    #[test]
+    fn recursive_directory_import_preserves_tree_and_empty_folders() {
+        let unique = format!(
+            "cryptosneaker-import-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        let source = base.join("source").join("Docs");
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(source.join("Sub")).unwrap();
+        fs::create_dir_all(source.join("Empty")).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(source.join("a.txt"), b"hello directory").unwrap();
+        fs::write(source.join("Sub").join("b.bin"), [1u8, 2, 3, 4]).unwrap();
+
+        let key = MasterKey::from_bytes([0x5a; 32]);
+        let mut errors = Vec::new();
+        let stats = import_directory_tree(
+            &key,
+            &vault_dir,
+            &source,
+            EncryptOptions::default(),
+            None,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "unexpected import errors: {errors:?}");
+        assert_eq!(stats.directories, 3);
+        assert_eq!(stats.files, 2);
+
+        let mut found = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(&vault_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("vault") {
+                let metadata = read_metadata_from_file(&key, &path).unwrap();
+                found.insert(metadata.relative_path_str().to_owned(), (path, metadata));
+            }
+        }
+        assert_eq!(found.len(), 5);
+        assert!(found["Docs"].1.is_directory);
+        assert!(found["Docs/Sub"].1.is_directory);
+        assert!(found["Docs/Empty"].1.is_directory);
+        assert!(!found["Docs/a.txt"].1.is_directory);
+        assert_eq!(found["Docs/a.txt"].1.original_size, 15);
+        assert_eq!(found["Docs/Sub/b.bin"].1.original_size, 4);
+
+        let decrypted = decrypt_file(&key, &found["Docs/a.txt"].0).unwrap();
+        assert_eq!(decrypted.plaintext(), b"hello directory");
+        let decrypted = decrypt_file(&key, &found["Docs/Sub/b.bin"].0).unwrap();
+        assert_eq!(decrypted.plaintext(), [1u8, 2, 3, 4]);
+
+        // Export the whole directory tree into a fresh folder.
+        let entries: Vec<VaultEntry> = found
+            .values()
+            .map(|(path, metadata)| VaultEntry {
+                disk_path: path.clone(),
+                metadata: metadata.clone(),
+            })
+            .collect();
+        let export_dir = base.join("export");
+        fs::create_dir_all(&export_dir).unwrap();
+        let export_stats = export_directory_entries(&key, &entries, "Docs", &export_dir);
+        assert!(export_stats.errors.is_empty(), "{:?}", export_stats.errors);
+        assert_eq!(export_stats.files, 2);
+        assert_eq!(export_stats.directories, 3);
+        assert_eq!(
+            fs::read(export_dir.join("Docs").join("a.txt")).unwrap(),
+            b"hello directory"
+        );
+        assert_eq!(
+            fs::read(export_dir.join("Docs").join("Sub").join("b.bin")).unwrap(),
+            [1u8, 2, 3, 4]
+        );
+        assert!(export_dir.join("Docs").join("Empty").is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_options_ttl_expiry_and_purge_work() {
+        let unique = format!(
+            "cryptosneaker-options-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        let source = base.join("source").join("Temp");
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(source.join("repeat.txt"), vec![b'A'; 100_000]).unwrap();
+
+        assert_eq!(compute_import_expiry("").unwrap(), None);
+        assert_eq!(compute_import_expiry("0").unwrap(), None);
+        assert!(compute_import_expiry("abc").is_err());
+        let now = unix_timestamp_now().unwrap();
+        let expires_at = now + 3_600;
+        assert!(compute_import_expiry("1").unwrap().unwrap() > now);
+
+        let key = MasterKey::from_bytes([0x6b; 32]);
+        let options = EncryptOptions {
+            suite: CipherSuite::XChaCha20Poly1305,
+            compress: true,
+        };
+        let mut errors = Vec::new();
+        let stats = import_directory_tree(
+            &key,
+            &vault_dir,
+            &source,
+            options,
+            Some(expires_at),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.directories, 1);
+        assert!(stats.compression_saved_bytes > 50_000);
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&vault_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("vault") {
+                let metadata = read_metadata_from_file(&key, &path).unwrap();
+                assert_eq!(metadata.expires_at, Some(expires_at));
+                entries.push(VaultEntry {
+                    disk_path: path,
+                    metadata,
+                });
+            }
+        }
+        assert_eq!(entries.len(), 2);
+
+        // Import an already-expired file and verify that purge removes it.
+        let expired_source = base.join("old.txt");
+        fs::write(&expired_source, b"old").unwrap();
+        let past = now.saturating_sub(10);
+        let expired_meta = metadata_for_path_with_relative(&expired_source, None, None)
+            .unwrap()
+            .with_expires_at(past)
+            .unwrap();
+        let expired_path = unique_vault_path(&vault_dir).unwrap();
+        encrypt_file_with_options(&key, &expired_source, &expired_path, &expired_meta, options)
+            .unwrap();
+        let expired_entry = VaultEntry {
+            disk_path: expired_path.clone(),
+            metadata: read_metadata_from_file(&key, &expired_path).unwrap(),
+        };
+        entries.push(expired_entry);
+        let (removed, purge_errors) = purge_expired_entries(&mut entries);
+        assert_eq!(removed, 1);
+        assert!(purge_errors.is_empty());
+        assert!(!expired_path.exists(), "expired container must be deleted");
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.metadata.expires_at == Some(expires_at)));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

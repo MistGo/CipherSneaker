@@ -5,4 +5,5 @@
 *.vault
 *.key
 .vault-config.json
+.vault-state.json
 .cryptosneaker-tree.index

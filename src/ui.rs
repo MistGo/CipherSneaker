@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use zeroize::Zeroize;
 
 use crate::app::{
@@ -12,7 +12,6 @@ use crate::app::{
     Screen, SetupStep, VaultEntry, ViewerContent,
 };
 use crate::integrity::IntegrityStatus;
-use crate::mount::MountEngine;
 use crate::win_security::{self, ProcessRisk};
 
 const GREEN: Color32 = Color32::from_rgb(22, 101, 52);
@@ -20,7 +19,6 @@ const YELLOW: Color32 = Color32::from_rgb(133, 77, 14);
 const RED: Color32 = Color32::from_rgb(185, 28, 28);
 const GREY: Color32 = Color32::from_rgb(63, 63, 70);
 const DARK_BG: Color32 = Color32::from_rgb(24, 24, 28);
-const PANEL_BG: Color32 = Color32::from_rgb(34, 34, 40);
 
 impl eframe::App for CryptoSneakerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -149,7 +147,7 @@ impl CryptoSneakerApp {
                             && ui
                                 .button(RichText::new("Panic Lock").strong())
                                 .on_hover_text(
-                                    "Unmount the drive, wipe caches and erase the master key",
+                                    "Wipe in-memory views and caches, then erase the master key",
                                 )
                                 .clicked()
                         {
@@ -342,7 +340,6 @@ impl CryptoSneakerApp {
             self.setup_step_indicator(ui);
             ui.separator();
             match self.setup.step {
-                SetupStep::Entropy => self.setup_entropy_step(ui),
                 SetupStep::Password => self.setup_password_step(ui),
                 SetupStep::Totp => self.setup_totp_panel(ui),
             }
@@ -351,10 +348,14 @@ impl CryptoSneakerApp {
 
     fn setup_step_indicator(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let second_step_label = if self.setup.totp_enabled {
+                "2. Authenticator & recovery"
+            } else {
+                "2. Recovery code"
+            };
             let steps = [
-                (SetupStep::Entropy, "1. Entropy"),
-                (SetupStep::Password, "2. Password & key file"),
-                (SetupStep::Totp, "3. Authenticator & recovery"),
+                (SetupStep::Password, "1. Password & key file"),
+                (SetupStep::Totp, second_step_label),
             ];
             for (index, (step, label)) in steps.into_iter().enumerate() {
                 let is_current = self.setup.step == step;
@@ -371,120 +372,8 @@ impl CryptoSneakerApp {
         });
     }
 
-    fn setup_entropy_step(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Step 1 ? Collect mouse entropy").strong());
-        ui.label(
-            "Move the mouse across the whole box, changing direction and speed. Wiggling in one corner will not fill the bar.",
-        );
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width().min(760.0), 170.0),
-            Sense::hover(),
-        );
-        let entropy_ready = self.setup.seed.is_some() || self.setup.collector.is_ready();
-        let color = if entropy_ready {
-            Color32::from_rgb(21, 94, 55)
-        } else if response.hovered() {
-            Color32::from_rgb(45, 55, 95)
-        } else {
-            PANEL_BG
-        };
-        ui.painter().rect_filled(rect, 6.0, color);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            if entropy_ready {
-                "Entropy collected ? 100%"
-            } else {
-                "Move the mouse across the whole box"
-            },
-            FontId::proportional(18.0),
-            Color32::WHITE,
-        );
-
-        let mut added_event = false;
-        if response.hovered() && self.setup.seed.is_none() {
-            if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-                let width = rect.width().max(1.0);
-                let height = rect.height().max(1.0);
-                let x = (pointer.x - rect.min.x) / width;
-                let y = (pointer.y - rect.min.y) / height;
-                if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-                    let sample = (x, y);
-                    if self.setup.last_pointer != Some(sample) {
-                        let nanos = self.setup.started.elapsed().as_nanos();
-                        self.setup.collector.add_event(x, y, nanos);
-                        self.setup.last_pointer = Some(sample);
-                        added_event = true;
-                    }
-                }
-            }
-        }
-        if added_event {
-            self.setup_poll_entropy();
-        }
-
-        let (percent, events, required_events, zones, required_zones, turns, required_turns) =
-            if self.setup.seed.is_some() {
-                let required_events = self.setup.collector.required_events();
-                let required_zones = self.setup.collector.required_zones();
-                let required_turns = self.setup.collector.required_direction_changes();
-                (
-                    100,
-                    required_events,
-                    required_events,
-                    required_zones,
-                    required_zones,
-                    required_turns,
-                    required_turns,
-                )
-            } else {
-                (
-                    self.setup.collector.progress_percent(),
-                    self.setup.collector.events(),
-                    self.setup.collector.required_events(),
-                    self.setup.collector.zones_visited(),
-                    self.setup.collector.required_zones(),
-                    self.setup.collector.direction_changes(),
-                    self.setup.collector.required_direction_changes(),
-                )
-            };
-
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!("Entropy collected: {percent}%"))
-                .size(20.0)
-                .strong(),
-        );
-        ui.add(
-            egui::ProgressBar::new(percent.min(100) as f32 / 100.0)
-                .show_percentage()
-                .text(format!(
-                    "{events}/{required_events} events ? {zones}/{required_zones} zones ? {turns}/{required_turns} direction changes"
-                )),
-        );
-        if let Some(error) = &self.setup.error {
-            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
-        }
-        ui.add_space(8.0);
-        let mut next = false;
-        if ui
-            .add_enabled(
-                self.setup.seed.is_some(),
-                egui::Button::new(RichText::new("Next ?").strong()),
-            )
-            .clicked()
-        {
-            next = true;
-        }
-        if next {
-            self.setup.error = None;
-            self.setup.step = SetupStep::Password;
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
-    }
-
     fn setup_password_step(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Step 2 ? Master password and key file").strong());
+        ui.label(RichText::new("Step 1 - Master password and key file").strong());
         let mut password_changed = false;
         let mut confirm_changed = false;
         ui.horizontal(|ui| {
@@ -556,6 +445,14 @@ impl CryptoSneakerApp {
         if let Some(path) = chosen_keyfile {
             self.setup_create_keyfile(path);
         }
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.setup.totp_enabled,
+            "Require TOTP two-factor authentication (recommended)",
+        );
+        ui.label(
+            "If disabled, unlocking needs only the password and optional key file. The recovery code is still generated, and TOTP can be enabled later.",
+        );
         if let Some(message) = &self.setup.message {
             ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
         }
@@ -563,26 +460,9 @@ impl CryptoSneakerApp {
             ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
         }
         ui.add_space(8.0);
-        let mut back = false;
         let mut next = false;
-        ui.horizontal(|ui| {
-            if ui.button("? Back").clicked() {
-                back = true;
-            }
-            if ui
-                .add_enabled(
-                    self.setup.seed.is_some(),
-                    egui::Button::new(RichText::new("Next ?").strong()),
-                )
-                .clicked()
-            {
-                next = true;
-            }
-        });
-        if back {
-            self.setup.error = None;
-            self.setup.message = None;
-            self.setup.step = SetupStep::Entropy;
+        if ui.button(RichText::new("Next ->").strong()).clicked() {
+            next = true;
         }
         if next {
             self.setup_generate();
@@ -590,7 +470,19 @@ impl CryptoSneakerApp {
     }
 
     fn setup_totp_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Step 3 ? Authenticator and recovery code").strong());
+        let totp_enabled = self
+            .setup
+            .pending_setup
+            .as_ref()
+            .is_none_or(|pending| pending.provisioning().is_some());
+        ui.label(
+            RichText::new(if totp_enabled {
+                "Step 2 - Authenticator and recovery code"
+            } else {
+                "Step 2 - Recovery code"
+            })
+            .strong(),
+        );
         if self.security.screenshot_alert().is_some() {
             let mut show_again = false;
             egui::Frame::new()
@@ -598,7 +490,7 @@ impl CryptoSneakerApp {
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
-                    ui.heading("?? Secrets hidden");
+                    ui.heading("Secrets hidden");
                     ui.label("A screenshot attempt was detected. The QR code, manual secret and recovery code are hidden, and the clipboard was cleared.");
                     if ui.button(RichText::new("Show again").strong()).clicked() {
                         show_again = true;
@@ -616,14 +508,19 @@ impl CryptoSneakerApp {
         {
             let setup = &mut self.setup;
             if let Some(pending) = setup.pending_setup.as_ref() {
-                ui.label("Scan this QR code with Google Authenticator or another TOTP app.");
-                ui.add_space(6.0);
-                let provisioning = pending.provisioning();
-                draw_qr(ui, provisioning.qr(), 260.0, "qr_setup");
-                ui.add_space(4.0);
-                ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
-                ui.label(format!("otpauth URI: {}", provisioning.otpauth_uri()));
-                ui.add_space(8.0);
+                if let Some(provisioning) = pending.provisioning() {
+                    ui.label("Scan this QR code with Google Authenticator or another TOTP app.");
+                    ui.add_space(6.0);
+                    draw_qr(ui, provisioning.qr(), 260.0, "qr_setup");
+                    ui.add_space(4.0);
+                    ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
+                    ui.label(format!("otpauth URI: {}", provisioning.otpauth_uri()));
+                    ui.add_space(8.0);
+                } else {
+                    ui.label(RichText::new("TOTP two-factor authentication is disabled").strong());
+                    ui.label("Unlocking will require only your master password (and key file, if configured). You can enable TOTP later while the vault is unlocked.");
+                    ui.add_space(8.0);
+                }
 
                 let recovery = pending.recovery_code().grouped();
                 let revealed = setup
@@ -655,7 +552,7 @@ impl CryptoSneakerApp {
                             if ui.button("Copy").clicked() {
                                 recovery_action = Some(RecoveryAction::Copy);
                             }
-                            if ui.button("Save as TXT?").clicked() {
+                            if ui.button("Save as TXT...").clicked() {
                                 recovery_action = Some(RecoveryAction::Save);
                             }
                         });
@@ -671,21 +568,27 @@ impl CryptoSneakerApp {
                         }
                     });
                 ui.add_space(8.0);
-                ui.label("Confirm the first 6-digit code from your authenticator:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut setup.totp_code)
-                        .hint_text("000000")
-                        .desired_width(180.0),
-                );
+
+                let totp_enabled = pending.provisioning().is_some();
+                if totp_enabled {
+                    ui.label("Confirm the first 6-digit code from your authenticator:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut setup.totp_code)
+                            .hint_text("000000")
+                            .desired_width(180.0),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("? Back").clicked() {
+                    if ui.button("<- Back").clicked() {
                         back = true;
                     }
-                    if ui
-                        .button(RichText::new("Confirm code and save vault").strong())
-                        .clicked()
-                    {
+                    let button_text = if totp_enabled {
+                        "Confirm code and save vault"
+                    } else {
+                        "Save vault"
+                    };
+                    if ui.button(RichText::new(button_text).strong()).clicked() {
                         confirm = true;
                     }
                 });
@@ -765,6 +668,7 @@ impl CryptoSneakerApp {
                 return;
             }
 
+            let retry_after = self.lock_retry_after_seconds();
             ui.heading("CryptoSneaker — Vault locked");
             ui.label(format!("Vault folder: {}", self.vault_dir.display()));
             if let Some(reason) = &self.lock_reason {
@@ -793,6 +697,7 @@ impl CryptoSneakerApp {
                 return;
             };
             let keyfile_enabled = config.keyfile_enabled();
+            let totp_enabled = config.totp_enabled();
 
             ui.label("Master password");
             let mut password_changed = false;
@@ -811,7 +716,7 @@ impl CryptoSneakerApp {
             if has_outer_whitespace(&self.lock.password) {
                 ui.label(
                     RichText::new(
-                        "The password starts or ends with whitespace. It will be tried both as typed and trimmed.",
+                        "The password starts or ends with whitespace. Whitespace is not stripped and the password is tried exactly as typed.",
                     )
                     .color(Color32::from_rgb(251, 191, 36)),
                 );
@@ -855,18 +760,37 @@ impl CryptoSneakerApp {
             }
 
             ui.add_space(6.0);
-            ui.label("Authenticator code (6 digits)");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.lock.totp_code)
-                    .hint_text("000000")
-                    .desired_width(180.0),
-            );
+            if totp_enabled {
+                ui.label("Authenticator code (6 digits)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.lock.totp_code)
+                        .hint_text("000000")
+                        .desired_width(180.0),
+                );
+            } else {
+                ui.label("TOTP two-factor authentication is disabled for this vault.");
+            }
+            if retry_after > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "Too many failed attempts. Try again in {retry_after} seconds."
+                    ))
+                    .color(Color32::from_rgb(251, 191, 36))
+                    .strong(),
+                );
+            }
             ui.add_space(10.0);
 
             let mut unlock = false;
             let mut open_recovery = false;
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Unlock").strong()).clicked() {
+                if ui
+                    .add_enabled(
+                        retry_after == 0,
+                        egui::Button::new(RichText::new("Unlock").strong()),
+                    )
+                    .clicked()
+                {
                     unlock = true;
                 }
                 if ui.button("Use recovery code instead").clicked() {
@@ -888,8 +812,9 @@ impl CryptoSneakerApp {
     }
 
     fn recovery_panel(&mut self, ui: &mut egui::Ui) {
+        let retry_after = self.lock_retry_after_seconds();
         ui.label(RichText::new("Recover access with your 24-character recovery code").strong());
-        ui.label("Recovery sets a new password, enrolls a new authenticator and issues a new recovery code. Existing files remain readable.");
+        ui.label("Recovery sets a new password, optionally enrolls a new authenticator and issues a new recovery code. Existing files remain readable.");
         ui.add_space(8.0);
         ui.label("Recovery code");
         ui.add(
@@ -930,12 +855,34 @@ impl CryptoSneakerApp {
             );
         }
         draw_keyboard_warnings(ui);
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.lock.reset_totp_enabled,
+            "Require TOTP two-factor authentication for the reset vault",
+        );
+        if retry_after > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Too many failed attempts. Try again in {retry_after} seconds."
+                ))
+                .color(Color32::from_rgb(251, 191, 36))
+                .strong(),
+            );
+        }
         ui.add_space(8.0);
         let mut start = false;
         let mut back = false;
         ui.horizontal(|ui| {
+            let continue_label = if self.lock.reset_totp_enabled {
+                "Continue to new authenticator"
+            } else {
+                "Continue to new recovery code"
+            };
             if ui
-                .button(RichText::new("Continue to new authenticator").strong())
+                .add_enabled(
+                    retry_after == 0,
+                    egui::Button::new(RichText::new(continue_label).strong()),
+                )
                 .clicked()
             {
                 start = true;
@@ -960,7 +907,16 @@ impl CryptoSneakerApp {
     }
 
     fn reset_totp_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Recovery ? enroll a new authenticator");
+        let totp_enabled = self
+            .lock
+            .pending_reset
+            .as_ref()
+            .is_none_or(|setup| setup.provisioning().is_some());
+        ui.heading(if totp_enabled {
+            "Recovery - enroll a new authenticator"
+        } else {
+            "Recovery - save the new recovery code"
+        });
         if self.security.screenshot_alert().is_some() {
             let mut show_again = false;
             egui::Frame::new()
@@ -968,7 +924,7 @@ impl CryptoSneakerApp {
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
-                    ui.heading("?? Secrets hidden");
+                    ui.heading("Secrets hidden");
                     ui.label("A screenshot attempt was detected. The new QR code, manual secret and recovery code are hidden.");
                     if ui.button(RichText::new("Show again").strong()).clicked() {
                         show_again = true;
@@ -979,7 +935,11 @@ impl CryptoSneakerApp {
             }
             return;
         }
-        ui.label("Scan this new QR code, save the new recovery code, then confirm the first 6-digit code.");
+        ui.label(if totp_enabled {
+            "Scan this new QR code, save the new recovery code, then confirm the first 6-digit code."
+        } else {
+            "TOTP is disabled for the reset vault. Save the new recovery code, then confirm."
+        });
         ui.add_space(8.0);
 
         let mut recovery_action: Option<RecoveryAction> = None;
@@ -988,11 +948,19 @@ impl CryptoSneakerApp {
         {
             let lock = &mut self.lock;
             if let Some(setup) = lock.pending_reset.as_ref() {
-                let provisioning = setup.provisioning();
-                draw_qr(ui, provisioning.qr(), 260.0, "qr_reset");
-                ui.add_space(6.0);
-                ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
-                ui.add_space(6.0);
+                let totp_enabled = setup.provisioning().is_some();
+                if let Some(provisioning) = setup.provisioning() {
+                    draw_qr(ui, provisioning.qr(), 260.0, "qr_reset");
+                    ui.add_space(6.0);
+                    ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
+                    ui.add_space(6.0);
+                } else {
+                    ui.label(
+                        RichText::new("TOTP two-factor authentication will be disabled.").strong(),
+                    );
+                    ui.label("The new password and recovery code will work without an authenticator code.");
+                    ui.add_space(6.0);
+                }
 
                 let recovery = setup.recovery_code().grouped();
                 let revealed = lock
@@ -1021,7 +989,7 @@ impl CryptoSneakerApp {
                             if ui.button("Copy").clicked() {
                                 recovery_action = Some(RecoveryAction::Copy);
                             }
-                            if ui.button("Save as TXT?").clicked() {
+                            if ui.button("Save as TXT...").clicked() {
                                 recovery_action = Some(RecoveryAction::Save);
                             }
                         });
@@ -1037,17 +1005,21 @@ impl CryptoSneakerApp {
                         }
                     });
                 ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut lock.reset_totp_code)
-                        .hint_text("6-digit code from the new authenticator")
-                        .desired_width(320.0),
-                );
-                ui.add_space(6.0);
+                if totp_enabled {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut lock.reset_totp_code)
+                            .hint_text("6-digit code from the new authenticator")
+                            .desired_width(320.0),
+                    );
+                    ui.add_space(6.0);
+                }
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Confirm and save").strong())
-                        .clicked()
-                    {
+                    let button_label = if totp_enabled {
+                        "Confirm and save"
+                    } else {
+                        "Save vault settings"
+                    };
+                    if ui.button(RichText::new(button_label).strong()).clicked() {
                         confirm = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1126,54 +1098,118 @@ impl CryptoSneakerApp {
     fn explorer_panel(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<ExplorerAction> = None;
 
-        ui.horizontal(|ui| {
-            ui.heading("Vault Explorer");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mount_label = match &self.mount {
-                    Some(mounted) => format!("Unmount {}", mounted.info().drive_path),
-                    None => "Mount Drive (Z:\\)".to_owned(),
-                };
-                if ui.button(RichText::new(mount_label).strong()).clicked() {
-                    action = Some(ExplorerAction::ToggleMount);
-                }
-            });
-        });
+        ui.heading("Vault Explorer");
         ui.label(format!(
             "Vault folder: {}. Only valid .vault files are shown.",
             self.vault_dir.display()
         ));
 
-        if let Some(mounted) = &self.mount {
-            let info = mounted.info();
-            let engine = match info.engine {
-                MountEngine::WebDav => "WebDAV (loopback)",
-                MountEngine::WinFsp => "WinFsp (native)",
-            };
-            egui::Frame::new()
-                .fill(Color32::from_rgb(30, 58, 138))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(format!("Work Session active: {} — {engine}", info.drive_path)).strong());
-                    if let Some(endpoint) = &info.endpoint {
-                        ui.label(format!("Endpoint: {endpoint}"));
-                    }
-                    if info.winfsp_detected {
-                        ui.label("WinFsp was detected, but the native engine is not implemented yet; WebDAV is used.");
-                    }
-                    ui.label("Remember: external editors on this drive are NOT hidden from screenshots or screen recording.");
-                });
+        let totp_enabled = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.totp_enabled());
+        let mut totp_action: Option<TotpAction> = None;
+        let mut show_again = false;
+        if totp_enabled {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TOTP two-factor authentication: ON").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.totp_settings.code)
+                        .hint_text("current 6-digit code")
+                        .desired_width(130.0),
+                );
+                if ui.button("Disable TOTP").clicked() {
+                    totp_action = Some(TotpAction::Disable);
+                }
+            });
+        } else if self.totp_settings.enrollment.is_some() {
+            if self.security.screenshot_alert().is_some() {
+                ui.label(
+                    RichText::new(
+                        "TOTP enrollment secrets are hidden because of a screenshot alarm.",
+                    )
+                    .color(Color32::from_rgb(252, 165, 165)),
+                );
+                if ui.button("Show again").clicked() {
+                    show_again = true;
+                }
+            } else {
+                let state = &mut self.totp_settings;
+                if let Some(enrollment) = state.enrollment.as_ref() {
+                    let provisioning = enrollment.provisioning();
+                    ui.label(
+                        RichText::new(
+                            "TOTP two-factor authentication: OFF - enroll a new authenticator",
+                        )
+                        .strong(),
+                    );
+                    draw_qr(ui, provisioning.qr(), 200.0, "qr_totp_toggle");
+                    ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
+                    ui.label(format!("otpauth URI: {}", provisioning.otpauth_uri()));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.confirm_code)
+                                .hint_text("6-digit code")
+                                .desired_width(130.0),
+                        );
+                        if ui
+                            .button(RichText::new("Confirm and enable").strong())
+                            .clicked()
+                        {
+                            totp_action = Some(TotpAction::ConfirmEnable);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            totp_action = Some(TotpAction::CancelEnable);
+                        }
+                    });
+                }
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TOTP two-factor authentication: OFF").strong());
+                if ui.button("Enable TOTP").clicked() {
+                    totp_action = Some(TotpAction::BeginEnable);
+                }
+            });
         }
+        if let Some(error) = &self.totp_settings.error {
+            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+        }
+        if show_again {
+            self.show_again();
+        }
+        if let Some(action) = totp_action {
+            match action {
+                TotpAction::Disable => self.disable_totp(),
+                TotpAction::BeginEnable => self.begin_enable_totp(),
+                TotpAction::ConfirmEnable => self.confirm_enable_totp(),
+                TotpAction::CancelEnable => self.cancel_enable_totp(),
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.compress_imports,
+                "Compress new files when it saves space",
+            );
+            ui.label("TTL for new imports (days, empty = never):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.import_ttl_days)
+                    .hint_text("never")
+                    .desired_width(70.0),
+            );
+        });
         if let Some(status) = &self.status_message {
             ui.label(RichText::new(status).color(Color32::from_rgb(147, 197, 253)));
         }
-        ui.label("Drag and drop files anywhere on this window to encrypt them into the vault.");
+        ui.label("Drag and drop files or folders anywhere on this window to encrypt them into the vault.");
         ui.separator();
 
         if self.entries.is_empty() {
             ui.add_space(20.0);
             ui.label("No valid .vault files in this folder yet.");
-            ui.label("Drop a file here to encrypt it.");
+            ui.label("Drop a file or folder here to encrypt it.");
         } else {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -1206,7 +1242,15 @@ impl CryptoSneakerApp {
                 .corner_radius(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
-                    ui.label("Delete this file permanently? CryptoSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
+                    let is_directory = self
+                        .entries
+                        .iter()
+                        .any(|entry| entry.disk_path == pending && entry.metadata.is_directory);
+                    if is_directory {
+                        ui.label("Delete this directory and all files inside it permanently? CryptoSneaker overwrites each container with zeros before unlinking (best effort on SSDs).");
+                    } else {
+                        ui.label("Delete this file permanently? CryptoSneaker overwrites it with zeros before unlinking (best effort on SSDs).");
+                    }
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new("Overwrite and delete").strong()).clicked() {
                             action = Some(ExplorerAction::ConfirmDelete(pending.clone()));
@@ -1230,10 +1274,6 @@ impl CryptoSneakerApp {
                 ExplorerAction::ConfirmDelete(path) => self.delete_entry(&path),
                 ExplorerAction::CancelDelete => self.pending_delete = None,
                 ExplorerAction::Select(index) => self.selected_entry = Some(index),
-                ExplorerAction::ToggleMount => {
-                    self.toggle_mount();
-                    self.selected_entry = None;
-                }
             }
         }
     }
@@ -1275,6 +1315,13 @@ fn write_recovery_file(path: &Path, code: &str) -> std::io::Result<()> {
     fs::write(path, contents)
 }
 
+enum TotpAction {
+    Disable,
+    BeginEnable,
+    ConfirmEnable,
+    CancelEnable,
+}
+
 enum ExplorerAction {
     Open(usize),
     Export(usize),
@@ -1282,7 +1329,6 @@ enum ExplorerAction {
     ConfirmDelete(PathBuf),
     CancelDelete,
     Select(usize),
-    ToggleMount,
 }
 
 fn entry_row(
@@ -1291,26 +1337,41 @@ fn entry_row(
     entry: &VaultEntry,
     action: &mut Option<ExplorerAction>,
 ) {
-    let selected = ui
-        .selectable_label(false, &entry.metadata.original_name)
-        .on_hover_text(&entry.metadata.original_name);
+    let display = if entry.metadata.is_directory {
+        format!("{}/", entry.metadata.relative_path_str())
+    } else {
+        entry.metadata.relative_path_str().to_owned()
+    };
+    let selected = ui.selectable_label(false, &display).on_hover_text(&display);
     if selected.clicked() {
         *action = Some(ExplorerAction::Select(index));
     }
     ui.label(format_size(entry.metadata.original_size));
     ui.label(&entry.metadata.mime_type);
     ui.label(format_timestamp(entry.metadata.created_at));
-    if ui.button("Open").clicked() {
-        *action = Some(ExplorerAction::Open(index));
+    if entry.metadata.is_directory {
+        ui.label(RichText::new("directory").weak());
+        ui.horizontal(|ui| {
+            if ui.button("Export").clicked() {
+                *action = Some(ExplorerAction::Export(index));
+            }
+            if ui.button("Delete").clicked() {
+                *action = Some(ExplorerAction::RequestDelete(index));
+            }
+        });
+    } else {
+        if ui.button("Open").clicked() {
+            *action = Some(ExplorerAction::Open(index));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Export").clicked() {
+                *action = Some(ExplorerAction::Export(index));
+            }
+            if ui.button("Delete").clicked() {
+                *action = Some(ExplorerAction::RequestDelete(index));
+            }
+        });
     }
-    ui.horizontal(|ui| {
-        if ui.button("Export").clicked() {
-            *action = Some(ExplorerAction::Export(index));
-        }
-        if ui.button("Delete").clicked() {
-            *action = Some(ExplorerAction::RequestDelete(index));
-        }
-    });
 }
 
 fn draw_qr(ui: &mut egui::Ui, qr: &crate::auth::QrMatrix, size: f32, id: &str) {

@@ -33,16 +33,7 @@ zstd = { version = "0.14.5", default-features = false, features = ["rust-backend
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "gen_secret", "otpauth", "zeroize"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 
-# --- Work Session mount (stage 4) -------------------------------------------
-libloading = "0.9.1"
-dav-server = { version = "0.12.1", default-features = false, features = ["proppatch"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "sync", "time"] }
-hyper = { version = "1.13.1", features = ["http1", "server"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
-bytes = "1.12.2"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-
-# --- Desktop UI and viewers (stage 4) --------------------------------------
+# --- Desktop UI and viewers -------------------------------------------------
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
 raw-window-handle = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -55,7 +46,6 @@ sysinfo = { version = "0.40.5", default-features = false, features = ["system"] 
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
-    "Win32_NetworkManagement_WNet",
     "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
     "Win32_System_Memory",

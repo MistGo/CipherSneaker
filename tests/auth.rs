@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cryptosneaker::auth::{
-    current_unix_time, AuthError, EntropyCollector, Keyfile, QrMatrix, RecoveryCode,
-    TotpProvisioning, VaultConfig, VaultSetup, CONFIG_VERSION, ENTROPY_EVENTS_REQUIRED,
-    KEYFILE_LEN, MIN_PASSWORD_LEN, RECOVERY_CODE_CHARS, TOTP_ACCOUNT, TOTP_ISSUER,
+    attempt_delay_secs, current_unix_time, AttemptState, AuthError, Keyfile, QrMatrix,
+    RecoveryCode, TotpProvisioning, VaultConfig, VaultSetup, CONFIG_VERSION, FREE_FAILED_ATTEMPTS,
+    KEYFILE_LEN, MAX_ATTEMPT_DELAY_SECS, MIN_PASSWORD_LEN, RECOVERY_CODE_CHARS, TOTP_ACCOUNT,
+    TOTP_ISSUER, VAULT_STATE_FILE,
 };
-use cryptosneaker::crypto::{KdfParams, SecretKey};
+use cryptosneaker::crypto::KdfParams;
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -48,42 +49,6 @@ const TIME: u64 = 1_700_000_100;
 
 fn cheap_params() -> KdfParams {
     KdfParams::new(1024, 1, 1).expect("valid cheap test parameters")
-}
-
-fn add_diverse_events(collector: &mut EntropyCollector, offset: u64) {
-    let mut index = 0usize;
-    let mut timestamp = 1_700_000_000_000_000_000u128 + u128::from(offset) * 1_000_000_000;
-    let mut state: u32 = 0x1234_5678 ^ (offset as u32);
-    while !collector.is_ready() || index < 32 {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        // Zigzag inside each of the 12 zones, cycling through zones.
-        let cell = (index / 5) % 12;
-        let column = cell % 4;
-        let row = cell / 4;
-        let step = index % 5;
-        let fx = if step.is_multiple_of(2) { 0.2 } else { 0.8 };
-        let fy = if step == 1 || step == 3 { 0.8 } else { 0.2 };
-        let jitter_x = ((state >> 8) & 0x3f) as f32 / 65_536.0;
-        let jitter_y = ((state >> 16) & 0x3f) as f32 / 65_536.0;
-        let x = ((column as f32 + fx) / 4.0 + jitter_x).clamp(0.001, 0.999);
-        let y = ((row as f32 + fy) / 3.0 + jitter_y).clamp(0.001, 0.999);
-        timestamp += 1_000_000 + u128::from(state & 0xff) * 1_000;
-        collector.add_event(x, y, timestamp);
-        index += 1;
-        if index > 10_000 {
-            break;
-        }
-    }
-}
-
-fn entropy_seed_with(offset: u64) -> SecretKey {
-    let mut collector = EntropyCollector::new();
-    add_diverse_events(&mut collector, offset);
-    collector.derive_seed().expect("derive entropy seed")
-}
-
-fn entropy_seed() -> SecretKey {
-    entropy_seed_with(0)
 }
 
 fn totp_for_secret(secret_base32: &str) -> Totp {
@@ -129,9 +94,12 @@ struct Fixture {
 }
 
 fn create_fixture(directory: &TestDir, password: &[u8], keyfile: Option<&Keyfile>) -> Fixture {
-    let seed = entropy_seed();
-    let mut setup = VaultSetup::new(password, cheap_params(), keyfile, &seed).unwrap();
-    let totp_secret = setup.provisioning().secret_base32().to_owned();
+    let mut setup = VaultSetup::new(password, cheap_params(), keyfile).unwrap();
+    let totp_secret = setup
+        .provisioning()
+        .expect("TOTP enabled")
+        .secret_base32()
+        .to_owned();
     let recovery_code = setup.recovery_code().grouped();
     let totp = totp_for_secret(&totp_secret);
     let first_code = code_at(&totp, TIME);
@@ -162,78 +130,11 @@ fn assert_no_temp_files(directory: &Path) {
 }
 
 #[test]
-fn entropy_collector_requires_events_coverage_direction_and_os_randomness() {
-    let collector = EntropyCollector::new();
-    assert_eq!(collector.events(), 0);
-    assert_eq!(collector.required_events(), 512);
-    assert_eq!(collector.required_zones(), 11);
-    assert_eq!(collector.required_direction_changes(), 36);
-    assert_eq!(collector.progress(), 0.0);
-    assert_eq!(collector.progress_percent(), 0);
-    assert!(!collector.is_ready());
-
-    // Enough events, but all in one place: coverage stalls the progress and
-    // the seed is refused for lack of diversity.
-    let mut one_spot = EntropyCollector::new();
-    for index in 0..900usize {
-        let x = 0.20 + ((index % 2) as f32) * 0.02;
-        let y = 0.20 + ((index % 3) as f32) * 0.02;
-        one_spot.add_event(x, y, index as u128 * 1_000_000);
-    }
-    assert!(one_spot.events() >= ENTROPY_EVENTS_REQUIRED);
-    assert_eq!(one_spot.zones_visited(), 1);
-    assert!(!one_spot.is_ready());
-    assert!(one_spot.progress() < 0.8);
-    assert!(matches!(
-        one_spot.derive_seed(),
-        Err(AuthError::EntropyNotDiverse)
-    ));
-
-    // Too few events, even with diverse movement.
-    let mut few = EntropyCollector::new();
-    for index in 0..100usize {
-        let x = (index % 8) as f32 / 7.0;
-        let y = (index % 3) as f32 / 2.0;
-        few.add_event(x, y, index as u128 * 1_000_000);
-    }
-    assert_eq!(few.events(), 100);
-    assert!(few.progress_percent() < 100);
-    assert!(matches!(
-        few.derive_seed(),
-        Err(AuthError::NotEnoughEntropy {
-            collected: 100,
-            required: 512
-        })
-    ));
-
-    let mut first = EntropyCollector::default();
-    let mut second = EntropyCollector::new();
-    add_diverse_events(&mut first, 0);
-    add_diverse_events(&mut second, 0);
-    assert!(first.events() >= ENTROPY_EVENTS_REQUIRED);
-    assert!(first.zones_visited() >= first.required_zones());
-    assert!(first.direction_changes() >= first.required_direction_changes());
-    assert!(first.is_ready());
-    assert_eq!(first.progress(), 1.0);
-    assert_eq!(first.progress_percent(), 100);
-
-    let first_seed = first.derive_seed().unwrap();
-    let second_seed = second.derive_seed().unwrap();
-    assert_eq!(first_seed.expose_secret().len(), 32);
-    assert_ne!(
-        first_seed.expose_secret(),
-        second_seed.expose_secret(),
-        "the OS CSPRNG salt must make identical event streams produce different seeds"
-    );
-}
-
-#[test]
 fn setup_totp_qr_recovery_and_unlock_flow() {
     let directory = TestDir::new("full-flow");
-    let seed = entropy_seed();
-    let setup = VaultSetup::new(PASSWORD, cheap_params(), None, &seed).unwrap();
+    let setup = VaultSetup::new(PASSWORD, cheap_params(), None).unwrap();
 
-    let provisioning = setup.provisioning();
+    let provisioning = setup.provisioning().expect("TOTP enabled");
     let secret_base32 = provisioning.secret_base32().to_owned();
     let uri = provisioning.otpauth_uri().to_owned();
     let recovery_code = setup.recovery_code().grouped();
@@ -291,8 +192,12 @@ fn setup_totp_qr_recovery_and_unlock_flow() {
     assert!(!config_path.exists());
 
     // Fresh setup for the actual save.
-    let mut setup = VaultSetup::new(PASSWORD, cheap_params(), None, &seed).unwrap();
-    let secret_base32 = setup.provisioning().secret_base32().to_owned();
+    let mut setup = VaultSetup::new(PASSWORD, cheap_params(), None).unwrap();
+    let secret_base32 = setup
+        .provisioning()
+        .expect("TOTP enabled")
+        .secret_base32()
+        .to_owned();
     let recovery_code = setup.recovery_code().grouped();
     let totp = totp_for_secret(&secret_base32);
 
@@ -325,7 +230,7 @@ fn setup_totp_qr_recovery_and_unlock_flow() {
     assert!(!serialized.contains("correct horse battery staple"));
     assert!(serialized.contains("\"version\":1"));
 
-    let config = VaultConfig::load(&config_path).unwrap();
+    let mut config = VaultConfig::load(&config_path).unwrap();
     assert_eq!(config.version(), CONFIG_VERSION);
     assert_eq!(config.kdf_params().unwrap(), cheap_params());
     assert!(!config.keyfile_enabled());
@@ -436,7 +341,7 @@ fn keyfile_storage_and_required_unlock_factor() {
         Err(AuthError::InvalidKeyfile(_))
     ));
 
-    let fixture = create_fixture(&directory, PASSWORD, Some(&keyfile));
+    let mut fixture = create_fixture(&directory, PASSWORD, Some(&keyfile));
     assert!(fixture.config.keyfile_enabled());
     let code = code_at(&fixture.totp, TIME);
 
@@ -479,7 +384,7 @@ fn keyfile_storage_and_required_unlock_factor() {
 #[test]
 fn password_change_rewraps_master_key_and_keeps_recovery() {
     let directory = TestDir::new("change-password");
-    let fixture = create_fixture(&directory, PASSWORD, None);
+    let mut fixture = create_fixture(&directory, PASSWORD, None);
     let code = code_at(&fixture.totp, TIME);
     let original_master = fixture
         .config
@@ -510,7 +415,7 @@ fn password_change_rewraps_master_key_and_keeps_recovery() {
     changed.save(&fixture.path).unwrap();
     assert_no_temp_files(directory.path());
 
-    let reloaded = VaultConfig::load(&fixture.path).unwrap();
+    let mut reloaded = VaultConfig::load(&fixture.path).unwrap();
     assert!(matches!(
         reloaded.unlock_with_time(PASSWORD, None, &code, TIME),
         Err(AuthError::KeyfileRequired)
@@ -537,7 +442,7 @@ fn password_change_rewraps_master_key_and_keeps_recovery() {
     assert_eq!(recovered.expose_secret(), original_master.expose_secret());
 
     // Disabling the key file again works and keeps TOTP valid.
-    let disabled = reloaded
+    let mut disabled = reloaded
         .change_password(NEW_PASSWORD, Some(&new_keyfile), NEW_PASSWORD, None)
         .unwrap();
     assert!(!disabled.keyfile_enabled());
@@ -549,7 +454,7 @@ fn password_change_rewraps_master_key_and_keeps_recovery() {
 #[test]
 fn recovery_reset_rotates_password_totp_and_recovery_code() {
     let directory = TestDir::new("recovery-reset");
-    let fixture = create_fixture(&directory, PASSWORD, None);
+    let mut fixture = create_fixture(&directory, PASSWORD, None);
     let old_totp_code = code_at(&fixture.totp, TIME);
     let master_before = fixture
         .config
@@ -562,34 +467,50 @@ fn recovery_reset_rotates_password_totp_and_recovery_code() {
     // Wrong recovery code and weak new password.
     assert!(matches!(
         VaultSetup::reset_with_recovery(
-            &fixture.config,
+            &mut fixture.config,
             "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF",
             NEW_PASSWORD,
-            None
+            None,
+            true
         ),
         Err(AuthError::InvalidRecoveryCode)
     ));
     assert!(matches!(
-        VaultSetup::reset_with_recovery(&fixture.config, &fixture.recovery_code, b"short", None),
+        VaultSetup::reset_with_recovery(
+            &mut fixture.config,
+            &fixture.recovery_code,
+            b"short",
+            None,
+            true
+        ),
         Err(AuthError::WeakPassword)
     ));
 
     let mut reset = VaultSetup::reset_with_recovery(
-        &fixture.config,
+        &mut fixture.config,
         &fixture.recovery_code,
         NEW_PASSWORD,
         None,
+        true,
     )
     .unwrap();
 
-    let new_secret = reset.provisioning().secret_base32().to_owned();
+    let new_secret = reset
+        .provisioning()
+        .expect("TOTP enabled")
+        .secret_base32()
+        .to_owned();
     let new_recovery = reset.recovery_code().grouped();
     let new_totp = totp_for_secret(&new_secret);
     let reset_time = TIME + 300;
 
     assert_ne!(new_secret, fixture.totp_secret);
     assert_ne!(new_recovery, fixture.recovery_code);
-    assert!(reset.provisioning().otpauth_uri().contains(&new_secret));
+    assert!(reset
+        .provisioning()
+        .expect("TOTP enabled")
+        .otpauth_uri()
+        .contains(&new_secret));
 
     // Before confirmation, the old settings still work and the new settings
     // are not written.
@@ -612,7 +533,7 @@ fn recovery_reset_rotates_password_totp_and_recovery_code() {
     reset.save(&fixture.path).unwrap();
     assert_no_temp_files(directory.path());
 
-    let reloaded = VaultConfig::load(&fixture.path).unwrap();
+    let mut reloaded = VaultConfig::load(&fixture.path).unwrap();
 
     // Old password no longer unlocks.
     assert!(matches!(
@@ -716,6 +637,36 @@ fn corrupted_settings_are_rejected_or_fail_authentication() {
         Err(AuthError::CorruptConfig(_))
     ));
 
+    // Inconsistent TOTP flag and secret: disabled with a secret, enabled
+    // without a secret.
+    let mut value: serde_json::Value = serde_json::from_str(&original_text).unwrap();
+    value["totp_enabled"] = serde_json::json!(false);
+    write_json(&value);
+    assert!(matches!(
+        VaultConfig::load(&temp_config_path),
+        Err(AuthError::CorruptConfig(_))
+    ));
+    let mut value: serde_json::Value = serde_json::from_str(&original_text).unwrap();
+    value["totp"] = serde_json::Value::Null;
+    write_json(&value);
+    assert!(matches!(
+        VaultConfig::load(&temp_config_path),
+        Err(AuthError::CorruptConfig(_))
+    ));
+
+    // Legacy settings without the new optional fields load with TOTP enabled
+    // and a zero attempt counter, and still unlock.
+    let mut value: serde_json::Value = serde_json::from_str(&original_text).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("totp_enabled");
+    object.remove("failed_attempts");
+    object.remove("last_failed_at");
+    write_json(&value);
+    let mut legacy = VaultConfig::load(&temp_config_path).unwrap();
+    assert!(legacy.totp_enabled());
+    assert_eq!(legacy.failed_attempts(), 0);
+    assert!(legacy.unlock_with_time(PASSWORD, None, &code, TIME).is_ok());
+
     // Structurally valid config with a flipped ciphertext byte fails
     // authentication at unlock time.
     let mut value: serde_json::Value = serde_json::from_str(&original_text).unwrap();
@@ -732,7 +683,7 @@ fn corrupted_settings_are_rejected_or_fail_authentication() {
     tampered.replace_range(..1, &replacement.to_string());
     value["wrapped_master_key"]["ciphertext"] = serde_json::json!(tampered);
     write_json(&value);
-    let tampered_config = VaultConfig::load(&temp_config_path).unwrap();
+    let mut tampered_config = VaultConfig::load(&temp_config_path).unwrap();
     assert!(matches!(
         tampered_config.unlock_with_time(PASSWORD, None, &code, TIME),
         Err(AuthError::InvalidPasswordOrKeyfile)
@@ -764,28 +715,377 @@ fn corrupted_settings_are_rejected_or_fail_authentication() {
 
 #[test]
 fn setup_validates_password_strength_and_public_helpers() {
-    let seed = entropy_seed();
     assert!(matches!(
-        VaultSetup::new(&[b'a'; MIN_PASSWORD_LEN - 1], cheap_params(), None, &seed),
+        VaultSetup::new(&[b'a'; MIN_PASSWORD_LEN - 1], cheap_params(), None),
         Err(AuthError::WeakPassword)
     ));
     // Password length is counted in characters for valid UTF-8, not bytes.
     assert!(matches!(
-        VaultSetup::new("одиннадцать".as_bytes(), cheap_params(), None, &seed),
+        VaultSetup::new("одиннадцать".as_bytes(), cheap_params(), None),
         Err(AuthError::WeakPassword)
     ));
     let cyrillic_password = "двенадцать12";
     assert_eq!(cyrillic_password.chars().count(), MIN_PASSWORD_LEN);
-    assert!(VaultSetup::new(cyrillic_password.as_bytes(), cheap_params(), None, &seed).is_ok());
+    assert!(VaultSetup::new(cyrillic_password.as_bytes(), cheap_params(), None).is_ok());
 
     let now = current_unix_time().unwrap();
     assert!(now > 1_600_000_000);
 
     // Basic public constructor sanity for the provisioning helper types.
-    let setup = VaultSetup::new(&[b'a'; MIN_PASSWORD_LEN], cheap_params(), None, &seed).unwrap();
-    let provisioning: &TotpProvisioning = setup.provisioning();
+    let setup = VaultSetup::new(&[b'a'; MIN_PASSWORD_LEN], cheap_params(), None).unwrap();
+    let provisioning: &TotpProvisioning = setup.provisioning().expect("TOTP enabled");
     assert!(provisioning
         .otpauth_uri()
         .contains(provisioning.secret_base32()));
     assert!(provisioning.qr().width() > 21);
+}
+
+#[test]
+fn totp_can_be_disabled_in_setup_and_toggled_on_an_existing_vault() {
+    let directory = TestDir::new("optional-totp");
+
+    // New vault with TOTP disabled: no secret is generated, no TOTP
+    // confirmation is needed, and the settings save immediately.
+    let setup = VaultSetup::new_with_totp(PASSWORD, cheap_params(), None, false).unwrap();
+    assert!(setup.provisioning().is_none());
+    assert!(setup.is_confirmed());
+    let recovery_code = setup.recovery_code().grouped();
+    let path = VaultConfig::path_in_dir(directory.path());
+    setup.save(&path).unwrap();
+
+    let mut config = VaultConfig::load(&path).unwrap();
+    assert!(!config.totp_enabled());
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(json["totp_enabled"], serde_json::json!(false));
+    assert!(json["totp"].is_null());
+
+    let master_key = config
+        .unlock_with_time(PASSWORD, None, "", TIME)
+        .unwrap()
+        .into_master_key();
+    assert!(matches!(
+        config.unlock_with_time(b"wrong password!!", None, "", TIME),
+        Err(AuthError::InvalidPasswordOrKeyfile)
+    ));
+
+    // Recovery still works while TOTP is disabled, and it resets the attempt
+    // counter in memory.
+    let mut recovery_probe = config.clone();
+    let recovered = recovery_probe
+        .recover_master_key_with_time(&recovery_code, TIME)
+        .unwrap();
+    assert_eq!(recovered.expose_secret(), master_key.expose_secret());
+
+    // Enable TOTP on the existing vault: a fresh secret is generated and must
+    // be confirmed before anything is saved.
+    let enrollment = config.prepare_totp_enrollment(&master_key).unwrap();
+    let new_secret = enrollment.provisioning().secret_base32().to_owned();
+    let new_totp = totp_for_secret(&new_secret);
+    assert!(!format!("{enrollment:?}").contains(&new_secret));
+    assert!(matches!(
+        enrollment.confirm("abcdef", TIME),
+        Err(AuthError::InvalidTotpCode)
+    ));
+    assert!(matches!(
+        enrollment.confirm(&code_outside_window(&new_totp, TIME), TIME),
+        Err(AuthError::InvalidTotpCode)
+    ));
+    let enabled = enrollment.confirm(&code_at(&new_totp, TIME), TIME).unwrap();
+    assert!(enabled.totp_enabled());
+    assert!(matches!(
+        enabled.prepare_totp_enrollment(&master_key),
+        Err(AuthError::TotpAlreadyEnabled)
+    ));
+    enabled.save(&path).unwrap();
+
+    let mut config = VaultConfig::load(&path).unwrap();
+    assert!(config.totp_enabled());
+    assert!(matches!(
+        config.unlock_with_time(PASSWORD, None, "", TIME),
+        Err(AuthError::InvalidTotpCode)
+    ));
+    let new_code = code_at(&new_totp, TIME);
+    let unlocked = config
+        .unlock_with_time(PASSWORD, None, &new_code, TIME)
+        .unwrap();
+    assert_eq!(
+        unlocked.master_key().expose_secret(),
+        master_key.expose_secret()
+    );
+
+    // Disabling TOTP requires a current authenticator code.
+    assert!(matches!(
+        config.disable_totp(&master_key, &code_outside_window(&new_totp, TIME), TIME),
+        Err(AuthError::InvalidTotpCode)
+    ));
+    assert!(config.totp_enabled());
+    let disabled = config.disable_totp(&master_key, &new_code, TIME).unwrap();
+    assert!(!disabled.totp_enabled());
+    assert!(matches!(
+        disabled.disable_totp(&master_key, &new_code, TIME),
+        Err(AuthError::TotpDisabled)
+    ));
+    disabled.save(&path).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(json["totp_enabled"], serde_json::json!(false));
+    assert!(json["totp"].is_null());
+
+    let mut reloaded = VaultConfig::load(&path).unwrap();
+    assert!(reloaded.unlock_with_time(PASSWORD, None, "", TIME).is_ok());
+    // The recovery code is unchanged by disabling TOTP.
+    assert!(reloaded
+        .recover_master_key_with_time(&recovery_code, TIME)
+        .is_ok());
+
+    // Recovery reset can leave TOTP disabled: no QR/confirmation is required,
+    // the new password works without a code, and the recovery code rotates.
+    let reset = VaultSetup::reset_with_recovery_at(
+        &mut reloaded,
+        &recovery_code,
+        NEW_PASSWORD,
+        None,
+        false,
+        TIME,
+    )
+    .unwrap();
+    assert!(reset.provisioning().is_none());
+    assert!(reset.is_confirmed());
+    let new_recovery_code = reset.recovery_code().grouped();
+    assert_ne!(new_recovery_code, recovery_code);
+    reset.save(&path).unwrap();
+
+    let mut final_config = VaultConfig::load(&path).unwrap();
+    assert!(!final_config.totp_enabled());
+    assert!(final_config
+        .unlock_with_time(NEW_PASSWORD, None, "", TIME)
+        .is_ok());
+    assert!(matches!(
+        final_config.unlock_with_time(PASSWORD, None, "", TIME),
+        Err(AuthError::InvalidPasswordOrKeyfile)
+    ));
+    assert!(matches!(
+        final_config.recover_master_key_with_time(&recovery_code, TIME),
+        Err(AuthError::InvalidRecoveryCode)
+    ));
+    let recovered = final_config
+        .recover_master_key_with_time(&new_recovery_code, TIME)
+        .unwrap();
+    assert_eq!(recovered.expose_secret(), master_key.expose_secret());
+    assert_no_temp_files(directory.path());
+}
+
+#[test]
+fn failed_attempts_use_phone_style_delays_persist_and_share_recovery_counter() {
+    let directory = TestDir::new("throttle");
+    let mut fixture = create_fixture(&directory, PASSWORD, None);
+    let code = code_at(&fixture.totp, TIME);
+    let outside = code_outside_window(&fixture.totp, TIME);
+
+    assert_eq!(attempt_delay_secs(0), 0);
+    assert_eq!(attempt_delay_secs(FREE_FAILED_ATTEMPTS), 0);
+    assert_eq!(attempt_delay_secs(5), 30);
+    assert_eq!(attempt_delay_secs(6), 60);
+    assert_eq!(attempt_delay_secs(7), 120);
+    assert_eq!(attempt_delay_secs(8), 300);
+    assert_eq!(attempt_delay_secs(9), 900);
+    assert_eq!(attempt_delay_secs(10), 1_800);
+    assert_eq!(attempt_delay_secs(11), 3_600);
+    assert_eq!(attempt_delay_secs(u32::MAX), MAX_ATTEMPT_DELAY_SECS);
+
+    // First four failures are free and accumulate across password and TOTP.
+    for expected in 1..=4u32 {
+        assert!(matches!(
+            fixture
+                .config
+                .unlock_with_time(b"wrong password!!", None, &code, TIME),
+            Err(AuthError::InvalidPasswordOrKeyfile)
+        ));
+        assert_eq!(fixture.config.failed_attempts(), expected);
+        assert_eq!(fixture.config.retry_after_seconds(TIME), 0);
+    }
+
+    // Fifth failure (correct password, wrong TOTP) starts a 30-second delay.
+    assert!(matches!(
+        fixture
+            .config
+            .unlock_with_time(PASSWORD, None, &outside, TIME),
+        Err(AuthError::InvalidTotpCode)
+    ));
+    assert_eq!(fixture.config.failed_attempts(), 5);
+    assert_eq!(fixture.config.retry_after_seconds(TIME), 30);
+    fixture
+        .config
+        .save_attempts_to_dir(directory.path())
+        .unwrap();
+    let config_text = fs::read_to_string(&fixture.path).unwrap();
+    assert!(!config_text.contains("failed_attempts"));
+    assert!(!config_text.contains("last_failed_at"));
+    let state_path = directory.path().join(".vault-state.json");
+    let state_text = fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("\"failed_attempts\":5"));
+
+    // The delay survives a restart; while it is active even correct
+    // credentials are rejected before Argon2id runs.
+    let mut locked = VaultConfig::load(&fixture.path).unwrap();
+    locked.load_attempts_from_dir(directory.path()).unwrap();
+    assert_eq!(locked.failed_attempts(), 5);
+    assert_eq!(locked.retry_after_seconds(TIME), 30);
+    assert!(matches!(
+        locked.unlock_with_time(PASSWORD, None, &code, TIME),
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 30
+        })
+    ));
+    assert!(matches!(
+        locked.unlock_with_time(PASSWORD, None, &code, TIME + 29),
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 1
+        })
+    ));
+    // Blocked calls do not increment the counter. Rolling the clock back
+    // applies the full delay rather than a huge or zero duration.
+    assert_eq!(locked.failed_attempts(), 5);
+    assert_eq!(locked.retry_after_seconds(TIME - 10_000), 30);
+    assert_eq!(locked.retry_after_seconds(0), 30);
+
+    // After 30 seconds a wrong password becomes failure #6 with a 60 s delay.
+    assert!(matches!(
+        locked.unlock_with_time(b"wrong password!!", None, &code, TIME + 30),
+        Err(AuthError::InvalidPasswordOrKeyfile)
+    ));
+    assert_eq!(locked.failed_attempts(), 6);
+    assert_eq!(locked.retry_after_seconds(TIME + 30), 60);
+    assert!(matches!(
+        locked.unlock_with_time(PASSWORD, None, &code, TIME + 89),
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 1
+        })
+    ));
+
+    // Recovery shares the same lockout and is rejected without running.
+    assert!(matches!(
+        locked.recover_master_key_with_time(&fixture.recovery_code, TIME + 85),
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 5
+        })
+    ));
+
+    // Once the delay expires, a correct unlock resets the counter.
+    let code_at_90 = code_at(&fixture.totp, TIME + 90);
+    let unlocked = locked
+        .unlock_with_time(PASSWORD, None, &code_at_90, TIME + 90)
+        .unwrap();
+    assert_eq!(unlocked.master_key().expose_secret().len(), 32);
+    assert_eq!(locked.failed_attempts(), 0);
+    assert_eq!(locked.retry_after_seconds(TIME + 90), 0);
+    locked.save_attempts_to_dir(directory.path()).unwrap();
+    let state_text = fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("\"failed_attempts\":0"));
+
+    // Five wrong recovery codes trigger the same schedule, and a reset is
+    // blocked until the delay expires.
+    let mut fresh = VaultConfig::load(&fixture.path).unwrap();
+    fresh.load_attempts_from_dir(directory.path()).unwrap();
+    assert_eq!(fresh.failed_attempts(), 0);
+    for _ in 0..5 {
+        assert!(matches!(
+            fresh.recover_master_key_with_time("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF", TIME + 1_000),
+            Err(AuthError::InvalidRecoveryCode)
+        ));
+    }
+    assert_eq!(fresh.failed_attempts(), 5);
+    assert_eq!(fresh.retry_after_seconds(TIME + 1_000), 30);
+    assert!(matches!(
+        VaultSetup::reset_with_recovery_at(
+            &mut fresh,
+            &fixture.recovery_code,
+            NEW_PASSWORD,
+            None,
+            true,
+            TIME + 1_010
+        ),
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 20
+        })
+    ));
+    let reset = VaultSetup::reset_with_recovery_at(
+        &mut fresh,
+        &fixture.recovery_code,
+        NEW_PASSWORD,
+        None,
+        true,
+        TIME + 1_030,
+    )
+    .unwrap();
+    assert_eq!(fresh.failed_attempts(), 0);
+    assert_eq!(reset.config().failed_attempts(), 0);
+    assert!(reset.provisioning().is_some());
+}
+
+#[test]
+fn attempt_state_is_separate_best_effort_and_corruption_is_detected() {
+    let directory = TestDir::new("attempt-state");
+    let state_path = directory.path().join(VAULT_STATE_FILE);
+    assert_eq!(state_path.file_name().unwrap(), ".vault-state.json");
+
+    // Missing state file is a clean state.
+    let clean = AttemptState::load_from_dir(directory.path()).unwrap();
+    assert_eq!(clean, AttemptState::new());
+    assert_eq!(clean.failed_attempts(), 0);
+    assert_eq!(clean.retry_after_seconds(TIME), 0);
+
+    // A real config records five failures in memory, then saves only the
+    // runtime state to the separate state file.
+    let fixture = create_fixture(&directory, PASSWORD, None);
+    let mut config = fixture.config.clone();
+    let code = code_at(&fixture.totp, TIME);
+    for _ in 0..5 {
+        assert!(matches!(
+            config.unlock_with_time(b"wrong password!!", None, &code, TIME),
+            Err(AuthError::InvalidPasswordOrKeyfile)
+        ));
+    }
+    assert_eq!(config.failed_attempts(), 5);
+    config.save_attempts_to_dir(directory.path()).unwrap();
+    let loaded = AttemptState::load_from_dir(directory.path()).unwrap();
+    assert_eq!(loaded.failed_attempts(), 5);
+    assert_eq!(loaded.retry_after_seconds(TIME), 30);
+    assert_eq!(loaded.retry_after_seconds(TIME - 1_000), 30);
+    assert_eq!(loaded.retry_after_seconds(TIME + 10), 20);
+    assert_eq!(loaded.retry_after_seconds(TIME + 30), 0);
+    let state_text = fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("failed_attempts"));
+    assert!(state_text.contains("last_failed_at"));
+    let config_text = fs::read_to_string(&fixture.path).unwrap();
+    assert!(!config_text.contains("failed_attempts"));
+    assert!(!config_text.contains("last_failed_at"));
+
+    // A corrupt or oversized state file is reported, not silently trusted.
+    fs::write(&state_path, b"not json").unwrap();
+    assert!(matches!(
+        AttemptState::load_from_dir(directory.path()),
+        Err(AuthError::CorruptConfig(_))
+    ));
+    fs::write(&state_path, vec![b' '; 5000]).unwrap();
+    assert!(matches!(
+        AttemptState::load_from_dir(directory.path()),
+        Err(AuthError::CorruptConfig(_))
+    ));
+
+    // Loading a corrupt state into a config leaves the in-memory counter
+    // unchanged when the caller ignores the error (best-effort app behavior).
+    let mut fallback = config.clone();
+    assert!(fallback.load_attempts_from_dir(directory.path()).is_err());
+    assert_eq!(fallback.failed_attempts(), 5);
+    fallback.reset_attempts();
+    assert_eq!(fallback.failed_attempts(), 0);
+
+    // Missing file resets cleanly.
+    fs::remove_file(&state_path).unwrap();
+    assert_eq!(
+        AttemptState::load_from_dir(directory.path()).unwrap(),
+        AttemptState::new()
+    );
 }

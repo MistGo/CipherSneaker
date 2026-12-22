@@ -56,8 +56,11 @@ pub const MAX_KDF_PARALLELISM: u32 = 16;
 /// HKDF `info` label for the per-file encrypted-header key.
 pub const HKDF_INFO_FILE_HEADER_KEY: &[u8] = b"cryptosneaker/v1/file/header-key";
 
-/// HKDF `info` label for the per-file STREAM body key.
-pub const HKDF_INFO_FILE_BODY_KEY: &[u8] = b"cryptosneaker/v1/file/body-key";
+/// HKDF `info` label for the per-file block body key.
+pub const HKDF_INFO_FILE_BODY_KEY: &[u8] = b"cryptosneaker/v1/file/block-key";
+
+/// HKDF `info` label for the per-file footer key.
+pub const HKDF_INFO_FILE_FOOTER_KEY: &[u8] = b"cryptosneaker/v1/file/footer-key";
 
 /// Errors produced by cryptographic primitives.
 ///
@@ -288,6 +291,7 @@ impl fmt::Debug for MasterKey {
 pub struct FileKeys {
     header_key: SecretKey,
     body_key: SecretKey,
+    footer_key: SecretKey,
 }
 
 impl FileKeys {
@@ -297,10 +301,16 @@ impl FileKeys {
         &self.header_key
     }
 
-    /// Key used for STREAM-encrypting body chunks.
+    /// Key used to encrypt independent body blocks.
     #[must_use]
     pub fn body_key(&self) -> &SecretKey {
         &self.body_key
+    }
+
+    /// Key used to encrypt the block offset footer.
+    #[must_use]
+    pub fn footer_key(&self) -> &SecretKey {
+        &self.footer_key
     }
 }
 
@@ -373,11 +383,27 @@ pub fn derive_subkey(
     Ok(SecretKey(output))
 }
 
-/// Derives the independent header and body keys of one `.vault` file with
-/// HKDF-SHA256.
+/// Derives a per-file subkey whose HKDF `info` is bound to the cipher suite.
+fn derive_suite_key(
+    hkdf: &Hkdf<Sha256>,
+    label: &[u8],
+    suite_id: u16,
+) -> Result<SecretKey, CryptoError> {
+    let mut info = Vec::with_capacity(label.len() + 2);
+    info.extend_from_slice(label);
+    info.extend_from_slice(&suite_id.to_be_bytes());
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    hkdf.expand(&info, &mut key[..])
+        .map_err(|_| CryptoError::HkdfExpandFailed)?;
+    Ok(SecretKey(key))
+}
+
+/// Derives the independent header, block and footer keys of one `.vault` file
+/// with HKDF-SHA256.
 ///
-/// The per-file salt is the HKDF salt and distinct `info` labels provide
-/// domain separation between the header and body keys.
+/// The per-file salt is the HKDF salt. Distinct `info` labels separate the
+/// header, block and footer keys, and the cipher suite identifier is appended
+/// to every label so keys can never be reused across suites.
 ///
 /// # Errors
 ///
@@ -385,20 +411,13 @@ pub fn derive_subkey(
 pub fn derive_file_keys(
     master_key: &MasterKey,
     file_salt: &[u8; SALT_LEN],
+    suite_id: u16,
 ) -> Result<FileKeys, CryptoError> {
     let hkdf = Hkdf::<Sha256>::new(Some(file_salt.as_slice()), master_key.expose_secret());
-
-    let mut header_key = Zeroizing::new([0u8; KEY_LEN]);
-    hkdf.expand(HKDF_INFO_FILE_HEADER_KEY, &mut header_key[..])
-        .map_err(|_| CryptoError::HkdfExpandFailed)?;
-
-    let mut body_key = Zeroizing::new([0u8; KEY_LEN]);
-    hkdf.expand(HKDF_INFO_FILE_BODY_KEY, &mut body_key[..])
-        .map_err(|_| CryptoError::HkdfExpandFailed)?;
-
     Ok(FileKeys {
-        header_key: SecretKey(header_key),
-        body_key: SecretKey(body_key),
+        header_key: derive_suite_key(&hkdf, HKDF_INFO_FILE_HEADER_KEY, suite_id)?,
+        body_key: derive_suite_key(&hkdf, HKDF_INFO_FILE_BODY_KEY, suite_id)?,
+        footer_key: derive_suite_key(&hkdf, HKDF_INFO_FILE_FOOTER_KEY, suite_id)?,
     })
 }
 
