@@ -65,7 +65,7 @@ pub(crate) struct Report {
     inventory: Inventory,
 }
 
-fn inventory_key(key: &MasterKey) -> Result<MasterKey, MountError> {
+pub(crate) fn inventory_key(key: &MasterKey) -> Result<MasterKey, MountError> {
     Ok(MasterKey::from_secret(
         key.derive_subkey(None, b"CryptoSneaker/inventory/v1")?,
     ))

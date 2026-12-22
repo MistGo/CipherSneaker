@@ -713,7 +713,7 @@ fn copy_array<const N: usize>(slice: &[u8]) -> [u8; N] {
     array
 }
 
-fn validate_original_name(name: &str) -> Result<(), VaultError> {
+pub(crate) fn validate_original_name(name: &str) -> Result<(), VaultError> {
     if name.is_empty() {
         return Err(VaultError::InvalidOriginalName("name is empty"));
     }

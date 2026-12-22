@@ -63,11 +63,20 @@ impl eframe::App for CryptoSneakerApp {
             .show(ui, |ui| {
                 if let Some(job) = &self.job {
                     job.panel(ui);
+                } else if self.backups.open {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.backup_panel(ui));
                 } else if self.editor.is_some() {
                     self.editor_panel(ui);
                 } else if self.viewer.is_some() {
                     self.viewer_panel(ui);
                 } else {
+                    if self.mount.is_none()
+                        && !self.doctor.open
+                        && ui.button("Backup & Restore").clicked()
+                    {
+                        self.backups.open = true;
+                        return;
+                    }
                     match self.screen {
                         Screen::Setup => self.setup_panel(ui),
                         Screen::Lock => self.lock_panel(ui),
@@ -98,7 +107,7 @@ impl CryptoSneakerApp {
         let warning = self.capture_warning.clone();
         let monitor_error = self.monitor_error.clone();
         let integrity = self.integrity.clone();
-        let can_panic_lock = self.config.is_some();
+        let can_panic_lock = self.config.is_some() || self.backups.open;
 
         let dangerous: Vec<&str> = threats
             .iter()

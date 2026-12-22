@@ -383,6 +383,7 @@ pub struct CryptoSneakerApp {
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
     pub(crate) flush_pending: bool,
+    pub(crate) backups: backup::BackupUi,
     pub(crate) doctor: doctor_ui::Doctor,
     range_cache: RangeCache,
     pub(crate) job: Option<jobs::Job>,
@@ -466,6 +467,7 @@ impl CryptoSneakerApp {
             import_ttl_days: String::new(),
             lock_reason: None,
             flush_pending: false,
+            backups: Default::default(),
             doctor: Default::default(),
             range_cache: RangeCache::default(),
             job: None,
@@ -538,7 +540,7 @@ impl CryptoSneakerApp {
             self.refresh_entries();
         }
 
-        if self.master_key.is_some() && self.screen == Screen::Explorer {
+        if self.backups.open || (self.master_key.is_some() && self.screen == Screen::Explorer) {
             self.doctor.refresh_space(&self.vault_dir);
             if let Some(hwnd) = self.hwnd {
                 if win_security::is_window_minimized(hwnd) {
@@ -557,6 +559,7 @@ impl CryptoSneakerApp {
             if self.last_refresh.elapsed() >= Duration::from_secs(3)
                 && self.mount.is_none()
                 && self.job.is_none()
+                && !self.backups.open
                 && !self.doctor.open
             {
                 self.last_refresh = Instant::now();
@@ -1185,6 +1188,7 @@ impl CryptoSneakerApp {
             reason
         };
         self.range_cache.clear();
+        self.backups = Default::default();
         self.doctor = Default::default();
         self.scan_only = false;
         let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
@@ -1766,6 +1770,7 @@ impl CryptoSneakerApp {
         if self.screen != Screen::Explorer
             || self.master_key.is_none()
             || self.job.is_some()
+            || self.backups.open
             || self.doctor.open
             || self.mount.is_some()
         {
@@ -2028,6 +2033,7 @@ fn render_pdf_page(
     Ok(Some(color_image))
 }
 
+mod backup;
 mod doctor_ui;
 mod jobs;
 mod verified;

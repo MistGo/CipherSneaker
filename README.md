@@ -346,6 +346,35 @@ if another process is writing to it.
   sizes, and low-space status. Unavailable checks use null. It excludes names,
   paths, content hashes, file data and error messages. Review totals before sharing.
 
+### Backup & Restore
+
+1. Unlock the vault and unmount the drive. Open **Backup & Restore**, choose
+   **Create backup** and select a parent directory on a separate disk. Each run
+   creates an independent `.csbackup` folder. Keep several generations and
+   disconnect the disk after verification. The app does not prune old copies.
+2. Keep the whole folder together. The encrypted manifest authenticates the
+   numbered ciphertext files and the wrapped settings in `settings.json`.
+   Restore recreates `.vault-config.json` from those settings. Without the
+   matching wrapped keys, the password or recovery code alone cannot open the
+   containers. Keep the recovery code and any keyfile separate from the disk.
+   Copies retain the credentials and expiry rules from snapshot time.
+3. On first launch, at the lock screen or in Explorer, choose the generation
+   folder. Enter its password, keyfile and TOTP as applicable, or use its
+   recovery code. **Verify** reads the backup without writing and shows the
+   last successful test date for that generation. Checks cover file membership,
+   ciphertext hashes and decryption of unexpired containers. They cannot detect
+   files already missing before backup. Run Vault Doctor against a prior
+   inventory to investigate those.
+4. **Test Recovery** restores into a fresh temporary directory, checks the
+   restored settings and files, then removes the directory. Allow space for a
+   full encrypted copy. Only a successful test writes a sealed date record to
+   the snapshot. Read-only media can be tested without saving a new date.
+5. **Restore to** publishes a new `Restored-…` directory after verification.
+   Run `CryptoSneaker.exe "path-to-restored-directory"` and unlock or reset
+   with the original recovery code. No files are merged into the live vault.
+   A crash can leave an unpublished `.partial` folder. Keep the original
+   snapshot and retry in a new directory.
+
 ## Build and test
 
 ```powershell

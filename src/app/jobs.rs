@@ -14,6 +14,9 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
     pub(super) fn check(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::Acquire) {
             Err("Operation cancelled.".into())
@@ -47,7 +50,7 @@ pub(crate) struct Job {
 impl Job {
     // Join before releasing the vault lock. Do not expose paths on the lock screen.
     pub(super) fn stop(&mut self) -> bool {
-        self.progress.cancel.store(true, Ordering::Release);
+        self.progress.cancel();
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
                 return false;
@@ -77,7 +80,7 @@ impl Job {
         if self.progress.cancel.load(Ordering::Relaxed) {
             ui.label("Cancelling...");
         } else if ui.button("Cancel").clicked() {
-            self.progress.cancel.store(true, Ordering::Release);
+            self.progress.cancel();
         }
     }
 }
@@ -116,6 +119,7 @@ impl CryptoSneakerApp {
                     worker: Some(worker),
                 })
             }
+            Err(error) if self.backups.open => self.backups.message = error.to_string(),
             Err(error) => self.status_message = Some(error.to_string()),
         }
     }
@@ -145,6 +149,9 @@ impl CryptoSneakerApp {
             expires_at: meta.expires_at,
         };
         match result {
+            Ok(Output::Message(message)) | Err(message) if self.backups.open => {
+                self.backups.message = message
+            }
             Ok(Output::Message(message)) => self.status_message = Some(message),
             Err(message) => {
                 if let Some(SecureViewer {
