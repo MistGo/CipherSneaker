@@ -165,7 +165,7 @@ prefix (70) | encrypted header | block 0 | block 1 | ... | encrypted footer | fo
 ├── README.md
 ├── ROADMAP.md
 ├── STANDARDS.md / AGENTS.md
-├── LICENSE-APACHE
+├── LICENSE
 ├── src/
 │   ├── lib.rs             # library root
 │   ├── crypto.rs          # Argon2id, HKDF, XChaCha20-Poly1305, keys
@@ -583,4 +583,4 @@ been generated or published by this repository yet.
 
 ## License
 
-Licensed under the Apache License, Version 2.0 (`LICENSE-APACHE`, SPDX: `Apache-2.0`).
+Licensed under the MIT License (`LICENSE`, SPDX: `MIT`).
