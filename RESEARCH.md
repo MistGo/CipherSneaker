@@ -11,9 +11,11 @@ suite, stored in the authenticated header/prefix. Decryption dispatches on the
 stored suite ID. This is crypto agility for compliance, interoperability and
 user preference, not a claim that one 256-bit AEAD is stronger than another.
 
-Planned design:
+Design (implemented for suite 1; suites 2 and 3 are future work; see
+[FORMAT.md](FORMAT.md) and `tests/vectors.rs` for the current specification and
+frozen test vector):
 
-- Add `suite_id: u16` to the fixed prefix (inside header/block/footer AAD).
+- Add `suite_id: u16` to the fixed prefix (inside header/block/footer AAD). *(done)*
 - Suite `1`: XChaCha20-Poly1305 (current default).
 - Suite `2`: AES-256-GCM (only after a concrete FIPS/enterprise requirement).
 - Suite `3`: reserved for GOST MGM in a separate certified build.

@@ -351,12 +351,13 @@ impl VaultFs {
         if !node.is_directory {
             return Err(MountError::NotDirectory);
         }
-        let parent = node.relative_path.clone();
+        let parent = node.relative_path.to_lowercase();
         let mut children: Vec<&Node> = state
             .nodes
             .values()
             .filter(|candidate| {
-                candidate.id != node_id && parent_of(&candidate.relative_path) == parent
+                candidate.id != node_id
+                    && parent_of(&candidate.relative_path).to_lowercase() == parent
             })
             .collect();
         children.sort_by(|left, right| {
@@ -529,19 +530,27 @@ impl VaultFs {
         if !parent.is_directory {
             return Err(MountError::NotDirectory);
         }
-        let created_at = unix_timestamp_now().unwrap_or(0);
+        // Use the existing parent's canonical casing instead of the casing
+        // supplied by the caller (Windows paths are case-insensitive and may
+        // pass e.g. `WORK\file.txt` for a directory stored as `work`).
         let leaf = leaf_name(&normalized).to_owned();
+        let relative_path = if parent.relative_path.is_empty() {
+            leaf.clone()
+        } else {
+            format!("{}/{}", parent.relative_path, leaf)
+        };
+        let created_at = unix_timestamp_now().unwrap_or(0);
         let metadata = if is_directory {
-            VaultMetadata::directory(&normalized, created_at)?
+            VaultMetadata::directory(&relative_path, created_at)?
         } else {
             let base = VaultMetadata::new(
                 leaf,
                 0,
                 created_at,
-                vault_format::guess_mime_type(&normalized),
+                vault_format::guess_mime_type(&relative_path),
             )?;
-            if normalized.contains('/') {
-                base.with_relative_path(&normalized)?
+            if relative_path.contains('/') {
+                base.with_relative_path(&relative_path)?
             } else {
                 base
             }
@@ -551,7 +560,7 @@ impl VaultFs {
         state.next_id += 1;
         let node = Node {
             id,
-            relative_path: normalized.clone(),
+            relative_path: relative_path.clone(),
             is_directory,
             metadata,
             disk_path: None,
@@ -567,7 +576,8 @@ impl VaultFs {
                 Some(Instant::now())
             },
         };
-        state.index.insert(key, id);
+        let canonical_key = path_key(&relative_path);
+        state.index.insert(canonical_key.clone(), id);
         state.nodes.insert(id, node);
         // Persist immediately so an empty file/directory exists on disk before
         // any debounced write. If persistence fails, roll back the node.
@@ -577,7 +587,7 @@ impl VaultFs {
             self.flush_node_locked(&mut state, id)
         };
         if let Err(error) = flush_result {
-            state.index.remove(&path_key(&normalized));
+            state.index.remove(&canonical_key);
             state.nodes.remove(&id);
             return Err(error);
         }
@@ -629,7 +639,7 @@ impl VaultFs {
     ///
     /// Returns path, collision, non-empty-directory or I/O errors.
     pub fn rename(&self, node_id: NodeId, new_path: &str, replace: bool) -> Result<(), MountError> {
-        let new_path = normalize_path(new_path)?;
+        let mut new_path = normalize_path(new_path)?;
         if new_path.is_empty() {
             return Err(MountError::InvalidPath);
         }
@@ -641,6 +651,20 @@ impl VaultFs {
         let Some(node) = state.nodes.get(&node_id) else {
             return Err(MountError::NotFound);
         };
+        // Canonicalize the destination parent's casing using the existing
+        // node, because Windows may report the parent path in a different
+        // case (`WORK\renamed.txt` while the node is stored as `work`).
+        let destination_parent = parent_of(&new_path).to_owned();
+        if let Some(parent_id) = state.index.get(&path_key(&destination_parent)).copied() {
+            if let Some(parent) = state.nodes.get(&parent_id) {
+                let leaf = leaf_name(&new_path).to_owned();
+                new_path = if parent.relative_path.is_empty() {
+                    leaf
+                } else {
+                    format!("{}/{}", parent.relative_path, leaf)
+                };
+            }
+        }
         let old_path = node.relative_path.clone();
         if old_path == new_path {
             return Ok(());
@@ -1034,8 +1058,10 @@ fn ensure_data_loaded(master_key: &MasterKey, node: &mut Node) -> Result<(), Mou
 }
 
 fn has_children(state: &FsState, directory_path: &str) -> bool {
+    let directory_lower = directory_path.to_lowercase();
     state.nodes.values().any(|node| {
-        node.relative_path != directory_path && parent_of(&node.relative_path) == directory_path
+        node.relative_path.to_lowercase() != directory_lower
+            && parent_of(&node.relative_path).to_lowercase() == directory_lower
     })
 }
 

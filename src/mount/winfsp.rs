@@ -492,6 +492,112 @@ fn filetime_from_unix(seconds: u64) -> u64 {
         .saturating_mul(10_000_000)
 }
 
+/// Builds a self-relative security descriptor owned by the current user with
+/// full control for that user (and SYSTEM/Administrators). Returning an empty
+/// descriptor made Windows report error 1338 and made Git reject the mounted
+/// drive as "dubious ownership".
+fn build_default_security_descriptor() -> Result<Vec<u8>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Win32 calls use correctly sized buffers and valid handles; all
+    // allocated pointers are freed on every success path below.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|error| format!("OpenProcessToken: {error}"))?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return Err("GetTokenInformation size query failed".to_owned());
+        }
+        let mut user_buffer = vec![0u8; needed as usize];
+        let result = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(user_buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        result.map_err(|error| format!("GetTokenInformation: {error}"))?;
+
+        let token_user = &*user_buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut sid_pointer = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pointer)
+            .map_err(|error| format!("ConvertSidToStringSidW: {error}"))?;
+        let mut sid_len = 0usize;
+        while *sid_pointer.0.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_pointer.0, sid_len));
+        let _ = LocalFree(Some(HLOCAL(sid_pointer.0.cast())));
+
+        let sddl = format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let mut size = 0u32;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            Some(&mut size),
+        )
+        .map_err(|error| {
+            format!("ConvertStringSecurityDescriptorToSecurityDescriptorW: {error}")
+        })?;
+        if descriptor.0.is_null() || size == 0 {
+            return Err("empty security descriptor".to_owned());
+        }
+        let bytes = std::slice::from_raw_parts(descriptor.0.cast::<u8>(), size as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(bytes)
+    }
+}
+
+fn default_security_descriptor() -> Option<&'static [u8]> {
+    static DESCRIPTOR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    DESCRIPTOR
+        .get_or_init(|| build_default_security_descriptor().ok())
+        .as_deref()
+}
+
+fn write_security_descriptor(
+    security_descriptor: PSECURITY_DESCRIPTOR,
+    security_descriptor_size: *mut SIZE_T,
+) -> NTSTATUS {
+    let Some(bytes) = default_security_descriptor() else {
+        return STATUS_ACCESS_DENIED;
+    };
+    if security_descriptor_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let available = unsafe { *security_descriptor_size };
+    let required = bytes.len();
+    unsafe {
+        *security_descriptor_size = required;
+    }
+    if security_descriptor.is_null() {
+        return STATUS_SUCCESS;
+    }
+    if available < required {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), security_descriptor.cast::<u8>(), required);
+    }
+    STATUS_SUCCESS
+}
+
 fn attr_file_info(attr: &NodeAttr) -> FspFsctlFileInfo {
     let time = filetime_from_unix(attr.created_at);
     let allocation = if attr.is_directory {
@@ -574,7 +680,7 @@ unsafe extern "system" fn cb_get_security_by_name(
     file_system: *mut FspFileSystem,
     file_name: PWSTR,
     file_attributes: PUINT32,
-    _security_descriptor: PSECURITY_DESCRIPTOR,
+    security_descriptor: PSECURITY_DESCRIPTOR,
     security_descriptor_size: *mut SIZE_T,
 ) -> NTSTATUS {
     let Some(path) = wide_to_string(file_name) else {
@@ -595,12 +701,7 @@ unsafe extern "system" fn cb_get_security_by_name(
                         };
                     }
                 }
-                if !security_descriptor_size.is_null() {
-                    unsafe {
-                        *security_descriptor_size = 0;
-                    }
-                }
-                STATUS_SUCCESS
+                write_security_descriptor(security_descriptor, security_descriptor_size)
             }
             Err(error) => status_for(&error),
         },
@@ -969,15 +1070,10 @@ unsafe extern "system" fn cb_rename(
 unsafe extern "system" fn cb_get_security(
     _file_system: *mut FspFileSystem,
     _file_context: PVOID,
-    _security_descriptor: PSECURITY_DESCRIPTOR,
+    security_descriptor: PSECURITY_DESCRIPTOR,
     security_descriptor_size: *mut SIZE_T,
 ) -> NTSTATUS {
-    if !security_descriptor_size.is_null() {
-        unsafe {
-            *security_descriptor_size = 0;
-        }
-    }
-    STATUS_SUCCESS
+    write_security_descriptor(security_descriptor, security_descriptor_size)
 }
 
 unsafe extern "system" fn cb_set_security(

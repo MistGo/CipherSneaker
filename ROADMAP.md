@@ -16,9 +16,8 @@ official stable release will declare the container format as **format version
   access and partial updates. Each block is compressed and encrypted on its
   own instead.
 - **The WebDAV work-session mount.** The loopback WebDAV server, network drive
-  mapping and its dependencies are removed from the MVP. Mount Drive will be
-  rebuilt from scratch on a block format and a native filesystem engine at the
-  end of the project.
+  mapping and its dependencies are removed. Mount Drive was rebuilt from
+  scratch on the block format and a native WinFsp 2.x engine. *(done)*
 - **Trimmed password fallback.** A password is tried once, as typed. The UI
   only warns about leading or trailing whitespace.
 - **The mandatory multi-step setup ceremony in the core.** The library API
@@ -53,7 +52,9 @@ official stable release will declare the container format as **format version
 - **Release pipeline.** One flow: test, build, seal, sign with Ed25519, publish
   checksums. The SHA-256 trailer is only a quick corruption check.
 - **Leaner dependencies.** Removing the WebDAV stack drops `dav-server`,
-  `hyper`, `tokio`, `bytes`, `futures-util` and `libloading` from the MVP.
+  `hyper`, `tokio`, `bytes` and `futures-util`. `libloading` is kept only for
+  the dynamic WinFsp loader, so the portable executable still starts when WinFsp
+  is not installed.
 - **Per-file cipher suite selection without an algorithm zoo.** Add an
   authenticated `suite_id` to each `.vault` file so the user can choose a suite
   per file (suite 1 = XChaCha20-Poly1305; AES-256-GCM only when needed;
@@ -88,29 +89,34 @@ format and can land before the 1.0 freeze.
    can later draw a tree. Empty directories need explicit directory entries
    (or a small encrypted manifest); plain per-file paths would drop them.
    Physical `.vault` files stay in one flat directory so folder names do not
-   leak to disk. *(Metadata fields `relative_path`/`is_directory`, directory
-   markers, recursive folder import and prefix-based directory deletion are
-   implemented; export of a whole tree and richer tree UI come later.)*
+   leak to disk. *(Implemented: `relative_path`/`is_directory` metadata,
+   directory markers, recursive folder import/export, prefix-based deletion and
+   a collapsible tree UI that starts collapsed; the internal editor edits UTF-8
+   text by content, regardless of extension.)*
 2. **Per-file TTL / expiry date.** Optional `expires_at` (Unix seconds) in the
    authenticated metadata. After expiry the file is denied by decrypt, viewer
    and export, and best-effort securely deleted during unlock/refresh/access.
    Honest limits: nothing runs while the application is closed, old backups
    keep ciphertext, and moving the system clock back can bypass time checks.
    Useful for temporary notes/secrets; low priority but cheap once metadata
-   changes.
+   changes. *(Implemented: `expires_at` metadata, import TTL in days, expired
+   entry rejection and app purge/auto-close.)*
 3. **Plaintext SHA-256 verification on export.** Store the SHA-256 of the
    original plaintext in the authenticated container (in the encrypted footer
    so streaming writers do not need a second pass over the input). AEAD already
    authenticates every block; the hash is an explicit end-to-end check of the
    written file during export/viewer open and reports a clear mismatch if an
    implementation bug or truncation slips through. Compute it once while
-   encrypting blocks; verify while decrypting.
+   encrypting blocks; verify while decrypting. *(Implemented in the encrypted
+   footer and verified by full decryption/export.)*
 4. **Compression toggle and advice.** Add an encryption option
    `compress: true/false`. Enabled means per-block compression with automatic
    fallback to raw when compression is not smaller (already implemented);
    disabled stores every block raw. Return compression statistics (bytes
    saved, ratio) so the UI can say whether compressing this file makes sense.
-   Record the choice in the authenticated header for transparency.
+   Record the choice in the authenticated header for transparency. *(Implemented:
+   `EncryptOptions.compress`, `EncryptReport`, UI import toggle/advice and footer
+   option bit 0.)*
 
 ## Order of work
 
@@ -126,7 +132,24 @@ format and can land before the 1.0 freeze.
 6. **CI, release script, documentation**. *(done: CI workflow, `FORMAT.md`,
    frozen candidate test vector in `tests/vectors.rs`; release signing key is
    generated outside the repository when publishing)*
-7. **Mount Drive from scratch** (native filesystem engine + block cache). *(implemented:
+7. **Mount Drive from scratch** (native filesystem engine + block cache). *(done:
    block-backed `VaultFs`, lazy range reads, debounced atomic writes, vault lock,
-   native WinFsp 2.x adapter; runtime validation on a machine with WinFsp installed
-   is the remaining verification step)*
+   native WinFsp 2.x adapter. Validated on a real WinFsp 2.x installation with
+   files/dirs, Unicode names, pagination, overwrite/truncate, rename/replace,
+   Git commit/branch checkout, remount persistence, normal and forced unmount.
+   The real-drive tests found and fixed two bugs: case-insensitive paths now
+   keep the stored parent casing, and the drive returns a valid default security
+   descriptor owned by the current user so Git and Windows tools accept it.)*
+
+## Next steps after 1.0 preparation
+
+1. **Streaming export and background decoding.** Export large files without
+   loading the whole plaintext into RAM; move large PDF/image rendering off the
+   UI thread. Text viewing is already paged by 1 MiB range reads and PDF pages
+   render on demand.
+2. **Release hardening.** Authenticode signing, publishing the Ed25519 release
+   key/signature, reproducible builds and dependency audit in CI.
+3. **Public threat model and third-party security review.**
+4. **Optional sharing and hardware factors.** Hybrid `X25519 + ML-KEM-768`
+   recipient encryption and FIDO2/TPM as a real second factor, designed only
+   after the single-vault core is stable.

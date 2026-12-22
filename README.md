@@ -20,7 +20,7 @@ browser engine, WebView2 or Chromium.
 | 2 | `src/crypto.rs`, block-based `src/vault_format.rs` | Done |
 | 3 | `src/auth.rs` (envelope keys, optional TOTP, recovery, attempt throttling) and `src/win_security.rs` | Done |
 | 4 | `src/app.rs`, `src/ui.rs`, `src/main.rs`, Secure Viewer | Done (MVP) |
-| 5 | `src/mount/` ? native WinFsp Mount Drive, block-backed VFS, 300 ms debounce, vault lock | Implemented (requires WinFsp 2.x installed; native drive runtime validation pending) |
+| 5 | `src/mount/` - native WinFsp Mount Drive, block-backed VFS, 300 ms debounce, vault lock | Done (requires WinFsp 2.x installed; real-drive tests pass) |
 
 ## How the vault protects files
 
@@ -174,14 +174,22 @@ prefix (70) | encrypted header | block 0 | block 1 | ... | encrypted footer | fo
 │   ├── integrity.rs       # startup SHA-256 self-check via appended trailer
 │   ├── app.rs             # application state and workflows
 │   ├── ui.rs              # egui interface and Secure Viewer
-│   └── main.rs            # eframe entry point
+│   ├── main.rs            # eframe entry point
+│   └── mount/
+│       ├── mod.rs         # block-backed VFS, debounced writes, vault lock, unmount order
+│       ├── winfsp.rs      # dynamic WinFsp adapter, callbacks, default security descriptor
+│       └── tests.rs       # VFS tests and real WinFsp drive roundtrip
 ├── scripts/
 │   ├── seal_exe.py        # appends the integrity trailer after a release build
 │   └── release_sign.py    # Ed25519 keygen/sign/verify via OpenSSH ssh-keygen
-└── tests/
-    ├── auth.rs
-    ├── crypto.rs
-    └── vault_format.rs
+├── tests/
+│   ├── auth.rs
+│   ├── crypto.rs
+│   ├── vault_format.rs
+│   └── vectors.rs         # frozen block-format test vector
+├── FORMAT.md              # detailed .vault container specification
+├── RESEARCH.md            # crypto agility and research backlog
+└── .github/workflows/ci.yml
 ```
 
 ## Desktop application
@@ -202,7 +210,7 @@ passed as the first command-line argument). It contains:
 - **Lock screen** — password, key file picker, TOTP code only when TOTP is
   enabled, live retry countdown while throttled, and recovery reset flow. A
   password is tried once, exactly as typed.
-- **Vault Explorer** ? shows entries as a collapsible directory tree built
+- **Vault Explorer** - shows entries as a collapsible directory tree built
   from encrypted virtual paths (directories start collapsed, empty folders
   visible). Supports drag-and-drop of files and whole folders (recursive import
   with directory markers), optional per-import compression with saved-bytes
@@ -212,7 +220,7 @@ passed as the first command-line argument). It contains:
   containers under its virtual path), "New text file", TOTP controls and Mount
   Drive. Periodic refresh deletes expired containers; an expired file closes
   itself in the viewer.
-- **Internal Text Editor** ? creates new UTF-8 text files (any virtual path such
+- **Internal Text Editor** - creates new UTF-8 text files (any virtual path such
   as `Docs/note.md`) and edits existing UTF-8 text files directly in memory.
   Editing is decided by file content, not by extension or MIME type, so JSON
   saved with a custom extension can be edited too. There is no fixed editor
@@ -221,14 +229,17 @@ passed as the first command-line argument). It contains:
   `sync_all` + atomic rename); plaintext never touches disk. The editor buffer
   is zeroized on close/lock. Closing or locking discards unsaved changes;
   copy/paste uses the Windows clipboard.
-- **Mount Drive (Work Session)** ? mounts the vault as a native WinFsp drive
+- **Mount Drive (Work Session)** - mounts the vault as a native WinFsp drive
   (`Z:` or the highest free letter). Requires `winfsp-x64.dll` from WinFsp 2.x
   installed on the machine; if it is missing, Mount Drive reports a clear
   error and the portable viewer keeps working. The engine is built on the
   block format: lazy encrypted range reads, in-memory zeroizing write buffers,
   atomic persistence after a 300 ms debounce, a vault directory lock file and
-  normal unmount flushing pending writes. External editors on the mounted
-  drive are outside CryptoSneaker capture protection.
+  normal unmount flushing pending writes. Paths are case-insensitive and keep
+  the stored parent casing. The drive returns a valid default security
+  descriptor owned by the current user, so Windows tools and Git accept it
+  without a `safe.directory` override. External editors on the mounted drive
+  are outside CryptoSneaker capture protection.
 - **Secure Viewer** — PNG, JPEG, WebP, text/source files and PDF. Text files of
   any size are shown page by page using authenticated 1 MiB range reads, and
   text with an unknown extension/MIME type is detected from its content. PDF
@@ -260,6 +271,14 @@ The release build produces `target\release\CryptoSneaker.exe`. Run
 trailer. Windows ignores this PE overlay, so the sealed executable stays
 runnable. The binary uses the `glow` backend of `eframe` and needs no WebView2
 or Chromium.
+
+When WinFsp 2.x is installed, `cargo test` also mounts a temporary vault on a
+free drive letter and runs a real-drive roundtrip test: create/read/write/
+overwrite/append/truncate, Unicode names, multi-block files, directory listing
+pagination, rename/replace/delete, persistence across remount, a small Git
+workflow (init/commit/branch checkout), normal unmount and forced unmount with
+an open file handle. On machines without WinFsp the native mount test is
+skipped.
 
 ### Release signing (Ed25519)
 
@@ -314,20 +333,28 @@ been generated or published by this repository yet.
   deleted on the next unlock, refresh or access. Nothing runs while the app is
   closed, old backups keep ciphertext, and moving the clock backwards can
   bypass expiry.
-- **Secure deletion on SSDs is not guaranteed.** Overwriting logical file bytes
-  cannot force NAND wear-levelling/FTL blocks to be erased. The same warning
-  applies if original files are deleted after import.
 - **Mount Drive requires WinFsp.** The native Windows filesystem uses
   `winfsp-x64.dll` loaded dynamically; without WinFsp 2.x installed, only the
-  portable vault and Secure Viewer are available. The WinFsp adapter compiles
-  and the core virtual filesystem is covered by tests, but actual drive-letter
-  mounting has not been runtime-tested in this repository environment.
+  portable vault and Secure Viewer are available. The WinFsp 2.x adapter has
+  been validated with real-drive tests on Windows: basic and large file I/O,
+  overwrite, truncate, seek, directory pagination, Unicode names, rename and
+  replace, delete, Git commit/branch checkout, persistence across remount,
+  normal unmount and forced unmount with open handles. Other WinFsp versions
+  and other Windows builds are not yet tested.
 - **Mount Drive is an MVP filesystem.** It supports files/directories, range
   reads, writes, truncate, rename, delete, directory listing and debounced
-  atomic persistence. It does not implement Windows ACLs, reparse points, named
-  streams, extended attributes or true Windows file locking. Writes and renames
-  load affected file plaintext into RAM for rewriting; the whole dirty cache is
-  zeroized on unmount/lock. Expired entries are skipped/removed on mount.
+  atomic persistence. Paths are case-insensitive and normalized to the stored
+  parent casing. It returns a per-mount default security descriptor owned by
+  the current user (full control for the current user, SYSTEM and
+  Administrators), not real per-file Windows ACLs; `SetSecurity` is ignored.
+  Reparse points, named streams, extended attributes and true byte-range
+  Windows file locking are not implemented. Writes and renames load affected
+  file plaintext into RAM for rewriting; the whole dirty cache is zeroized on
+  unmount/lock. Expired entries are skipped/removed on mount.
+- **Mounted-drive data is visible to other local processes** running as the
+  same user while the drive is mounted; that is the purpose of Work Session.
+  Capture protection applies to the CryptoSneaker window, not to external
+  editors opened on the mounted drive.
 - **No external audit, no Authenticode and no automatic updater yet.**
 - **Process mitigations are available but not applied automatically** in the
   GUI entry point.
@@ -335,5 +362,3 @@ been generated or published by this repository yet.
 ## License
 
 Licensed under the Apache License, Version 2.0 (`LICENSE-APACHE`, SPDX: `Apache-2.0`).
-
-at your option.
