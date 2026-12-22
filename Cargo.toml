@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 description = "CryptoSneaker: portable encrypted vault with screen-capture protection for Windows 10/11"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 
 [lib]
@@ -32,6 +32,9 @@ zstd = { version = "0.14.5", default-features = false, features = ["rust-backend
 # --- Authentication (stage 3) ----------------------------------------------
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "gen_secret", "otpauth", "zeroize"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+
+# --- Work Session mount (native WinFsp, dynamically loaded) -----------------
+libloading = "0.9.1"
 
 # --- Desktop UI and viewers -------------------------------------------------
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }

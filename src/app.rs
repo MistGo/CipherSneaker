@@ -15,21 +15,25 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::auth::{current_unix_time, AuthError, Keyfile, TotpEnrollment, VaultConfig, VaultSetup};
 use crate::crypto::{self, KdfParams, MasterKey};
 use crate::integrity::{self, IntegrityStatus};
+use crate::mount::MountedVault;
 use crate::vault_format::{
-    decrypt_file, encrypt_directory_marker, encrypt_file_with_options,
-    metadata_for_path_with_relative, read_metadata_from_file, secure_delete_file,
-    unix_timestamp_now, CipherSuite, EncryptOptions, EncryptReport, VaultMetadata,
+    decrypt_file, decrypt_file_range, encrypt_bytes_with_options, encrypt_directory_marker,
+    encrypt_file_with_options, metadata_for_path_with_relative, read_metadata_from_file,
+    secure_delete_file, unix_timestamp_now, write_atomic_file, CipherSuite, EncryptOptions,
+    EncryptReport, VaultMetadata,
 };
 use crate::win_security::{self, SecurityEvent, SecurityState, ThreatMonitor};
 
 /// Idle time after which an unlocked vault locks itself.
 pub const AUTO_LOCK_IDLE: Duration = Duration::from_secs(5 * 60);
 
-/// Maximum bytes of a text file shown in the Secure Viewer.
-const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+/// Text viewer page window. Files of any size are paged through this window
+/// using authenticated block range reads instead of being loaded at once.
+const TEXT_PAGE_BYTES: usize = 1024 * 1024;
 
-/// Maximum number of PDF pages rendered in the Secure Viewer.
-const MAX_PDF_PAGES: usize = 50;
+/// Number of leading plaintext bytes inspected to detect text files whose
+/// extension/MIME type does not advertise text.
+const TEXT_SNIFF_BYTES: u64 = 64 * 1024;
 
 /// Active screen when no Secure Viewer is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,22 +64,43 @@ pub enum ViewerContent {
         /// Pixel dimensions.
         size: [usize; 2],
     },
-    /// Text or source code.
+    /// Text or source code, loaded one page at a time via range reads.
     Text {
-        /// Zeroizing UTF-8 text.
-        text: Zeroizing<String>,
-        /// Whether the preview was truncated.
-        truncated: bool,
+        /// Physical `.vault` file path.
+        disk_path: PathBuf,
+        /// Plaintext byte offset of the current page.
+        offset: u64,
+        /// Zeroizing UTF-8 text of the current page.
+        page: Zeroizing<String>,
+        /// Number of plaintext bytes in the current page.
+        page_bytes: u64,
+        /// Total plaintext size of the file.
+        total_size: u64,
+        /// Offsets of previously visited pages for backward navigation.
+        history: Vec<u64>,
     },
-    /// Rendered PDF pages.
+    /// Lazily rendered PDF document; only the current page texture is kept.
     Pdf {
-        /// Page textures in RAM.
-        pages: Vec<TextureHandle>,
+        /// Parsed PDF with zeroizing backing bytes.
+        pdf: hayro::hayro_syntax::Pdf,
         /// Zero-based current page.
         page: usize,
         /// Total number of pages in the document.
         total_pages: usize,
+        /// Texture of the current page, if it rendered successfully.
+        texture: Option<TextureHandle>,
+        /// Last rendering error for the current page.
+        error: Option<String>,
     },
+}
+
+/// Backing bytes for hayro that are wiped when the last reference drops.
+struct ZeroizingPdfBytes(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizingPdfBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 /// The built-in Secure Viewer.
@@ -89,6 +114,39 @@ pub struct SecureViewer {
     /// Optional expiry timestamp of the opened entry; the viewer closes itself
     /// when the entry expires.
     pub expires_at: Option<u64>,
+}
+
+/// In-memory text editor state for creating or editing a vault text file.
+/// Plaintext lives only in this zeroizing buffer until saved encrypted.
+pub struct TextEditorState {
+    /// Existing `.vault` container path; `None` for a new file.
+    pub disk_path: Option<PathBuf>,
+    /// Existing metadata; `None` for a new file.
+    pub metadata: Option<VaultMetadata>,
+    /// Virtual path input (editable for new files).
+    pub path_input: String,
+    /// Editor text buffer, wiped on drop.
+    pub text: Zeroizing<String>,
+    /// Whether the buffer changed since open/save.
+    pub dirty: bool,
+    /// Last editor error.
+    pub error: Option<String>,
+    /// Last editor status.
+    pub message: Option<String>,
+}
+
+impl TextEditorState {
+    fn new_file() -> Self {
+        Self {
+            disk_path: None,
+            metadata: None,
+            path_input: "note.txt".to_owned(),
+            text: Zeroizing::new(String::new()),
+            dirty: false,
+            error: None,
+            message: None,
+        }
+    }
 }
 
 /// Steps of the first-run setup wizard.
@@ -300,8 +358,12 @@ pub struct CryptoSneakerApp {
     pub pending_delete: Option<PathBuf>,
     /// Active Secure Viewer.
     pub viewer: Option<SecureViewer>,
+    /// Active internal text editor.
+    pub editor: Option<TextEditorState>,
     /// Unlocked master key. Wiped when the vault locks or the application exits.
     pub master_key: Option<Arc<MasterKey>>,
+    /// Active Work Session Mount Drive.
+    pub mount: Option<MountedVault>,
     /// Background threat monitor.
     pub monitor: Option<ThreatMonitor>,
     /// Latest monitor state snapshot.
@@ -381,7 +443,9 @@ impl CryptoSneakerApp {
             selected_entry: None,
             pending_delete: None,
             viewer: None,
+            editor: None,
             master_key: None,
+            mount: None,
             monitor,
             security: SecurityState::default(),
             monitor_error,
@@ -471,7 +535,7 @@ impl CryptoSneakerApp {
                     return;
                 }
             }
-            if self.last_refresh.elapsed() >= Duration::from_secs(3) {
+            if self.last_refresh.elapsed() >= Duration::from_secs(3) && self.mount.is_none() {
                 self.last_refresh = Instant::now();
                 self.refresh_entries();
             }
@@ -670,53 +734,90 @@ impl CryptoSneakerApp {
         // Clear the clipboard before showing decrypted content.
         let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
 
-        let decrypted = match decrypt_file(key, &entry.disk_path) {
-            Ok(decrypted) => decrypted,
-            Err(error) => {
-                self.status_message = Some(format!("Could not open file: {error}"));
-                return;
-            }
-        };
-        let metadata = decrypted.metadata().clone();
+        let metadata = entry.metadata.clone();
         let title = metadata.original_name.clone();
         let mime = metadata.mime_type.to_ascii_lowercase();
-        let bytes = decrypted.plaintext();
 
-        let kind = viewer_kind(&metadata);
-        let content = match kind {
-            Some("image") => match load_image_texture(bytes, ctx) {
-                Ok((texture, size)) => ViewerContent::Image { texture, size },
-                Err(error) => {
-                    self.status_message = Some(format!("Could not decode image: {error}"));
-                    return;
+        let content = match viewer_kind(&metadata) {
+            Some("image") => {
+                let decrypted = match decrypt_file(key, &entry.disk_path) {
+                    Ok(decrypted) => decrypted,
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not open file: {error}"));
+                        return;
+                    }
+                };
+                match load_image_texture(decrypted.plaintext(), ctx) {
+                    Ok((texture, size)) => ViewerContent::Image { texture, size },
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not decode image: {error}"));
+                        return;
+                    }
                 }
-            },
-            Some("pdf") => match load_pdf_textures(bytes, ctx) {
-                Ok((pages, total_pages)) => ViewerContent::Pdf {
-                    pages,
-                    page: 0,
-                    total_pages,
-                },
-                Err(error) => {
-                    self.status_message = Some(format!("Could not render PDF: {error}"));
-                    return;
+            }
+            Some("pdf") => {
+                let decrypted = match decrypt_file(key, &entry.disk_path) {
+                    Ok(decrypted) => decrypted,
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not open file: {error}"));
+                        return;
+                    }
+                };
+                let (_, plaintext) = decrypted.into_parts();
+                match load_pdf_viewer(plaintext, ctx) {
+                    Ok((pdf, total_pages, texture, error)) => ViewerContent::Pdf {
+                        pdf,
+                        page: 0,
+                        total_pages,
+                        texture,
+                        error,
+                    },
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not render PDF: {error}"));
+                        return;
+                    }
                 }
-            },
+            }
             Some("text") => {
-                let truncated = bytes.len() > MAX_TEXT_PREVIEW_BYTES;
-                let slice = &bytes[..bytes.len().min(MAX_TEXT_PREVIEW_BYTES)];
-                let text = String::from_utf8_lossy(slice).into_owned();
-                ViewerContent::Text {
-                    text: Zeroizing::new(text),
-                    truncated,
+                match open_text_viewer(key, &entry.disk_path, metadata.original_size, 0) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not open file: {error}"));
+                        return;
+                    }
                 }
             }
             _ => {
-                self.status_message = Some(format!(
-                    "Preview is not supported for {} ({mime}). Export it to open it.",
-                    title
-                ));
-                return;
+                // Unknown extension/MIME: inspect a leading plaintext range
+                // instead of loading the whole file, and show it as paged text
+                // when it looks like UTF-8 text (for example JSON with a
+                // non-standard extension).
+                let prefix = if metadata.original_size == 0 {
+                    Zeroizing::new(Vec::new())
+                } else {
+                    let length = metadata.original_size.min(TEXT_SNIFF_BYTES + 4);
+                    match decrypt_file_range(key, &entry.disk_path, 0, length) {
+                        Ok((_, bytes)) => bytes,
+                        Err(error) => {
+                            self.status_message = Some(format!("Could not open file: {error}"));
+                            return;
+                        }
+                    }
+                };
+                if !looks_like_text_prefix(&prefix) {
+                    self.status_message = Some(format!(
+                        "Preview is not supported for {} ({mime}). Export it to open it.",
+                        title
+                    ));
+                    return;
+                }
+                match open_text_viewer(key, &entry.disk_path, metadata.original_size, 0) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not open file: {error}"));
+                        return;
+                    }
+                }
             }
         };
 
@@ -726,6 +827,112 @@ impl CryptoSneakerApp {
             hidden: false,
             expires_at: metadata.expires_at,
         });
+    }
+
+    /// Loads the next text page in the Secure Viewer.
+    pub fn viewer_text_next(&mut self) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Text {
+            disk_path,
+            offset,
+            page,
+            page_bytes,
+            total_size,
+            history,
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        let next = offset.saturating_add(*page_bytes);
+        if *page_bytes == 0 || next >= *total_size {
+            return;
+        }
+        match read_text_page(key, disk_path, *total_size, next) {
+            Ok((new_page, new_len)) => {
+                history.push(*offset);
+                *offset = next;
+                *page_bytes = new_len;
+                *page = new_page;
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not load text page: {error}"));
+            }
+        }
+    }
+
+    /// Loads the previous text page in the Secure Viewer.
+    pub fn viewer_text_previous(&mut self) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Text {
+            disk_path,
+            offset,
+            page,
+            page_bytes,
+            total_size,
+            history,
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        let Some(&previous) = history.last() else {
+            return;
+        };
+        match read_text_page(key, disk_path, *total_size, previous) {
+            Ok((new_page, new_len)) => {
+                history.pop();
+                *offset = previous;
+                *page_bytes = new_len;
+                *page = new_page;
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not load text page: {error}"));
+            }
+        }
+    }
+
+    /// Renders a specific PDF page on demand in the Secure Viewer.
+    pub fn viewer_pdf_go_to(&mut self, target: usize, ctx: &egui::Context) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Pdf {
+            pdf,
+            page,
+            total_pages,
+            texture,
+            error,
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        if target >= *total_pages {
+            return;
+        }
+        *page = target;
+        match render_pdf_page(pdf, target, ctx) {
+            Ok(rendered) => {
+                *error = if rendered.is_none() {
+                    Some(format!("Page {} has no renderable content.", target + 1))
+                } else {
+                    None
+                };
+                *texture = rendered;
+            }
+            Err(render_error) => {
+                *texture = None;
+                *error = Some(render_error);
+            }
+        }
     }
 
     /// Exports (decrypts) an entry to a user-selected path, or exports a whole
@@ -852,6 +1059,40 @@ impl CryptoSneakerApp {
         self.refresh_entries();
     }
 
+    /// Mounts or unmounts the Work Session drive through native WinFsp.
+    pub fn toggle_mount(&mut self) {
+        if let Some(mounted) = self.mount.take() {
+            match mounted.normal_unmount() {
+                Ok(()) => {
+                    self.status_message =
+                        Some("Drive unmounted. Pending changes were saved.".to_owned());
+                }
+                Err(error) => {
+                    self.status_message = Some(format!("Unmount finished with an error: {error}"));
+                }
+            }
+            self.refresh_entries();
+            return;
+        }
+
+        let Some(key) = self.master_key.clone() else {
+            return;
+        };
+        match MountedVault::mount(key, &self.vault_dir) {
+            Ok(mounted) => {
+                let info = mounted.info().clone();
+                self.status_message = Some(format!(
+                    "Mounted at {} using {}. External programs on this drive are not protected from screenshots.",
+                    info.drive_path, info.engine
+                ));
+                self.mount = Some(mounted);
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Mount failed: {error}"));
+            }
+        }
+    }
+
     /// Panic Lock: wipes all in-memory plaintext views and caches strictly
     /// before the master key is erased. Also called for minimize and idle
     /// auto-lock. The future mount session must unmount and wipe its caches at
@@ -861,23 +1102,29 @@ impl CryptoSneakerApp {
         self.clipboard_clear_deadline = None;
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
-        if self.config.is_none() && self.master_key.is_none() {
+        if self.config.is_none() && self.master_key.is_none() && self.mount.is_none() {
             self.viewer = None;
+            self.editor = None;
             self.lock.clear_credentials();
             self.totp_settings.clear();
             self.setup.reset();
             self.screen = Screen::Setup;
             return;
         }
+        // Strict lock order: stop I/O and force-unmount the WinFsp drive, wipe
+        // mount caches, then wipe viewer/explorer state, and only then erase
+        // the application master key.
+        if let Some(mounted) = self.mount.take() {
+            mounted.force_unmount();
+        }
         self.viewer = None;
+        self.editor = None;
         self.entries.clear();
         self.selected_entry = None;
         self.pending_delete = None;
         self.lock.clear_credentials();
         self.totp_settings.clear();
         self.setup.reset();
-        // The master key is erased only after every in-memory plaintext view
-        // and cache above has been dropped.
         self.master_key = None;
         self.lock_reason = reason;
         if let Some(monitor) = &self.monitor {
@@ -1276,6 +1523,133 @@ impl CryptoSneakerApp {
         }
     }
 
+    /// Opens the internal editor for a new text file.
+    pub fn open_new_editor(&mut self) {
+        self.viewer = None;
+        self.editor = Some(TextEditorState::new_file());
+    }
+
+    /// Opens a text entry in the internal editor.
+    pub fn open_editor_for_entry(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        if entry.metadata.is_directory {
+            self.status_message = Some("Directory entries cannot be edited as text.".to_owned());
+            return;
+        }
+        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
+            self.refresh_entries();
+            self.status_message = Some("This file has expired and was removed.".to_owned());
+            return;
+        }
+        let Some(key) = &self.master_key else {
+            return;
+        };
+        let decrypted = match decrypt_file(key, &entry.disk_path) {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                self.status_message = Some(format!("Could not open file for editing: {error}"));
+                return;
+            }
+        };
+        if !looks_like_text(decrypted.plaintext()) {
+            self.status_message = Some(
+                "File is not UTF-8 text (or contains binary control bytes); binary editing is not supported."
+                    .to_owned(),
+            );
+            return;
+        }
+        let text = match std::str::from_utf8(decrypted.plaintext()) {
+            Ok(text) => text.to_owned(),
+            Err(_) => {
+                self.status_message =
+                    Some("File is not valid UTF-8 text; export it to edit externally.".to_owned());
+                return;
+            }
+        };
+        self.viewer = None;
+        self.editor = Some(TextEditorState {
+            disk_path: Some(entry.disk_path),
+            metadata: Some(entry.metadata.clone()),
+            path_input: entry.metadata.relative_path_str().to_owned(),
+            text: Zeroizing::new(text),
+            dirty: false,
+            error: None,
+            message: None,
+        });
+    }
+
+    /// Saves the internal editor buffer directly into an encrypted `.vault`.
+    pub fn save_editor(&mut self) {
+        let Some(key) = self.master_key.clone() else {
+            if let Some(editor) = &mut self.editor {
+                editor.error = Some("Vault is locked.".to_owned());
+            }
+            return;
+        };
+        let outcome: Result<(PathBuf, VaultMetadata), String> = {
+            let Some(editor) = self.editor.as_mut() else {
+                return;
+            };
+            editor.error = None;
+            editor.message = None;
+            if let Some(disk_path) = editor.disk_path.clone() {
+                match editor.metadata.clone() {
+                    Some(metadata) => update_text_entry(&key, &disk_path, &metadata, &editor.text)
+                        .map(|metadata| (disk_path, metadata)),
+                    None => Err("Existing file metadata is missing.".to_owned()),
+                }
+            } else {
+                let normalized = match normalize_editor_path(&editor.path_input) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        editor.error = Some(error);
+                        return;
+                    }
+                };
+                let collision = self.entries.iter().any(|entry| {
+                    entry
+                        .metadata
+                        .relative_path_str()
+                        .eq_ignore_ascii_case(&normalized)
+                });
+                if collision {
+                    Err(format!(
+                        "A file or directory named {normalized} already exists."
+                    ))
+                } else {
+                    create_text_entry(&key, &self.vault_dir, &normalized, &editor.text)
+                }
+            }
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        match outcome {
+            Ok((disk_path, metadata)) => {
+                editor.disk_path = Some(disk_path);
+                editor.path_input = metadata.relative_path_str().to_owned();
+                editor.metadata = Some(metadata);
+                editor.dirty = false;
+                editor.error = None;
+                editor.message = Some(
+                    "Saved directly into the encrypted vault (AEAD and SHA-256 verified)."
+                        .to_owned(),
+                );
+                let message = editor.message.clone();
+                self.status_message = message;
+                self.refresh_entries();
+            }
+            Err(error) => editor.error = Some(error),
+        }
+    }
+
+    /// Closes the internal text editor and wipes its plaintext buffer.
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+    }
+
     /// Handles drag-and-drop of files onto the explorer.
     pub fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Explorer || self.master_key.is_none() {
@@ -1308,7 +1682,11 @@ impl CryptoSneakerApp {
 
 impl Drop for CryptoSneakerApp {
     fn drop(&mut self) {
+        if let Some(mounted) = self.mount.take() {
+            mounted.force_unmount();
+        }
         self.viewer = None;
+        self.editor = None;
         self.entries.clear();
         self.master_key = None;
         self.lock.clear_credentials();
@@ -1370,6 +1748,47 @@ pub fn validate_new_password_input(password: &str, confirmation: &str) -> Result
     Ok(())
 }
 
+fn is_allowed_text(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+}
+
+/// Returns `true` when the bytes look like UTF-8 text: valid UTF-8, no NUL
+/// bytes and no control characters other than tab/CR/LF. Used to decide
+/// whether the internal editor can open a file.
+#[must_use]
+pub fn looks_like_text(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    is_allowed_text(text)
+}
+
+/// Like [`looks_like_text`], but tolerates an incomplete UTF-8 sequence at the
+/// very end. Used to sniff a leading range of a large file whose extension or
+/// MIME type does not advertise text (for example JSON saved as `.dat`).
+#[must_use]
+pub fn looks_like_text_prefix(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return false;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            let Ok(prefix) = std::str::from_utf8(&bytes[..error.valid_up_to()]) else {
+                return false;
+            };
+            prefix
+        }
+        Err(_) => return false,
+    };
+    is_allowed_text(text)
+}
+
 /// Chooses how a file should be previewed from its authenticated metadata.
 pub fn viewer_kind(metadata: &VaultMetadata) -> Option<&'static str> {
     let mime = metadata.mime_type.to_ascii_lowercase();
@@ -1418,49 +1837,112 @@ fn load_image_texture(
     Ok((texture, size))
 }
 
-fn load_pdf_textures(
-    bytes: &[u8],
+/// Reads one zeroizing text page with an authenticated block range read.
+fn read_text_page(
+    key: &MasterKey,
+    disk_path: &Path,
+    total_size: u64,
+    offset: u64,
+) -> Result<(Zeroizing<String>, u64), String> {
+    if total_size == 0 || offset >= total_size {
+        return Ok((Zeroizing::new(String::new()), 0));
+    }
+    let remaining = total_size - offset;
+    // Request a few extra bytes so a UTF-8 code point split at the end of the
+    // window can be completed instead of being cut in half.
+    let request = remaining.min(TEXT_PAGE_BYTES as u64 + 4);
+    let (_, bytes) =
+        decrypt_file_range(key, disk_path, offset, request).map_err(|error| error.to_string())?;
+    let valid_bytes = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => bytes.len(),
+    };
+    let take = if valid_bytes == 0 && !bytes.is_empty() {
+        bytes.len()
+    } else {
+        valid_bytes
+    };
+    let text = String::from_utf8_lossy(&bytes[..take]).into_owned();
+    Ok((Zeroizing::new(text), take as u64))
+}
+
+fn open_text_viewer(
+    key: &MasterKey,
+    disk_path: &Path,
+    total_size: u64,
+    offset: u64,
+) -> Result<ViewerContent, String> {
+    let (page, page_bytes) = read_text_page(key, disk_path, total_size, offset)?;
+    Ok(ViewerContent::Text {
+        disk_path: disk_path.to_path_buf(),
+        offset,
+        page,
+        page_bytes,
+        total_size,
+        history: Vec::new(),
+    })
+}
+
+fn render_pdf_page(
+    pdf: &hayro::hayro_syntax::Pdf,
+    page_index: usize,
     ctx: &egui::Context,
-) -> Result<(Vec<TextureHandle>, usize), String> {
+) -> Result<Option<TextureHandle>, String> {
     use hayro::hayro_interpret::InterpreterSettings;
-    use hayro::hayro_syntax::Pdf;
     use hayro::{render_pdf, RenderSettings};
 
-    let pdf = Pdf::new(bytes.to_vec()).map_err(|error| format!("{error:?}"))?;
+    let rendered = render_pdf(
+        pdf,
+        1.25,
+        InterpreterSettings::default(),
+        &RenderSettings::default(),
+        Some(page_index..=page_index),
+    )
+    .ok_or_else(|| "renderer returned no page".to_owned())?;
+    let Some(pixmap) = rendered.into_iter().next() else {
+        return Ok(None);
+    };
+    let width = usize::from(pixmap.width());
+    let height = usize::from(pixmap.height());
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let color_image =
+        egui::ColorImage::from_rgba_premultiplied([width, height], pixmap.data_as_u8_slice());
+    Ok(Some(ctx.load_texture(
+        format!("cryptosneaker-secure-pdf-{page_index}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    )))
+}
+
+fn load_pdf_viewer(
+    bytes: Zeroizing<Vec<u8>>,
+    ctx: &egui::Context,
+) -> Result<
+    (
+        hayro::hayro_syntax::Pdf,
+        usize,
+        Option<TextureHandle>,
+        Option<String>,
+    ),
+    String,
+> {
+    use hayro::hayro_syntax::Pdf;
+
+    let pdf = Pdf::new(Arc::new(ZeroizingPdfBytes(bytes))).map_err(|error| format!("{error:?}"))?;
     let total_pages = pdf.pages().len();
-    let pages_to_render = total_pages.min(MAX_PDF_PAGES);
-    let mut textures = Vec::with_capacity(pages_to_render);
-
-    for page_index in 0..pages_to_render {
-        let rendered = render_pdf(
-            &pdf,
-            1.25,
-            InterpreterSettings::default(),
-            &RenderSettings::default(),
-            Some(page_index..=page_index),
-        )
-        .ok_or_else(|| "renderer returned no page".to_owned())?;
-        let Some(pixmap) = rendered.into_iter().next() else {
-            continue;
-        };
-        let width = usize::from(pixmap.width());
-        let height = usize::from(pixmap.height());
-        if width == 0 || height == 0 {
-            continue;
-        }
-        let color_image =
-            egui::ColorImage::from_rgba_premultiplied([width, height], pixmap.data_as_u8_slice());
-        textures.push(ctx.load_texture(
-            format!("cryptosneaker-secure-pdf-{page_index}"),
-            color_image,
-            egui::TextureOptions::LINEAR,
-        ));
+    if total_pages == 0 {
+        return Err("the PDF has no pages".to_owned());
     }
-
-    if textures.is_empty() {
-        return Err("the PDF has no renderable pages".to_owned());
-    }
-    Ok((textures, total_pages))
+    let texture = render_pdf_page(&pdf, 0, ctx)?;
+    let error = if texture.is_none() {
+        Some("Page 1 has no renderable content.".to_owned())
+    } else {
+        None
+    };
+    Ok((pdf, total_pages, texture, error))
 }
 
 #[derive(Default)]
@@ -1826,6 +2308,65 @@ fn export_directory_entries(
     stats
 }
 
+fn normalize_editor_path(input: &str) -> Result<String, String> {
+    let replaced = input.replace('\\', "/");
+    let trimmed = replaced.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a virtual path such as note.txt or Docs/note.md.".to_owned());
+    }
+    let mut components = Vec::new();
+    for component in trimmed.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err("Path contains an empty, '.' or '..' component.".to_owned());
+        }
+        components.push(component);
+    }
+    Ok(components.join("/"))
+}
+
+fn create_text_entry(
+    key: &MasterKey,
+    vault_dir: &Path,
+    relative_path: &str,
+    text: &str,
+) -> Result<(PathBuf, VaultMetadata), String> {
+    let leaf = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let created_at = unix_timestamp_now().map_err(|error| error.to_string())?;
+    let base = VaultMetadata::new(leaf, text.len() as u64, created_at, "text/plain")
+        .map_err(|error| error.to_string())?;
+    let metadata = if relative_path.contains('/') {
+        base.with_relative_path(relative_path)
+            .map_err(|error| error.to_string())?
+    } else {
+        base
+    };
+    let container =
+        encrypt_bytes_with_options(key, text.as_bytes(), &metadata, EncryptOptions::default())
+            .map_err(|error| error.to_string())?;
+    let destination = unique_vault_path(vault_dir).map_err(|error| error.to_string())?;
+    write_atomic_file(&destination, &container).map_err(|error| error.to_string())?;
+    Ok((destination, metadata))
+}
+
+fn update_text_entry(
+    key: &MasterKey,
+    disk_path: &Path,
+    metadata: &VaultMetadata,
+    text: &str,
+) -> Result<VaultMetadata, String> {
+    let mut updated = metadata.clone();
+    if updated.is_directory {
+        return Err("Directory markers cannot be edited as text.".to_owned());
+    }
+    updated.original_size = text.len() as u64;
+    updated.validate().map_err(|error| error.to_string())?;
+    let container =
+        encrypt_bytes_with_options(key, text.as_bytes(), &updated, EncryptOptions::default())
+            .map_err(|error| error.to_string())?;
+    write_atomic_file(disk_path, &container).map_err(|error| error.to_string())?;
+    Ok(updated)
+}
+
 fn load_config_with_attempts(directory: &Path) -> Result<VaultConfig, AuthError> {
     let mut config = VaultConfig::load_from_dir(directory)?;
     // Attempt state is best effort: a missing or corrupt state file starts
@@ -1949,6 +2490,18 @@ mod tests {
         assert!(sanitize_password_field(&mut pasted));
         assert_eq!(pasted, "correct horsebattery");
         assert!(!sanitize_password_field(&mut pasted));
+    }
+
+    #[test]
+    fn looks_like_text_detects_json_with_unknown_extension() {
+        let json = br#"{ "hello": "world", "items": [1, 2, 3] }"#;
+        assert!(looks_like_text(json));
+        assert!(looks_like_text(b"line one\r\n\tline two\n"));
+        assert!(looks_like_text(b""));
+        assert!(looks_like_text("\u{feff}{}".as_bytes()));
+        assert!(!looks_like_text(b"\x00\x01\x02"));
+        assert!(!looks_like_text(&[0xff, 0xfe, 0x00]));
+        assert!(!looks_like_text(b"text with \x07 bell"));
     }
 
     #[test]
@@ -2123,6 +2676,113 @@ mod tests {
             .iter()
             .all(|entry| entry.metadata.expires_at == Some(expires_at)));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn editor_backend_creates_and_updates_encrypted_text_files() {
+        assert_eq!(
+            normalize_editor_path("\\Docs\\note.md").unwrap(),
+            "Docs/note.md"
+        );
+        assert_eq!(normalize_editor_path("/note.txt/").unwrap(), "note.txt");
+        for invalid in ["", "/", "Docs/../x", "Docs//x"] {
+            assert!(normalize_editor_path(invalid).is_err());
+        }
+
+        let unique = format!(
+            "cryptosneaker-editor-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&base).unwrap();
+        let key = MasterKey::from_bytes([0x7c; 32]);
+        let (disk_path, metadata) =
+            create_text_entry(&key, &base, "Docs/note.md", "hello editor").unwrap();
+        assert!(disk_path.is_file());
+        assert_eq!(metadata.relative_path_str(), "Docs/note.md");
+        assert_eq!(metadata.original_size, 12);
+        assert_eq!(metadata.mime_type, "text/plain");
+        assert_eq!(read_metadata_from_file(&key, &disk_path).unwrap(), metadata);
+        let decrypted = decrypt_file(&key, &disk_path).unwrap();
+        assert_eq!(decrypted.plaintext(), b"hello editor");
+
+        let updated = update_text_entry(&key, &disk_path, &metadata, "changed text").unwrap();
+        assert_eq!(updated.original_size, 12);
+        assert_eq!(updated.relative_path_str(), "Docs/note.md");
+        assert_eq!(read_metadata_from_file(&key, &disk_path).unwrap(), updated);
+        assert_eq!(
+            decrypt_file(&key, &disk_path).unwrap().plaintext(),
+            b"changed text"
+        );
+        assert!(fs::read_dir(&base).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cryptosneaker-")));
+
+        // Only UTF-8-valid text is accepted by the editor loader path.
+        let binary_path = base.join("bin.vault");
+        let bin_meta = VaultMetadata::new("bin.bin", 2, 1, "application/octet-stream").unwrap();
+        let container =
+            encrypt_bytes_with_options(&key, &[0xff, 0xfe], &bin_meta, EncryptOptions::default())
+                .unwrap();
+        write_atomic_file(&binary_path, &container).unwrap();
+        let binary = decrypt_file(&key, &binary_path).unwrap();
+        assert!(std::str::from_utf8(binary.plaintext()).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn text_viewer_pages_large_files_and_sniffs_unknown_extensions() {
+        let unique = format!(
+            "cryptosneaker-pages-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&base).unwrap();
+        let key = MasterKey::from_bytes([0x7d; 32]);
+
+        let mut text = String::new();
+        while text.len() < TEXT_PAGE_BYTES * 2 + 123 {
+            text.push_str("{\"value\":\"текст €\"}\n");
+        }
+        let path = base.join("large.vault");
+        let metadata =
+            VaultMetadata::new("data.dat", text.len() as u64, 1, "application/octet-stream")
+                .unwrap();
+        let container =
+            encrypt_bytes_with_options(&key, text.as_bytes(), &metadata, EncryptOptions::default())
+                .unwrap();
+        write_atomic_file(&path, &container).unwrap();
+
+        // Unknown MIME/extension is recognized as text from a leading range.
+        let prefix = decrypt_file_range(&key, &path, 0, 64 * 1024).unwrap().1;
+        assert!(looks_like_text_prefix(&prefix));
+        let split = "hello €";
+        let partial = &split.as_bytes()[..split.len() - 1];
+        assert!(looks_like_text_prefix(partial));
+        assert!(!looks_like_text(partial));
+
+        let mut offset = 0;
+        let mut collected = String::new();
+        let mut pages = 0;
+        while offset < metadata.original_size {
+            let (page, page_bytes) =
+                read_text_page(&key, &path, metadata.original_size, offset).unwrap();
+            assert!(page_bytes > 0);
+            collected.push_str(&page);
+            offset += page_bytes;
+            pages += 1;
+        }
+        assert!(pages >= 3);
+        assert_eq!(offset, metadata.original_size);
+        assert_eq!(collected, text);
         let _ = fs::remove_dir_all(&base);
     }
 }

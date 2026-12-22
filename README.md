@@ -20,7 +20,7 @@ browser engine, WebView2 or Chromium.
 | 2 | `src/crypto.rs`, block-based `src/vault_format.rs` | Done |
 | 3 | `src/auth.rs` (envelope keys, optional TOTP, recovery, attempt throttling) and `src/win_security.rs` | Done |
 | 4 | `src/app.rs`, `src/ui.rs`, `src/main.rs`, Secure Viewer | Done (MVP) |
-| 5 | Mount Drive from scratch | Postponed to the end |
+| 5 | `src/mount/` ? native WinFsp Mount Drive, block-backed VFS, 300 ms debounce, vault lock | Implemented (requires WinFsp 2.x installed; native drive runtime validation pending) |
 
 ## How the vault protects files
 
@@ -164,7 +164,7 @@ prefix (70) | encrypted header | block 0 | block 1 | ... | encrypted footer | fo
 ├── README.md
 ├── ROADMAP.md
 ├── STANDARDS.md / AGENTS.md
-├── LICENSE-APACHE / LICENSE-MIT
+├── LICENSE-APACHE
 ├── src/
 │   ├── lib.rs             # library root
 │   ├── crypto.rs          # Argon2id, HKDF, XChaCha20-Poly1305, keys
@@ -202,27 +202,47 @@ passed as the first command-line argument). It contains:
 - **Lock screen** — password, key file picker, TOTP code only when TOTP is
   enabled, live retry countdown while throttled, and recovery reset flow. A
   password is tried once, exactly as typed.
-- **Vault Explorer** ? lists valid `.vault` entries with virtual relative
-  path, real size, MIME type and creation time. Supports drag-and-drop of files
-  and whole folders (recursive import with directory markers, so empty folders
-  survive), optional per-import compression toggle with saved-bytes advice, an
-  optional per-import TTL in days, open in viewer, export of individual files
-  or whole directory trees (decrypt to disk, with AEAD and SHA-256
-  verification), best-effort zero-overwrite delete (deleting a directory marker
-  removes all containers under that virtual path) and TOTP enable/disable
-  controls. A periodic refresh deletes expired containers on a best-effort
-  basis, and an expired file closes itself in the viewer. Mount Drive is not
-  part of the MVP.
-- **Secure Viewer** — PNG, JPEG, WebP, text/source files and PDF (first 50 pages
-  rendered in RAM). Text is not selectable, clipboard is cleared on open, and a
-  screenshot alarm hides content until **Show again**.
+- **Vault Explorer** ? shows entries as a collapsible directory tree built
+  from encrypted virtual paths (directories start collapsed, empty folders
+  visible). Supports drag-and-drop of files and whole folders (recursive import
+  with directory markers), optional per-import compression with saved-bytes
+  advice, optional TTL in days, open in viewer, edit text in the internal
+  editor, export of files or whole directory trees (AEAD + SHA-256 verified),
+  best-effort zero-overwrite delete (deleting a directory marker removes all
+  containers under its virtual path), "New text file", TOTP controls and Mount
+  Drive. Periodic refresh deletes expired containers; an expired file closes
+  itself in the viewer.
+- **Internal Text Editor** ? creates new UTF-8 text files (any virtual path such
+  as `Docs/note.md`) and edits existing UTF-8 text files directly in memory.
+  Editing is decided by file content, not by extension or MIME type, so JSON
+  saved with a custom extension can be edited too. There is no fixed editor
+  size limit; very large files are loaded into memory as a whole and may be
+  slow. Saving encrypts straight into a `.vault` container (temp file +
+  `sync_all` + atomic rename); plaintext never touches disk. The editor buffer
+  is zeroized on close/lock. Closing or locking discards unsaved changes;
+  copy/paste uses the Windows clipboard.
+- **Mount Drive (Work Session)** ? mounts the vault as a native WinFsp drive
+  (`Z:` or the highest free letter). Requires `winfsp-x64.dll` from WinFsp 2.x
+  installed on the machine; if it is missing, Mount Drive reports a clear
+  error and the portable viewer keeps working. The engine is built on the
+  block format: lazy encrypted range reads, in-memory zeroizing write buffers,
+  atomic persistence after a 300 ms debounce, a vault directory lock file and
+  normal unmount flushing pending writes. External editors on the mounted
+  drive are outside CryptoSneaker capture protection.
+- **Secure Viewer** — PNG, JPEG, WebP, text/source files and PDF. Text files of
+  any size are shown page by page using authenticated 1 MiB range reads, and
+  text with an unknown extension/MIME type is detected from its content. PDF
+  pages are rendered on demand, one page at a time, with no page-count limit.
+  Images and PDF files are decrypted in memory as a whole, so their practical
+  limit is available RAM. Text is not selectable, clipboard is cleared on open,
+  and a screenshot alarm hides content until **Show again**.
 - **Executable integrity check** — verifies the SHA-256 stored in an appended
   40-byte trailer (`CSH25601` + digest). A mismatch blocks the UI.
 
-On lock, the application drops all in-memory plaintext views and caches before
-erasing the master key. The clipboard is cleared and copied recovery codes are
-scheduled to clear after 30 seconds. A future Mount Drive implementation must
-unmount and wipe its caches at the same point, before the key is dropped.
+On lock, the application stops I/O and unmounts the WinFsp drive, wipes mount
+caches, drops in-memory plaintext views and caches, and only then erases the
+master key. The clipboard is cleared and copied recovery codes are scheduled to
+clear after 30 seconds.
 
 ## Build and test
 
@@ -297,17 +317,23 @@ been generated or published by this repository yet.
 - **Secure deletion on SSDs is not guaranteed.** Overwriting logical file bytes
   cannot force NAND wear-levelling/FTL blocks to be erased. The same warning
   applies if original files are deleted after import.
-- **No Mount Drive in the MVP.** The old WebDAV prototype was removed. A new
-  Mount Drive will be built on the block format at the end of the roadmap.
+- **Mount Drive requires WinFsp.** The native Windows filesystem uses
+  `winfsp-x64.dll` loaded dynamically; without WinFsp 2.x installed, only the
+  portable vault and Secure Viewer are available. The WinFsp adapter compiles
+  and the core virtual filesystem is covered by tests, but actual drive-letter
+  mounting has not been runtime-tested in this repository environment.
+- **Mount Drive is an MVP filesystem.** It supports files/directories, range
+  reads, writes, truncate, rename, delete, directory listing and debounced
+  atomic persistence. It does not implement Windows ACLs, reparse points, named
+  streams, extended attributes or true Windows file locking. Writes and renames
+  load affected file plaintext into RAM for rewriting; the whole dirty cache is
+  zeroized on unmount/lock. Expired entries are skipped/removed on mount.
 - **No external audit, no Authenticode and no automatic updater yet.**
 - **Process mitigations are available but not applied automatically** in the
   GUI entry point.
 
 ## License
 
-Licensed under either of:
-
-- Apache License, Version 2.0 (`LICENSE-APACHE`);
-- MIT license (`LICENSE-MIT`);
+Licensed under the Apache License, Version 2.0 (`LICENSE-APACHE`, SPDX: `Apache-2.0`).
 
 at your option.

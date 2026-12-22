@@ -2032,6 +2032,33 @@ pub fn encrypt_directory_marker(
     write_result
 }
 
+/// Atomically writes arbitrary bytes to `destination`, replacing an existing
+/// file if present.
+///
+/// A unique temporary file is written in the destination directory, flushed
+/// with `sync_all`, and then renamed over `destination`. Callers are
+/// responsible for passing authenticated ciphertext (for example the output of
+/// [`encrypt_bytes_with_options`]).
+///
+/// # Errors
+///
+/// Returns I/O errors or [`VaultError::TempFileCreationFailed`].
+pub fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let (temp_path, mut temp_file) = create_temp_file_near(destination)?;
+    let result = (|| -> std::io::Result<()> {
+        temp_file.write_all(bytes)?;
+        temp_file.flush()?;
+        temp_file.sync_all()?;
+        drop(temp_file);
+        fs::rename(&temp_path, destination)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(VaultError::Io(error));
+    }
+    Ok(())
+}
+
 /// Best-effort secure deletion of a regular file: overwrite every byte with
 /// zeros, flush and `sync_all`, then unlink the file.
 ///

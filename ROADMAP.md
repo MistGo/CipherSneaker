@@ -126,5 +126,7 @@ format and can land before the 1.0 freeze.
 6. **CI, release script, documentation**. *(done: CI workflow, `FORMAT.md`,
    frozen candidate test vector in `tests/vectors.rs`; release signing key is
    generated outside the repository when publishing)*
-7. **Mount Drive from scratch** (native filesystem engine + block cache) at
-   the end. *? next*
+7. **Mount Drive from scratch** (native filesystem engine + block cache). *(implemented:
+   block-backed `VaultFs`, lazy range reads, debounced atomic writes, vault lock,
+   native WinFsp 2.x adapter; runtime validation on a machine with WinFsp installed
+   is the remaining verification step)*

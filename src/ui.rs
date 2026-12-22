@@ -1,5 +1,6 @@
 //! `eframe`/`egui` user interface for CryptoSneaker.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -8,8 +9,8 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use zeroize::Zeroize;
 
 use crate::app::{
-    format_size, format_timestamp, has_outer_whitespace, sanitize_password_field, CryptoSneakerApp,
-    Screen, SetupStep, VaultEntry, ViewerContent,
+    format_size, has_outer_whitespace, sanitize_password_field, CryptoSneakerApp, Screen,
+    SetupStep, VaultEntry, ViewerContent,
 };
 use crate::integrity::IntegrityStatus;
 use crate::win_security::{self, ProcessRisk};
@@ -47,7 +48,9 @@ impl eframe::App for CryptoSneakerApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(DARK_BG).inner_margin(16.0))
             .show(ui, |ui| {
-                if self.viewer.is_some() {
+                if self.editor.is_some() {
+                    self.editor_panel(ui);
+                } else if self.viewer.is_some() {
                     self.viewer_panel(ui);
                 } else {
                     match self.screen {
@@ -209,14 +212,18 @@ impl CryptoSneakerApp {
     }
 
     fn viewer_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
         let mut close = false;
         let mut show_again = false;
+        // `Some(true)` = next page, `Some(false)` = previous page.
+        let mut text_action: Option<bool> = None;
+        let mut pdf_target: Option<usize> = None;
 
         ui.horizontal(|ui| {
-            ui.heading(format!("Secure Viewer — {}", viewer.title));
+            ui.heading(format!("Secure Viewer ? {}", viewer.title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Close viewer").clicked() {
                     close = true;
@@ -231,7 +238,7 @@ impl CryptoSneakerApp {
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
-                    ui.heading("🚨 Content hidden");
+                    ui.heading("?? Content hidden");
                     ui.label("A screenshot attempt or clipboard image was detected. The clipboard was cleared.");
                     ui.add_space(8.0);
                     if ui.button(RichText::new("Show again").strong()).clicked() {
@@ -254,23 +261,46 @@ impl CryptoSneakerApp {
                         );
                     });
                 }
-                ViewerContent::Text { text, truncated } => {
-                    if *truncated {
-                        ui.label(
-                            RichText::new(
-                                "Preview truncated at 2 MiB. Export the file to view it fully.",
+                ViewerContent::Text {
+                    offset,
+                    page,
+                    page_bytes,
+                    total_size,
+                    history,
+                    ..
+                } => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!history.is_empty(), egui::Button::new("? Previous page"))
+                            .clicked()
+                        {
+                            text_action = Some(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                *page_bytes > 0 && *offset + *page_bytes < *total_size,
+                                egui::Button::new("Next page ?"),
                             )
-                            .color(Color32::from_rgb(251, 191, 36)),
-                        );
-                    }
+                            .clicked()
+                        {
+                            text_action = Some(true);
+                        }
+                        let first = if *total_size == 0 { 0 } else { *offset + 1 };
+                        let last = offset.saturating_add(*page_bytes);
+                        ui.label(format!(
+                            "Bytes {}?{} of {} (streamed pages)",
+                            first, last, total_size
+                        ));
+                    });
                     ui.label("Text selection and copying are disabled in the Secure Viewer.");
                     ui.separator();
                     egui::ScrollArea::both()
+                        .id_salt("secure-text-viewer")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(text.as_str()).monospace().size(14.0),
+                                    RichText::new(page.as_str()).monospace().size(14.0),
                                 )
                                 .selectable(false)
                                 .wrap(),
@@ -278,35 +308,38 @@ impl CryptoSneakerApp {
                         });
                 }
                 ViewerContent::Pdf {
-                    pages,
                     page,
                     total_pages,
+                    texture,
+                    error,
+                    ..
                 } => {
                     ui.horizontal(|ui| {
-                        if ui.button("◀ Previous").clicked() && *page > 0 {
-                            *page -= 1;
+                        if ui
+                            .add_enabled(*page > 0, egui::Button::new("? Previous"))
+                            .clicked()
+                        {
+                            pdf_target = Some(*page - 1);
                         }
                         ui.label(format!(
-                            "Page {} of {} ({} rendered in RAM)",
+                            "Page {} of {} (rendered on demand)",
                             *page + 1,
-                            *total_pages,
-                            pages.len()
+                            *total_pages
                         ));
-                        if ui.button("Next ▶").clicked() && *page + 1 < pages.len() {
-                            *page += 1;
-                        }
-                        if *total_pages > pages.len() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Only the first {} pages are rendered.",
-                                    pages.len()
-                                ))
-                                .color(Color32::from_rgb(251, 191, 36)),
-                            );
+                        if ui
+                            .add_enabled(*page + 1 < *total_pages, egui::Button::new("Next ?"))
+                            .clicked()
+                        {
+                            pdf_target = Some(*page + 1);
                         }
                     });
                     ui.separator();
-                    if let Some(texture) = pages.get(*page) {
+                    if let Some(render_error) = error {
+                        ui.label(
+                            RichText::new(format!("Could not render this page: {render_error}"))
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    } else if let Some(texture) = texture {
                         let available = ui.available_size();
                         let texture_size = texture.resolution_vec2();
                         let scale = (available.x / texture_size.x.max(1.0))
@@ -319,16 +352,99 @@ impl CryptoSneakerApp {
                                 target,
                             )));
                         });
+                    } else {
+                        ui.label("This page has no renderable content.");
                     }
                 }
             }
         }
 
+        if close {
+            self.viewer = None;
+            return;
+        }
         if show_again {
             self.show_again();
         }
+        if let Some(next) = text_action {
+            if next {
+                self.viewer_text_next();
+            } else {
+                self.viewer_text_previous();
+            }
+        }
+        if let Some(target) = pdf_target {
+            self.viewer_pdf_go_to(target, &ctx);
+        }
+    }
+
+    fn editor_panel(&mut self, ui: &mut egui::Ui) {
+        let mut save = false;
+        let mut close = false;
+        if let Some(editor) = self.editor.as_mut() {
+            let is_new = editor.disk_path.is_none();
+            ui.horizontal(|ui| {
+                ui.heading(if is_new {
+                    "Text Editor - new file"
+                } else {
+                    "Text Editor"
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close (discard unsaved)").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .button(RichText::new("Save encrypted").strong())
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                });
+            });
+            if is_new {
+                ui.horizontal(|ui| {
+                    ui.label("Virtual path:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.path_input)
+                            .hint_text("note.txt or Docs/note.md")
+                            .desired_width(360.0),
+                    );
+                });
+            } else {
+                ui.label(format!("Editing: {}", editor.path_input));
+            }
+            ui.label(
+                "Plaintext stays in memory. Saving encrypts directly into a .vault container; no plaintext file is created. Copy/paste uses the Windows clipboard.",
+            );
+            ui.separator();
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut *editor.text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24)
+                    .hint_text("Write text here..."),
+            );
+            if response.changed() {
+                editor.dirty = true;
+            }
+            if let Some(error) = &editor.error {
+                ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+            }
+            if let Some(message) = &editor.message {
+                ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
+            }
+            if editor.dirty {
+                ui.label(
+                    RichText::new("Unsaved changes (closing or locking discards them).")
+                        .color(Color32::from_rgb(251, 191, 36)),
+                );
+            }
+        }
+        if save {
+            self.save_editor();
+        }
         if close {
-            self.viewer = None;
+            self.close_editor();
         }
     }
 
@@ -1098,7 +1214,21 @@ impl CryptoSneakerApp {
     fn explorer_panel(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<ExplorerAction> = None;
 
-        ui.heading("Vault Explorer");
+        ui.horizontal(|ui| {
+            ui.heading("Vault Explorer");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mount_label = match &self.mount {
+                    Some(mounted) => format!("Unmount {}", mounted.info().drive_path),
+                    None => "Mount Drive (WinFsp)".to_owned(),
+                };
+                if ui.button(RichText::new(mount_label).strong()).clicked() {
+                    action = Some(ExplorerAction::ToggleMount);
+                }
+                if ui.button("New text file").clicked() {
+                    action = Some(ExplorerAction::NewTextFile);
+                }
+            });
+        });
         ui.label(format!(
             "Vault folder: {}. Only valid .vault files are shown.",
             self.vault_dir.display()
@@ -1200,6 +1330,24 @@ impl CryptoSneakerApp {
                     .desired_width(70.0),
             );
         });
+        if let Some(mounted) = &self.mount {
+            let info = mounted.info();
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 58, 138))
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Work Session active: {} ? {}",
+                            info.drive_path, info.engine
+                        ))
+                        .strong(),
+                    );
+                    ui.label("Native WinFsp drive. Dirty files are persisted after ~300 ms; unmounting flushes pending writes.");
+                    ui.label("Remember: external editors on this drive are NOT hidden from screenshots, screen recording or their own local caches.");
+                });
+        }
         if let Some(status) = &self.status_message {
             ui.label(RichText::new(status).color(Color32::from_rgb(147, 197, 253)));
         }
@@ -1211,27 +1359,11 @@ impl CryptoSneakerApp {
             ui.label("No valid .vault files in this folder yet.");
             ui.label("Drop a file or folder here to encrypt it.");
         } else {
+            let tree = build_file_tree(&self.entries);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    egui::Grid::new("vault_entries")
-                        .num_columns(6)
-                        .striped(true)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Name").strong());
-                            ui.label(RichText::new("Size").strong());
-                            ui.label(RichText::new("Type").strong());
-                            ui.label(RichText::new("Added").strong());
-                            ui.label("");
-                            ui.label("");
-                            ui.end_row();
-
-                            for (index, entry) in self.entries.iter().enumerate() {
-                                entry_row(ui, index, entry, &mut action);
-                                ui.end_row();
-                            }
-                        });
+                    draw_file_tree(ui, &tree, &self.entries, &mut action);
                 });
         }
 
@@ -1273,7 +1405,12 @@ impl CryptoSneakerApp {
                 }
                 ExplorerAction::ConfirmDelete(path) => self.delete_entry(&path),
                 ExplorerAction::CancelDelete => self.pending_delete = None,
-                ExplorerAction::Select(index) => self.selected_entry = Some(index),
+                ExplorerAction::Edit(index) => self.open_editor_for_entry(index),
+                ExplorerAction::NewTextFile => self.open_new_editor(),
+                ExplorerAction::ToggleMount => {
+                    self.toggle_mount();
+                    self.selected_entry = None;
+                }
             }
         }
     }
@@ -1328,49 +1465,102 @@ enum ExplorerAction {
     RequestDelete(usize),
     ConfirmDelete(PathBuf),
     CancelDelete,
-    Select(usize),
+    Edit(usize),
+    NewTextFile,
+    ToggleMount,
 }
 
-fn entry_row(
+#[derive(Default)]
+struct FileTreeNode {
+    name: String,
+    path: String,
+    entry_index: Option<usize>,
+    is_directory: bool,
+    children: BTreeMap<String, FileTreeNode>,
+}
+
+fn build_file_tree(entries: &[VaultEntry]) -> FileTreeNode {
+    let mut root = FileTreeNode::default();
+    for (index, entry) in entries.iter().enumerate() {
+        let relative = entry.metadata.relative_path_str();
+        let parts: Vec<&str> = relative.split('/').collect();
+        let mut current = &mut root;
+        for (part_index, part) in parts.iter().enumerate() {
+            let is_last = part_index + 1 == parts.len();
+            let path = parts[..=part_index].join("/");
+            let key = part.to_lowercase();
+            if !current.children.contains_key(&key) {
+                current.children.insert(
+                    key.clone(),
+                    FileTreeNode {
+                        name: (*part).to_owned(),
+                        path: path.clone(),
+                        entry_index: None,
+                        is_directory: !is_last || entry.metadata.is_directory,
+                        children: BTreeMap::new(),
+                    },
+                );
+            }
+            let Some(next) = current.children.get_mut(&key) else {
+                break;
+            };
+            if is_last {
+                next.entry_index = Some(index);
+                next.is_directory = entry.metadata.is_directory;
+            }
+            current = next;
+        }
+    }
+    root
+}
+
+fn draw_file_tree(
     ui: &mut egui::Ui,
-    index: usize,
-    entry: &VaultEntry,
+    node: &FileTreeNode,
+    entries: &[VaultEntry],
     action: &mut Option<ExplorerAction>,
 ) {
-    let display = if entry.metadata.is_directory {
-        format!("{}/", entry.metadata.relative_path_str())
-    } else {
-        entry.metadata.relative_path_str().to_owned()
-    };
-    let selected = ui.selectable_label(false, &display).on_hover_text(&display);
-    if selected.clicked() {
-        *action = Some(ExplorerAction::Select(index));
-    }
-    ui.label(format_size(entry.metadata.original_size));
-    ui.label(&entry.metadata.mime_type);
-    ui.label(format_timestamp(entry.metadata.created_at));
-    if entry.metadata.is_directory {
-        ui.label(RichText::new("directory").weak());
-        ui.horizontal(|ui| {
-            if ui.button("Export").clicked() {
-                *action = Some(ExplorerAction::Export(index));
+    for child in node.children.values() {
+        if child.is_directory {
+            egui::CollapsingHeader::new(format!("{}/", child.name))
+                .id_salt(&child.path)
+                .default_open(false)
+                .show(ui, |ui| {
+                    if let Some(index) = child.entry_index {
+                        ui.horizontal(|ui| {
+                            if ui.button("Export folder").clicked() {
+                                *action = Some(ExplorerAction::Export(index));
+                            }
+                            if ui.button("Delete folder").clicked() {
+                                *action = Some(ExplorerAction::RequestDelete(index));
+                            }
+                        });
+                    }
+                    draw_file_tree(ui, child, entries, action);
+                    if child.children.is_empty() && child.entry_index.is_none() {
+                        ui.label(RichText::new("(empty)").weak());
+                    }
+                });
+        } else if let Some(index) = child.entry_index {
+            if let Some(entry) = entries.get(index) {
+                ui.horizontal(|ui| {
+                    ui.label(&child.name);
+                    ui.label(RichText::new(format_size(entry.metadata.original_size)).weak());
+                    if ui.button("Edit").clicked() {
+                        *action = Some(ExplorerAction::Edit(index));
+                    }
+                    if ui.button("Open").clicked() {
+                        *action = Some(ExplorerAction::Open(index));
+                    }
+                    if ui.button("Export").clicked() {
+                        *action = Some(ExplorerAction::Export(index));
+                    }
+                    if ui.button("Delete").clicked() {
+                        *action = Some(ExplorerAction::RequestDelete(index));
+                    }
+                });
             }
-            if ui.button("Delete").clicked() {
-                *action = Some(ExplorerAction::RequestDelete(index));
-            }
-        });
-    } else {
-        if ui.button("Open").clicked() {
-            *action = Some(ExplorerAction::Open(index));
         }
-        ui.horizontal(|ui| {
-            if ui.button("Export").clicked() {
-                *action = Some(ExplorerAction::Export(index));
-            }
-            if ui.button("Delete").clicked() {
-                *action = Some(ExplorerAction::RequestDelete(index));
-            }
-        });
     }
 }
 

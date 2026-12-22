@@ -11,19 +11,21 @@
 //!   optional TOTP two-factor authentication, recovery codes and persistent
 //!   failed-attempt throttling.
 //! * [`integrity`] — executable self-hash trailer verification.
+//! * [`mount`] — Work Session Mount Drive: block-backed virtual filesystem,
+//!   debounced writes, vault directory lock and native WinFsp adapter.
 //! * `win_security` (Windows only) — capture protection, threat monitoring,
 //!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
 //!   detection.
 //!
 //! On Windows, `app` and `ui` provide the `eframe` desktop application and the
-//! `CryptoSneaker` binary entry point. Mount Drive is intentionally absent
-//! from the MVP and will be rebuilt on top of the block format later.
+//! `CryptoSneaker` binary entry point.
 
 #[cfg(windows)]
 pub mod app;
 pub mod auth;
 pub mod crypto;
 pub mod integrity;
+pub mod mount;
 #[cfg(windows)]
 pub mod ui;
 pub mod vault_format;
