@@ -23,7 +23,20 @@ const DARK_BG: Color32 = Color32::from_rgb(24, 24, 28);
 
 impl eframe::App for CryptoSneakerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.flush_pending {
+            self.finish_pending_save();
+        }
+        self.poll_job(ctx);
         self.tick();
+        if self.mount.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            if self.screen != Screen::Lock {
+                self.lock_now(Some("Closing drive.".into()));
+            }
+            self.finish_pending_save();
+            if self.mount.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
         // Repaint periodically so the monitor, auto-lock and idle checks run
         // even when the user is not moving the mouse.
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -48,7 +61,9 @@ impl eframe::App for CryptoSneakerApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(DARK_BG).inner_margin(16.0))
             .show(ui, |ui| {
-                if self.editor.is_some() {
+                if let Some(job) = &self.job {
+                    job.panel(ui);
+                } else if self.editor.is_some() {
                     self.editor_panel(ui);
                 } else if self.viewer.is_some() {
                     self.viewer_panel(ui);
@@ -137,6 +152,7 @@ impl CryptoSneakerApp {
         };
 
         let mut panic = false;
+        let mut lock = false;
         let mut show_again = false;
         egui::Frame::new()
             .fill(color)
@@ -150,12 +166,13 @@ impl CryptoSneakerApp {
                             && ui
                                 .button(RichText::new("Panic Lock").strong())
                                 .on_hover_text(
-                                    "Wipe in-memory views and caches, then erase the master key",
+                                    "Disconnect immediately and discard pending drive writes and unsaved edits",
                                 )
                                 .clicked()
                         {
                             panic = true;
                         }
+                        if self.screen==Screen::Explorer && ui.button("Lock").on_hover_text("Save pending drive writes and lock. Unsaved editor text is discarded.").clicked(){lock=true;}
                         if alert && ui.button("Show again").clicked() {
                             show_again = true;
                         }
@@ -193,7 +210,9 @@ impl CryptoSneakerApp {
             self.show_again();
         }
         if panic {
-            self.lock_now(Some("Locked with Panic Lock.".to_owned()));
+            self.panic_lock();
+        } else if lock {
+            self.lock_now(Some("Vault locked.".into()));
         }
     }
 
@@ -778,6 +797,17 @@ impl CryptoSneakerApp {
     }
 
     fn lock_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(mounted) = &self.mount {
+            ui.heading("Drive disconnected. Saving pending changes.");
+            if !self.flush_pending {
+                ui.label(self.lock_reason.as_deref().unwrap_or("Save failed."));
+                ui.label(format!("{} pending files. Data and key remain in memory until saved. Panic Lock discards pending writes.",mounted.fs().dirty_count()));
+                if ui.button("Retry save").clicked() {
+                    self.flush_pending = true;
+                }
+            }
+            return;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.lock.pending_reset.is_some() {
                 self.reset_totp_panel(ui);
@@ -815,6 +845,7 @@ impl CryptoSneakerApp {
             let keyfile_enabled = config.keyfile_enabled();
             let totp_enabled = config.totp_enabled();
 
+            ui.checkbox(&mut self.scan_only,"Open Vault Doctor only (no move recovery or expiry cleanup)");
             ui.label("Master password");
             let mut password_changed = false;
             ui.horizontal(|ui| {
@@ -1212,6 +1243,28 @@ impl CryptoSneakerApp {
     }
 
     fn explorer_panel(&mut self, ui: &mut egui::Ui) {
+        self.doctor.space_label(ui);
+        if self.doctor.open {
+            if let Some(key) = &self.master_key {
+                if self.doctor.panel(ui, &self.vault_dir, key) {
+                    if self.doctor.isolated {
+                        self.lock_now(None);
+                    } else {
+                        self.doctor.open = false;
+                    }
+                }
+            }
+            return;
+        }
+        if self.read_errors > 0 {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                format!(
+                    "{} entries could not be read. Run Vault Doctor.",
+                    self.read_errors
+                ),
+            );
+        }
         let mut action: Option<ExplorerAction> = None;
 
         ui.horizontal(|ui| {
@@ -1224,7 +1277,10 @@ impl CryptoSneakerApp {
                 if ui.button(RichText::new(mount_label).strong()).clicked() {
                     action = Some(ExplorerAction::ToggleMount);
                 }
-                if ui.button("New text file").clicked() {
+                if self.mount.is_none() && ui.button("Vault Doctor").clicked() {
+                    self.doctor.open = true;
+                }
+                if self.mount.is_none() && ui.button("New text file").clicked() {
                     action = Some(ExplorerAction::NewTextFile);
                 }
             });
@@ -1344,12 +1400,54 @@ impl CryptoSneakerApp {
                         ))
                         .strong(),
                     );
+                    ui.label(format!("Pending files: {}",mounted.fs().dirty_count()));
+                    if let Some(error)=mounted.fs().last_error(){ui.colored_label(Color32::LIGHT_RED,error);}
                     ui.label("Native WinFsp drive. Dirty files are persisted after ~300 ms; unmounting flushes pending writes.");
                     ui.label("Remember: external editors on this drive are NOT hidden from screenshots, screen recording or their own local caches.");
                 });
         }
         if let Some(status) = &self.status_message {
             ui.label(RichText::new(status).color(Color32::from_rgb(147, 197, 253)));
+        }
+        if self.mount.is_some() {
+            ui.label("Use the mounted drive for file operations. Unmount to refresh the explorer or run Vault Doctor.");
+            if matches!(action, Some(ExplorerAction::ToggleMount)) {
+                self.toggle_mount();
+                self.selected_entry = None;
+            }
+            return;
+        }
+        if let Some(sources) = &self.pending_source_delete {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(127, 29, 29))
+                .corner_radius(6.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Encryption finished. Delete the original plaintext file(s)/folder(s)?",
+                        )
+                        .strong(),
+                    );
+                    for (source, _) in sources.iter().take(6) {
+                        ui.label(format!("• {}", source.display()));
+                    }
+                    if sources.len() > 6 {
+                        ui.label(format!("... and {} more", sources.len() - 6));
+                    }
+                    ui.label("Each file is verified against its encrypted copy before overwriting and deletion. Changed or unverified files are kept. Overwriting is best effort on SSDs. This cannot be undone.");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Overwrite originals and delete").strong())
+                            .clicked()
+                        {
+                            action = Some(ExplorerAction::ConfirmDeleteSources);
+                        }
+                        if ui.button("Keep originals").clicked() {
+                            action = Some(ExplorerAction::CancelDeleteSources);
+                        }
+                    });
+                });
         }
         ui.label("Drag and drop files or folders anywhere on this window to encrypt them into the vault.");
         ui.separator();
@@ -1405,6 +1503,8 @@ impl CryptoSneakerApp {
                 }
                 ExplorerAction::ConfirmDelete(path) => self.delete_entry(&path),
                 ExplorerAction::CancelDelete => self.pending_delete = None,
+                ExplorerAction::ConfirmDeleteSources => self.delete_pending_sources(),
+                ExplorerAction::CancelDeleteSources => self.cancel_pending_source_delete(),
                 ExplorerAction::Edit(index) => self.open_editor_for_entry(index),
                 ExplorerAction::NewTextFile => self.open_new_editor(),
                 ExplorerAction::ToggleMount => {
@@ -1465,6 +1565,8 @@ enum ExplorerAction {
     RequestDelete(usize),
     ConfirmDelete(PathBuf),
     CancelDelete,
+    ConfirmDeleteSources,
+    CancelDeleteSources,
     Edit(usize),
     NewTextFile,
     ToggleMount,

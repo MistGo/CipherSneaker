@@ -671,3 +671,382 @@ fn mounted_vault_mount_either_mounts_or_cleans_up_when_winfsp_is_missing() {
         Err(other) => panic!("unexpected mount failure: {other}"),
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn failed_replace_preserves_target_and_retry_commits() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new("failed-replace");
+    let vault = open_vault(&dir);
+    let old = vault.create("target", false).unwrap();
+    let new = vault.create("new", false).unwrap();
+    vault.write(old, Some(0), b"old", false).unwrap();
+    vault.write(new, Some(0), b"new", false).unwrap();
+    vault.flush_all().unwrap();
+    let path = vault.lock_state().unwrap().nodes[&old]
+        .disk_path
+        .clone()
+        .unwrap();
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert!(vault.rename(new, "target", true).is_err());
+    assert_eq!(vault.lookup("target").unwrap(), old);
+    assert_eq!(vault.lookup("new").unwrap(), new);
+    assert_eq!(
+        decrypt_file(&master_key(), &path).unwrap().plaintext(),
+        b"old"
+    );
+    drop(guard);
+    vault.rename(new, "target", true).unwrap();
+    assert_eq!(
+        decrypt_file(&master_key(), &path).unwrap().plaintext(),
+        b"new"
+    );
+    let reopened = open_vault(&dir);
+    assert!(reopened.lookup("new").is_err());
+    assert_eq!(
+        reopened
+            .read(reopened.lookup("target").unwrap(), 0, 3)
+            .unwrap()
+            .as_slice(),
+        b"new"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn stopped_session_can_retry_failed_flush_before_releasing_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new("save-retry");
+    let vault = open_vault(&dir);
+    let id = vault.create("data", false).unwrap();
+    vault.write(id, Some(0), b"old", false).unwrap();
+    vault.flush_all().unwrap();
+    let path = vault.lock_state().unwrap().nodes[&id]
+        .disk_path
+        .clone()
+        .unwrap();
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    vault.write(id, Some(0), b"new", false).unwrap();
+    let mut session = MountedVault {
+        fs: vault,
+        driver: None,
+        worker: None,
+        lock: Some(Arc::new(VaultLock::acquire(&dir.path).unwrap())),
+        info: MountInfo {
+            drive_path: String::new(),
+            engine: "test",
+            winfsp: false,
+        },
+        stopped: AtomicBool::new(false),
+    };
+    assert!(session.try_unmount().is_err());
+    assert!(VaultLock::acquire(&dir.path).is_err());
+    assert_eq!(session.fs().dirty_count(), 1);
+    assert!(session.fs().last_error().is_some());
+    drop(guard);
+    session.try_unmount().unwrap();
+    assert!(VaultLock::acquire(&dir.path).is_ok());
+    assert_eq!(
+        decrypt_file(&master_key(), &path).unwrap().plaintext(),
+        b"new"
+    );
+}
+
+#[test]
+fn interrupted_moves_recover_before_mount_at_every_publication_boundary() {
+    // Two files and their directory. Simulate process loss after each write
+    // and after each removal, including another restart after recovery.
+    for step in 0..=6 {
+        let dir = TestDir::new("recover-tree");
+        let key = master_key();
+        let make = |prefix: &str, i: usize| {
+            let (meta, bytes) = if i == 0 {
+                (VaultMetadata::directory(prefix, 1).unwrap(), Vec::new())
+            } else {
+                let leaf = format!("{i}.txt");
+                (
+                    VaultMetadata::new(&leaf, 1, 1, "text/plain")
+                        .unwrap()
+                        .with_relative_path(format!("{prefix}/{leaf}"))
+                        .unwrap(),
+                    vec![i as u8],
+                )
+            };
+            vault_format::encrypt_bytes(&key, &bytes, &meta).unwrap()
+        };
+        let mut records = Vec::new();
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            let old = dir.path.join(format!("old{i}.vault"));
+            let new = dir.path.join(format!("new{i}.vault"));
+            fs::write(&old, make("old", i)).unwrap();
+            let bytes = make("new", i);
+            records.push(transaction::Record::new(Some(&old), &new, &bytes).unwrap());
+            paths.push((old, new, bytes));
+        }
+        transaction::begin(&dir.path, &key, &records).unwrap();
+        for (_, new, bytes) in paths.iter().take(step) {
+            fs::write(new, bytes).unwrap();
+        }
+        for (old, _, _) in paths.iter().take(step.saturating_sub(3)) {
+            fs::remove_file(old).unwrap();
+        }
+        let preview = crate::doctor::scan(&dir.path, &key, false, &Default::default()).unwrap();
+        assert!(preview
+            .issues
+            .iter()
+            .any(|issue| issue.contains("Interrupted move")));
+        assert!(transaction::pending(&dir.path).unwrap());
+        for _ in 0..2 {
+            let vault = open_vault(&dir);
+            let (kept, gone) = if step < 3 {
+                ("old", "new")
+            } else {
+                ("new", "old")
+            };
+            assert!(vault.lookup(gone).is_err());
+            for i in 1..3 {
+                let id = vault.lookup(&format!("{kept}/{i}.txt")).unwrap();
+                assert_eq!(vault.read(id, 0, 1).unwrap().as_slice(), &[i]);
+            }
+            assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 3);
+        }
+    }
+}
+
+#[test]
+fn recovery_refuses_wrong_key_changed_files_and_torn_journal() {
+    let dir = TestDir::new("move-conflict");
+    let old = dir.path.join("old.vault");
+    let new = dir.path.join("new.vault");
+    fs::write(&old, b"original").unwrap();
+    let record = transaction::Record::new(Some(&old), &new, b"expected").unwrap();
+    transaction::begin(&dir.path, &master_key(), &[record]).unwrap();
+    fs::write(&new, b"unexpected").unwrap();
+    assert!(transaction::recover(&dir.path, &MasterKey::from_bytes([1; 32])).is_err());
+    assert!(transaction::recover(&dir.path, &master_key()).is_err());
+    assert_eq!(fs::read(&new).unwrap(), b"unexpected");
+    fs::write(&new, b"expected").unwrap();
+    fs::write(dir.path.join(".cryptosneaker-move"), b"torn").unwrap();
+    assert!(transaction::recover(&dir.path, &master_key()).is_err());
+    assert_eq!(fs::read(&old).unwrap(), b"original");
+}
+
+#[test]
+fn doctor_distinguishes_payload_damage_and_missing_files_without_modification() {
+    use crate::doctor::{scan, Progress};
+    let dir = TestDir::new("doctor");
+    let vault = open_vault(&dir);
+    let id = vault.create("report.txt", false).unwrap();
+    vault.write(id, Some(0), b"body", false).unwrap();
+    vault.flush_all().unwrap();
+    let file = vault.lock_state().unwrap().nodes[&id]
+        .disk_path
+        .clone()
+        .unwrap();
+    let run = |full| scan(&dir.path, &master_key(), full, &Progress::default()).unwrap();
+    let report = run(true);
+    assert_eq!(report.good, 1);
+    assert!(report.previous.is_none());
+    assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    report.save(&dir.path, &master_key()).unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let header = u32::from_be_bytes(bytes[66..70].try_into().unwrap()) as usize;
+    bytes[vault_format::FIXED_PREFIX_LEN + header + vault_format::BLOCK_RECORD_HEADER_LEN] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    let quick = run(false);
+    assert_eq!(quick.good, 1);
+    assert_eq!(quick.previous, Some(report.time()));
+    assert!(!quick.can_save());
+    let full = run(true);
+    assert_eq!((full.good, full.invalid), (0, 1));
+    assert!(!full.can_save());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    bytes.pop();
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(run(false).invalid, 1);
+    fs::remove_file(file).unwrap();
+    assert_eq!(run(true).missing, 1);
+    fs::write(dir.path.join(".cryptosneaker-inventory"), b"damaged").unwrap();
+    assert_eq!(run(true).invalid, 1);
+}
+
+#[test]
+fn doctor_reports_duplicates_expiry_and_cancellation() {
+    use crate::doctor::{scan, Progress};
+    let dir = TestDir::new("doctor-expiry");
+    let key = master_key();
+    for (i, name) in ["a.txt", "A.TXT", "old.txt"].iter().enumerate() {
+        let mut meta = VaultMetadata::new(*name, 1, 1, "text/plain").unwrap();
+        if i == 2 {
+            meta = meta.with_expires_at(2).unwrap();
+        }
+        fs::write(
+            dir.path.join(format!("{i}.vault")),
+            vault_format::encrypt_bytes(&key, b"x", &meta).unwrap(),
+        )
+        .unwrap();
+    }
+    let progress = Progress::default();
+    let report = scan(&dir.path, &key, true, &progress).unwrap();
+    assert_eq!(
+        (
+            report.checked,
+            report.good,
+            report.expired,
+            report.duplicates
+        ),
+        (3, 2, 1, 1)
+    );
+    assert!(!report.can_save());
+    progress.cancel.store(true, Ordering::Relaxed);
+    assert!(scan(&dir.path, &key, true, &progress).is_err());
+    assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn move_with_busy_source_finishes_cleanup_after_restart() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new("recover-busy");
+    let vault = open_vault(&dir);
+    let tree = vault.create("tree", true).unwrap();
+    let file = vault.create("tree/a", false).unwrap();
+    vault.write(file, Some(0), b"data", false).unwrap();
+    vault.flush_all().unwrap();
+    let old = vault.lock_state().unwrap().nodes[&file]
+        .disk_path
+        .clone()
+        .unwrap();
+    let busy = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&old)
+        .unwrap();
+    vault.rename(tree, "moved", false).unwrap();
+    assert!(transaction::pending(&dir.path).unwrap());
+    assert!(vault.last_error().is_some());
+    assert!(vault.create("blocked", false).is_err());
+    drop(vault);
+    drop(busy);
+    let reopened = open_vault(&dir);
+    assert!(!old.exists());
+    assert!(!transaction::pending(&dir.path).unwrap());
+    assert!(reopened.lookup("tree").is_err());
+    let id = reopened.lookup("moved/a").unwrap();
+    assert_eq!(reopened.read(id, 0, 4).unwrap().as_slice(), b"data");
+}
+
+#[test]
+fn doctor_groups_verified_content_and_measures_growth_without_exporting_names() {
+    use crate::doctor::{scan, Progress};
+    let dir = TestDir::new("stats");
+    let key = master_key();
+    let run = |full| scan(&dir.path, &key, full, &Progress::default()).unwrap();
+    let marker = VaultMetadata::directory("private-folder", 1).unwrap();
+    let encrypted = vault_format::encrypt_bytes(&key, &[], &marker).unwrap();
+    let mut total = encrypted.len() as u64;
+    fs::write(dir.path.join("folder.vault"), encrypted).unwrap();
+    let mut savings = 0;
+    for (index, byte) in [7, 7, 8].into_iter().enumerate() {
+        let meta =
+            VaultMetadata::new(format!("private-{index}.txt"), 100_000, 1, "text/plain").unwrap();
+        let options = EncryptOptions {
+            compress: index != 0,
+            ..Default::default()
+        };
+        let (bytes, stats) =
+            vault_format::encrypt_bytes_with_report(&key, &vec![byte; 100_000], &meta, options)
+                .unwrap();
+        total += bytes.len() as u64;
+        savings += stats.saved_bytes;
+        fs::write(dir.path.join(format!("opaque-{index}.vault")), bytes).unwrap();
+    }
+    let quick = run(false);
+    assert!(quick.groups.is_empty());
+    assert_eq!(quick.stats.compression_saved_bytes, savings);
+    assert!(savings > 0);
+    let mut r = run(true);
+    assert_eq!((r.stats.files, r.stats.directories), (3, 1));
+    assert_eq!(r.stats.original_bytes, 300_000);
+    assert_eq!(r.stats.container_bytes, total);
+    assert_eq!(r.stats.compression_saved_bytes, savings);
+    assert_eq!(r.groups.len(), 1);
+    assert_eq!(r.groups[0].size, 100_000);
+    assert_eq!(
+        r.groups[0]
+            .names
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>(),
+        ["private-0.txt", "private-1.txt"]
+    );
+    r.save(&dir.path, &key).unwrap();
+    r.issues.push("sensitive diagnostic detail".into());
+    let json = r.portable_json(Some(true));
+    let output: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(output["duplicate_groups"], 1);
+    assert_eq!(output["low_space"], true);
+    assert_eq!(output["storage"]["original_bytes"], 300_000);
+    for marker in [
+        "private-",
+        "opaque-",
+        "sensitive",
+        "folder.vault",
+        "digest",
+        "sha256",
+    ] {
+        assert!(!json.contains(marker));
+    }
+    let extra = dir.path.join("added.vault");
+    let bytes = vault_format::encrypt_bytes(
+        &key,
+        &[],
+        &VaultMetadata::new("empty", 0, 1, "text/plain").unwrap(),
+    )
+    .unwrap();
+    fs::write(&extra, &bytes).unwrap();
+    assert_eq!(
+        run(false).stats.change_since_inventory,
+        Some(bytes.len() as i128)
+    );
+    fs::remove_file(extra).unwrap();
+    let removed = dir.path.join("opaque-1.vault");
+    let len = removed.metadata().unwrap().len();
+    fs::remove_file(removed).unwrap();
+    let smaller = run(true);
+    assert_eq!(smaller.stats.change_since_inventory, Some(-i128::from(len)));
+    assert!(smaller.groups.is_empty());
+}
+
+#[test]
+fn doctor_excludes_corrupt_copies_and_expired_files_from_duplicates() {
+    use crate::doctor::{scan, Progress};
+    let dir = TestDir::new("duplicate-filters");
+    let key = master_key();
+    for i in 0..3 {
+        let mut meta = VaultMetadata::new(format!("file{i}"), 3, 1, "text/plain").unwrap();
+        if i == 1 {
+            meta = meta.with_expires_at(2).unwrap();
+        }
+        let mut bytes = vault_format::encrypt_bytes(&key, b"abc", &meta).unwrap();
+        if i == 2 {
+            let header = u32::from_be_bytes(bytes[66..70].try_into().unwrap()) as usize;
+            bytes[vault_format::FIXED_PREFIX_LEN
+                + header
+                + vault_format::BLOCK_RECORD_HEADER_LEN] ^= 1;
+        }
+        fs::write(dir.path.join(format!("{i}.vault")), bytes).unwrap();
+    }
+    let r = scan(&dir.path, &key, true, &Progress::default()).unwrap();
+    assert_eq!((r.good, r.invalid, r.expired, r.stats.files), (1, 1, 1, 1));
+    assert!(r.groups.is_empty());
+}

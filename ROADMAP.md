@@ -143,10 +143,9 @@ format and can land before the 1.0 freeze.
 
 ## Next steps after 1.0 preparation
 
-1. **Streaming export and background decoding.** Export large files without
-   loading the whole plaintext into RAM; move large PDF/image rendering off the
-   UI thread. Text viewing is already paged by 1 MiB range reads and PDF pages
-   render on demand.
+1. **Streaming export and background decoding.** Implemented in stage 0.4,
+   including cancellable import and export, on-demand PDF rendering and
+   bounded range index caches. See README for the limits of cancellation.
 2. **Release hardening.** Authenticode signing, publishing the Ed25519 release
    key/signature, reproducible builds and dependency audit in CI.
 3. **Public threat model and third-party security review.**

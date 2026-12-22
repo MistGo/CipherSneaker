@@ -1,7 +1,7 @@
 //! Application state and workflows for the CryptoSneaker desktop application.
 
 use std::fs;
-use std::io::Write;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,10 +17,10 @@ use crate::crypto::{self, KdfParams, MasterKey};
 use crate::integrity::{self, IntegrityStatus};
 use crate::mount::MountedVault;
 use crate::vault_format::{
-    decrypt_file, decrypt_file_range, encrypt_bytes_with_options, encrypt_directory_marker,
-    encrypt_file_with_options, metadata_for_path_with_relative, read_metadata_from_file,
-    secure_delete_file, unix_timestamp_now, write_atomic_file, CipherSuite, EncryptOptions,
-    EncryptReport, VaultMetadata,
+    decrypt_file, encrypt_bytes_with_options, encrypt_directory_marker,
+    metadata_for_path_with_relative, read_metadata_from_file, secure_delete_file,
+    unix_timestamp_now, write_atomic_file, CipherSuite, EncryptOptions, EncryptReport, RangeCache,
+    VaultMetadata,
 };
 use crate::win_security::{self, SecurityEvent, SecurityState, ThreatMonitor};
 
@@ -82,7 +82,7 @@ pub enum ViewerContent {
     /// Lazily rendered PDF document; only the current page texture is kept.
     Pdf {
         /// Parsed PDF with zeroizing backing bytes.
-        pdf: hayro::hayro_syntax::Pdf,
+        pdf: Arc<hayro::hayro_syntax::Pdf>,
         /// Zero-based current page.
         page: usize,
         /// Total number of pages in the document.
@@ -356,6 +356,9 @@ pub struct CryptoSneakerApp {
     pub selected_entry: Option<usize>,
     /// Pending delete confirmation path.
     pub pending_delete: Option<PathBuf>,
+    /// Originals from the last successful import, waiting for the user to
+    /// confirm whether they should be securely deleted.
+    pub(crate) pending_source_delete: Option<Vec<(PathBuf, SourceSnapshot)>>,
     /// Active Secure Viewer.
     pub viewer: Option<SecureViewer>,
     /// Active internal text editor.
@@ -364,6 +367,7 @@ pub struct CryptoSneakerApp {
     pub master_key: Option<Arc<MasterKey>>,
     /// Active Work Session Mount Drive.
     pub mount: Option<MountedVault>,
+    session_lock: Option<Arc<crate::mount::VaultLock>>,
     /// Background threat monitor.
     pub monitor: Option<ThreatMonitor>,
     /// Latest monitor state snapshot.
@@ -378,6 +382,12 @@ pub struct CryptoSneakerApp {
     pub import_ttl_days: String,
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
+    pub(crate) flush_pending: bool,
+    pub(crate) doctor: doctor_ui::Doctor,
+    range_cache: RangeCache,
+    pub(crate) job: Option<jobs::Job>,
+    pub(crate) scan_only: bool,
+    pub(crate) read_errors: usize,
     /// Capture protection was successfully enabled.
     pub capture_protection_ok: bool,
     /// Capture protection error text, if any.
@@ -442,10 +452,12 @@ impl CryptoSneakerApp {
             entries: Vec::new(),
             selected_entry: None,
             pending_delete: None,
+            pending_source_delete: None,
             viewer: None,
             editor: None,
             master_key: None,
             mount: None,
+            session_lock: None,
             monitor,
             security: SecurityState::default(),
             monitor_error,
@@ -453,6 +465,12 @@ impl CryptoSneakerApp {
             compress_imports: true,
             import_ttl_days: String::new(),
             lock_reason: None,
+            flush_pending: false,
+            doctor: Default::default(),
+            range_cache: RangeCache::default(),
+            job: None,
+            scan_only: false,
+            read_errors: 0,
             capture_protection_ok,
             capture_warning,
             integrity: integrity::verify_own_executable(),
@@ -521,6 +539,7 @@ impl CryptoSneakerApp {
         }
 
         if self.master_key.is_some() && self.screen == Screen::Explorer {
+            self.doctor.refresh_space(&self.vault_dir);
             if let Some(hwnd) = self.hwnd {
                 if win_security::is_window_minimized(hwnd) {
                     self.lock_now(Some("Locked because the window was minimized".to_owned()));
@@ -535,7 +554,11 @@ impl CryptoSneakerApp {
                     return;
                 }
             }
-            if self.last_refresh.elapsed() >= Duration::from_secs(3) && self.mount.is_none() {
+            if self.last_refresh.elapsed() >= Duration::from_secs(3)
+                && self.mount.is_none()
+                && self.job.is_none()
+                && !self.doctor.open
+            {
                 self.last_refresh = Instant::now();
                 self.refresh_entries();
             }
@@ -560,19 +583,28 @@ impl CryptoSneakerApp {
 
     /// Re-reads the list of valid `.vault` files using header-only reads.
     pub fn refresh_entries(&mut self) {
+        if self.doctor.open || self.mount.is_some() {
+            return;
+        }
         let Some(key) = &self.master_key else {
             self.entries.clear();
             return;
         };
 
         let mut entries = Vec::new();
+        self.read_errors = 0;
         if let Ok(directory) = fs::read_dir(&self.vault_dir) {
-            for entry in directory.flatten() {
+            for entry in directory {
+                let Ok(entry) = entry else {
+                    self.read_errors += 1;
+                    continue;
+                };
                 let path = entry.path();
-                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                if !crate::vault_format::has_vault_extension(&path) {
                     continue;
                 }
-                if !crate::vault_format::has_vault_extension(&path) {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    self.read_errors += 1;
                     continue;
                 }
                 if let Ok(metadata) = read_metadata_from_file(key, &path) {
@@ -580,8 +612,12 @@ impl CryptoSneakerApp {
                         disk_path: path,
                         metadata,
                     });
+                } else {
+                    self.read_errors += 1;
                 }
             }
+        } else {
+            self.read_errors += 1;
         }
         entries.sort_by(|left, right| {
             left.metadata
@@ -628,92 +664,163 @@ impl CryptoSneakerApp {
             suite: CipherSuite::default(),
             compress: self.compress_imports,
         };
-        let mut stats = ImportTreeStats::default();
-        let mut errors = Vec::new();
+        let paths = paths.to_vec();
+        let vault_dir = self.vault_dir.clone();
+        self.pending_source_delete = None;
+        self.begin_job("Importing files", 0, move |progress| {
+            let mut stats = ImportTreeStats::default();
+            let mut errors = Vec::new();
+            // Only originals that were imported without any error may be offered
+            // for deletion; a previous unanswered prompt is dropped (originals are
+            // kept by default).
 
-        for source in paths {
-            let metadata = match fs::symlink_metadata(source) {
-                Ok(metadata) => metadata,
-                Err(error) => {
+            let mut delete_candidates = Vec::new();
+
+            for source in &paths {
+                progress.check()?;
+                if let Err(error) = verified::check_location(source, &vault_dir) {
                     errors.push(format!("{}: {error}", source.display()));
                     continue;
                 }
-            };
-            let file_type = metadata.file_type();
-            if file_type.is_symlink() {
-                errors.push(format!(
-                    "{}: symbolic links are not imported",
-                    source.display()
-                ));
-            } else if file_type.is_dir() {
-                let directory_stats = import_directory_tree(
-                    &key,
-                    &self.vault_dir,
-                    source,
-                    options,
-                    expires_at,
-                    &mut errors,
-                );
-                stats.files += directory_stats.files;
-                stats.directories += directory_stats.directories;
-                stats.files_checked_for_compression +=
-                    directory_stats.files_checked_for_compression;
-                stats.compression_saved_bytes += directory_stats.compression_saved_bytes;
-                stats.files_without_compression_benefit +=
-                    directory_stats.files_without_compression_benefit;
-            } else if file_type.is_file() {
-                match import_file_entry(&key, &self.vault_dir, source, None, options, expires_at) {
-                    Ok(report) => {
-                        stats.files += 1;
-                        record_import_report(&mut stats, &report);
+                let metadata = match fs::symlink_metadata(source) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", source.display()));
+                        continue;
                     }
-                    Err(error) => errors.push(format!("{}: {error}", source.display())),
+                };
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    errors.push(format!(
+                        "{}: symbolic links are not imported",
+                        source.display()
+                    ));
+                } else if file_type.is_dir() {
+                    let errors_before = errors.len();
+                    let directory_stats = import_directory_tree(
+                        &key,
+                        &vault_dir,
+                        source,
+                        options,
+                        expires_at,
+                        &mut errors,
+                        progress,
+                    );
+                    stats.files += directory_stats.files;
+                    stats.directories += directory_stats.directories;
+                    stats.files_checked_for_compression +=
+                        directory_stats.files_checked_for_compression;
+                    stats.compression_saved_bytes += directory_stats.compression_saved_bytes;
+                    stats.files_without_compression_benefit +=
+                        directory_stats.files_without_compression_benefit;
+                    if errors.len() == errors_before {
+                        delete_candidates.push((source.clone(), directory_stats.sources));
+                    }
+                } else if file_type.is_file() {
+                    match import_file_entry(
+                        &key, &vault_dir, source, None, options, expires_at, progress,
+                    ) {
+                        Ok((report, receipt)) => {
+                            stats.files += 1;
+                            record_import_report(&mut stats, &report);
+                            let mut snapshot = SourceSnapshot::default();
+                            snapshot.insert(source.clone(), receipt);
+                            delete_candidates.push((source.clone(), snapshot));
+                        }
+                        Err(error) => errors.push(format!("{}: {error}", source.display())),
+                    }
+                } else {
+                    errors.push(format!(
+                        "{}: not a regular file or directory",
+                        source.display()
+                    ));
                 }
-            } else {
-                errors.push(format!(
-                    "{}: not a regular file or directory",
-                    source.display()
-                ));
             }
-        }
 
-        self.refresh_entries();
-        let mut summary = format!(
-            "Imported {} file(s) and {} director{}.",
-            stats.files,
-            stats.directories,
-            if stats.directories == 1 { "y" } else { "ies" }
-        );
-        if stats.files > 0 {
-            if self.compress_imports {
-                if stats.compression_saved_bytes > 0 {
-                    summary.push_str(&format!(
-                        " Compression saved {} bytes.",
-                        stats.compression_saved_bytes
-                    ));
+            progress.check()?;
+            let mut summary = format!(
+                "Imported {} file(s) and {} director{}.",
+                stats.files,
+                stats.directories,
+                if stats.directories == 1 { "y" } else { "ies" }
+            );
+            if stats.files > 0 {
+                if options.compress {
+                    if stats.compression_saved_bytes > 0 {
+                        summary.push_str(&format!(
+                            " Compression saved {} bytes.",
+                            stats.compression_saved_bytes
+                        ));
+                    }
+                    if stats.files_without_compression_benefit > 0 {
+                        summary.push_str(&format!(
+                            " {} file(s) would not benefit from compression.",
+                            stats.files_without_compression_benefit
+                        ));
+                    }
+                } else {
+                    summary.push_str(" Compression disabled for this import.");
                 }
-                if stats.files_without_compression_benefit > 0 {
-                    summary.push_str(&format!(
-                        " {} file(s) would not benefit from compression.",
-                        stats.files_without_compression_benefit
-                    ));
-                }
-            } else {
-                summary.push_str(" Compression disabled for this import.");
             }
-        }
-        if let Some(expires_at) = expires_at {
-            summary.push_str(&format!(" New entries expire at Unix time {expires_at}."));
-        }
-        self.status_message = Some(if errors.is_empty() {
-            summary
-        } else {
-            format!("{summary} {} failed: {}", errors.len(), errors.join("; "))
+            if let Some(expires_at) = expires_at {
+                summary.push_str(&format!(" New entries expire at Unix time {expires_at}."));
+            }
+            if !delete_candidates.is_empty() {
+                summary.push_str(
+                    " Original file(s) are still on disk; confirm or decline deletion below.",
+                );
+            }
+            let message = if errors.is_empty() {
+                summary
+            } else {
+                format!("{summary} {} failed: {}", errors.len(), errors.join("; "))
+            };
+            Ok(jobs::Output::Imported(message, delete_candidates))
         });
     }
 
+    /// Securely deletes the original plaintext files/folders from the last
+    /// successful import after the user confirmed the prompt.
+    pub fn delete_pending_sources(&mut self) {
+        let Some(paths) = self.pending_source_delete.take() else {
+            return;
+        };
+        let mut deleted_files = 0usize;
+        let mut deleted_dirs = 0usize;
+        let mut errors = Vec::new();
+        let Some(key) = self.master_key.as_deref() else {
+            return;
+        };
+        for (path, snapshot) in &paths {
+            secure_delete_source_path(
+                key,
+                path,
+                snapshot,
+                &mut deleted_files,
+                &mut deleted_dirs,
+                &mut errors,
+            );
+        }
+        self.status_message = Some(if errors.is_empty() {
+            format!(
+                "Deleted original plaintext: {deleted_files} file(s), {deleted_dirs} folder(s) (best-effort overwrite with zeros)."
+            )
+        } else {
+            format!(
+                "Deleted original {deleted_files} file(s), {deleted_dirs} folder(s). Errors: {}",
+                errors.join("; ")
+            )
+        });
+    }
+
+    /// Keeps the original files from the last import untouched.
+    pub fn cancel_pending_source_delete(&mut self) {
+        self.pending_source_delete = None;
+        self.status_message = Some("Original file(s) kept.".to_owned());
+    }
+
     /// Opens an explorer entry in the Secure Viewer.
-    pub fn open_entry(&mut self, index: usize, ctx: &egui::Context) {
+    pub fn open_entry(&mut self, index: usize, _ctx: &egui::Context) {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
@@ -739,47 +846,23 @@ impl CryptoSneakerApp {
         let mime = metadata.mime_type.to_ascii_lowercase();
 
         let content = match viewer_kind(&metadata) {
-            Some("image") => {
-                let decrypted = match decrypt_file(key, &entry.disk_path) {
-                    Ok(decrypted) => decrypted,
-                    Err(error) => {
-                        self.status_message = Some(format!("Could not open file: {error}"));
-                        return;
-                    }
-                };
-                match load_image_texture(decrypted.plaintext(), ctx) {
-                    Ok((texture, size)) => ViewerContent::Image { texture, size },
-                    Err(error) => {
-                        self.status_message = Some(format!("Could not decode image: {error}"));
-                        return;
-                    }
-                }
-            }
-            Some("pdf") => {
-                let decrypted = match decrypt_file(key, &entry.disk_path) {
-                    Ok(decrypted) => decrypted,
-                    Err(error) => {
-                        self.status_message = Some(format!("Could not open file: {error}"));
-                        return;
-                    }
-                };
-                let (_, plaintext) = decrypted.into_parts();
-                match load_pdf_viewer(plaintext, ctx) {
-                    Ok((pdf, total_pages, texture, error)) => ViewerContent::Pdf {
-                        pdf,
-                        page: 0,
-                        total_pages,
-                        texture,
-                        error,
-                    },
-                    Err(error) => {
-                        self.status_message = Some(format!("Could not render PDF: {error}"));
-                        return;
-                    }
-                }
+            Some(kind @ ("image" | "pdf")) => {
+                let key = key.clone();
+                self.begin_job(
+                    "Opening document",
+                    metadata.original_size,
+                    move |progress| jobs::preview(key, entry, kind, progress),
+                );
+                return;
             }
             Some("text") => {
-                match open_text_viewer(key, &entry.disk_path, metadata.original_size, 0) {
+                match open_text_viewer(
+                    &mut self.range_cache,
+                    key,
+                    &entry.disk_path,
+                    metadata.original_size,
+                    0,
+                ) {
                     Ok(content) => content,
                     Err(error) => {
                         self.status_message = Some(format!("Could not open file: {error}"));
@@ -796,7 +879,7 @@ impl CryptoSneakerApp {
                     Zeroizing::new(Vec::new())
                 } else {
                     let length = metadata.original_size.min(TEXT_SNIFF_BYTES + 4);
-                    match decrypt_file_range(key, &entry.disk_path, 0, length) {
+                    match self.range_cache.read(key, &entry.disk_path, 0, length) {
                         Ok((_, bytes)) => bytes,
                         Err(error) => {
                             self.status_message = Some(format!("Could not open file: {error}"));
@@ -811,7 +894,13 @@ impl CryptoSneakerApp {
                     ));
                     return;
                 }
-                match open_text_viewer(key, &entry.disk_path, metadata.original_size, 0) {
+                match open_text_viewer(
+                    &mut self.range_cache,
+                    key,
+                    &entry.disk_path,
+                    metadata.original_size,
+                    0,
+                ) {
                     Ok(content) => content,
                     Err(error) => {
                         self.status_message = Some(format!("Could not open file: {error}"));
@@ -852,7 +941,7 @@ impl CryptoSneakerApp {
         if *page_bytes == 0 || next >= *total_size {
             return;
         }
-        match read_text_page(key, disk_path, *total_size, next) {
+        match read_text_page(&mut self.range_cache, key, disk_path, *total_size, next) {
             Ok((new_page, new_len)) => {
                 history.push(*offset);
                 *offset = next;
@@ -887,7 +976,7 @@ impl CryptoSneakerApp {
         let Some(&previous) = history.last() else {
             return;
         };
-        match read_text_page(key, disk_path, *total_size, previous) {
+        match read_text_page(&mut self.range_cache, key, disk_path, *total_size, previous) {
             Ok((new_page, new_len)) => {
                 history.pop();
                 *offset = previous;
@@ -901,121 +990,87 @@ impl CryptoSneakerApp {
     }
 
     /// Renders a specific PDF page on demand in the Secure Viewer.
-    pub fn viewer_pdf_go_to(&mut self, target: usize, ctx: &egui::Context) {
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        let ViewerContent::Pdf {
-            pdf,
-            page,
-            total_pages,
-            texture,
-            error,
-        } = &mut viewer.content
+    pub fn viewer_pdf_go_to(&mut self, target: usize, _ctx: &egui::Context) {
+        let Some(SecureViewer {
+            content: ViewerContent::Pdf {
+                pdf, total_pages, ..
+            },
+            ..
+        }) = &self.viewer
         else {
             return;
         };
         if target >= *total_pages {
             return;
         }
-        *page = target;
-        match render_pdf_page(pdf, target, ctx) {
-            Ok(rendered) => {
-                *error = if rendered.is_none() {
-                    Some(format!("Page {} has no renderable content.", target + 1))
-                } else {
-                    None
-                };
-                *texture = rendered;
-            }
-            Err(render_error) => {
-                *texture = None;
-                *error = Some(render_error);
-            }
-        }
+        let pdf = pdf.clone();
+        self.begin_job("Rendering PDF page", 0, move |progress| {
+            progress.check()?;
+            let texture = render_pdf_page(&pdf, target)?;
+            progress.check()?;
+            Ok(jobs::Output::Page(target, texture))
+        });
     }
 
-    /// Exports (decrypts) an entry to a user-selected path, or exports a whole
-    /// virtual directory tree when the selected entry is a directory marker.
+    /// Stream one verified file or a complete tree to a new destination.
     pub fn export_entry(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
+        let Some(key) = self.master_key.clone() else {
+            return;
+        };
         if entry.metadata.is_directory {
-            self.export_directory_entry(index);
-            return;
-        }
-        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
-            self.refresh_entries();
-            self.status_message = Some("This file has expired and was removed.".to_owned());
-            return;
-        }
-        let Some(key) = &self.master_key else {
-            return;
-        };
-        let Some(target) = rfd::FileDialog::new()
-            .set_file_name(&entry.metadata.original_name)
-            .save_file()
-        else {
-            return;
-        };
-        match decrypt_file(key, &entry.disk_path) {
-            Ok(decrypted) => match fs::write(&target, decrypted.plaintext()) {
-                Ok(()) => {
-                    self.status_message = Some(format!(
-                        "Exported plaintext copy to {} (AEAD and SHA-256 verified).",
+            let Some(parent) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            let root = entry.metadata.relative_path_str().to_owned();
+            let prefix = format!("{root}/");
+            let entries: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    let path = e.metadata.relative_path_str();
+                    path == root || path.starts_with(&prefix)
+                })
+                .cloned()
+                .collect();
+            let total = entries
+                .iter()
+                .fold(0u64, |sum, e| sum.saturating_add(e.metadata.original_size));
+            self.begin_job("Exporting folder", total, move |progress| {
+                let stats =
+                    jobs::export_directory_entries(&key, &entries, &root, &parent, progress)?;
+                Ok(jobs::Output::Message(format!(
+                    "Exported {} files and {} folders. Skipped {} expired entries.",
+                    stats.files, stats.directories, stats.skipped_expired
+                )))
+            });
+        } else {
+            let Some(target) = rfd::FileDialog::new()
+                .set_file_name(&entry.metadata.original_name)
+                .save_file()
+            else {
+                return;
+            };
+            self.begin_job(
+                "Exporting file",
+                entry.metadata.original_size,
+                move |progress| {
+                    jobs::export_file(&key, &entry, &target, progress)?;
+                    Ok(jobs::Output::Message(format!(
+                        "Exported verified file to {}",
                         target.display()
-                    ));
-                }
-                Err(error) => {
-                    self.status_message = Some(format!("Export failed: {error}"));
-                }
-            },
-            Err(error) => {
-                self.status_message = Some(format!("Export failed: {error}"));
-            }
+                    )))
+                },
+            );
         }
-    }
-
-    fn export_directory_entry(&mut self, index: usize) {
-        let Some(entry) = self.entries.get(index).cloned() else {
-            return;
-        };
-        let Some(key) = self.master_key.as_deref() else {
-            return;
-        };
-        let Some(parent) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let root = entry.metadata.relative_path_str().to_owned();
-        let stats = export_directory_entries(key, &self.entries, &root, &parent);
-        let mut summary = format!(
-            "Exported directory tree to {}: {} file(s), {} director{}.",
-            parent.display(),
-            stats.files,
-            stats.directories,
-            if stats.directories == 1 { "y" } else { "ies" }
-        );
-        if stats.skipped_expired > 0 {
-            summary.push_str(&format!(
-                " Skipped {} expired file(s).",
-                stats.skipped_expired
-            ));
-        }
-        if !stats.errors.is_empty() {
-            summary.push_str(&format!(
-                " {} error(s): {}",
-                stats.errors.len(),
-                stats.errors.join("; ")
-            ));
-        }
-        self.status_message = Some(summary);
-        self.refresh_entries();
     }
 
     /// Best-effort secure deletion of an entry. Deleting a directory marker
     /// also deletes every entry whose virtual path is inside that directory.
     pub fn delete_entry(&mut self, disk_path: &Path) {
+        self.range_cache.clear();
         let directory_prefix = self
             .entries
             .iter()
@@ -1061,14 +1116,17 @@ impl CryptoSneakerApp {
 
     /// Mounts or unmounts the Work Session drive through native WinFsp.
     pub fn toggle_mount(&mut self) {
-        if let Some(mounted) = self.mount.take() {
-            match mounted.normal_unmount() {
+        self.range_cache.clear();
+        if let Some(mut mounted) = self.mount.take() {
+            match mounted.try_unmount() {
                 Ok(()) => {
                     self.status_message =
                         Some("Drive unmounted. Pending changes were saved.".to_owned());
                 }
                 Err(error) => {
-                    self.status_message = Some(format!("Unmount finished with an error: {error}"));
+                    self.mount = Some(mounted);
+                    self.lock_now(Some(format!("Unmount failed: {error}")));
+                    return;
                 }
             }
             self.refresh_entries();
@@ -1078,7 +1136,11 @@ impl CryptoSneakerApp {
         let Some(key) = self.master_key.clone() else {
             return;
         };
-        match MountedVault::mount(key, &self.vault_dir) {
+        let Some(lock) = self.session_lock.clone() else {
+            self.status_message = Some("Unlock the writable vault first.".into());
+            return;
+        };
+        match MountedVault::mount_locked(key, &self.vault_dir, lock) {
             Ok(mounted) => {
                 let info = mounted.info().clone();
                 self.status_message = Some(format!(
@@ -1093,11 +1155,38 @@ impl CryptoSneakerApp {
         }
     }
 
-    /// Panic Lock: wipes all in-memory plaintext views and caches strictly
-    /// before the master key is erased. Also called for minimize and idle
-    /// auto-lock. The future mount session must unmount and wipe its caches at
-    /// the same point, before `master_key` is dropped.
+    pub(crate) fn finish_pending_save(&mut self) {
+        self.flush_pending = false;
+        if let Some(mut mounted) = self.mount.take() {
+            if let Err(error) = mounted.try_unmount() {
+                self.lock_reason = Some(format!("Write failed: {error}"));
+                self.mount = Some(mounted);
+            } else {
+                self.lock_reason = Some("Pending changes saved. Vault locked.".into());
+            }
+        }
+    }
+
+    pub(crate) fn panic_lock(&mut self) {
+        if let Some(mounted) = self.mount.take() {
+            mounted.force_unmount();
+        }
+        self.flush_pending = false;
+        self.lock_now(Some(
+            "Panic Lock. Pending writes may have been discarded.".into(),
+        ));
+    }
+
+    /// Stop the driver and hide private UI before the final flush.
     pub fn lock_now(&mut self, reason: Option<String>) {
+        let reason = if self.job.take().is_some_and(|mut job| !job.stop()) {
+            Some("Locked. Background cleanup failed. Check the export destination for partial plaintext.".to_owned())
+        } else {
+            reason
+        };
+        self.range_cache.clear();
+        self.doctor = Default::default();
+        self.scan_only = false;
         let _ = win_security::clear_clipboard(win_security::CLIPBOARD_OPEN_RETRIES);
         self.clipboard_clear_deadline = None;
         // There is nothing to lock before the first vault has been created:
@@ -1111,21 +1200,21 @@ impl CryptoSneakerApp {
             self.screen = Screen::Setup;
             return;
         }
-        // Strict lock order: stop I/O and force-unmount the WinFsp drive, wipe
-        // mount caches, then wipe viewer/explorer state, and only then erase
-        // the application master key.
-        if let Some(mounted) = self.mount.take() {
-            mounted.force_unmount();
+        if let Some(mounted) = self.mount.as_mut() {
+            mounted.stop_io();
+            self.flush_pending = true;
         }
         self.viewer = None;
         self.editor = None;
         self.entries.clear();
         self.selected_entry = None;
         self.pending_delete = None;
+        self.pending_source_delete = None;
         self.lock.clear_credentials();
         self.totp_settings.clear();
         self.setup.reset();
         self.master_key = None;
+        self.session_lock = None;
         self.lock_reason = reason;
         if let Some(monitor) = &self.monitor {
             monitor.acknowledge_screenshot();
@@ -1277,8 +1366,29 @@ impl CryptoSneakerApp {
                 self.totp_settings.clear();
                 self.screen = Screen::Explorer;
                 self.last_refresh = Instant::now();
+                if self.scan_only {
+                    self.doctor.open = true;
+                    self.doctor.isolated = true;
+                    return;
+                }
+                let recovery = (|| -> Result<_, crate::mount::MountError> {
+                    self.session_lock =
+                        Some(Arc::new(crate::mount::VaultLock::acquire(&self.vault_dir)?));
+                    crate::mount::transaction::recover(
+                        &self.vault_dir,
+                        self.master_key.as_deref().expect("unlocked"),
+                    )
+                })();
+                let mut status = match recovery {
+                    Ok(info) => info
+                        .unwrap_or("Vault unlocked. Drop files here to encrypt them.")
+                        .to_owned(),
+                    Err(error) => {
+                        self.lock_now(Some(format!("Vault unavailable: {error}. Use Vault Doctor for read-only inspection.")));
+                        return;
+                    }
+                };
                 self.refresh_entries();
-                let mut status = "Vault unlocked. Drop files here to encrypt them.".to_owned();
                 if let Some(error) = persist_error {
                     status.push_str(&format!(
                         " Warning: the attempt counter could not be saved: {error}"
@@ -1582,6 +1692,7 @@ impl CryptoSneakerApp {
 
     /// Saves the internal editor buffer directly into an encrypted `.vault`.
     pub fn save_editor(&mut self) {
+        self.range_cache.clear();
         let Some(key) = self.master_key.clone() else {
             if let Some(editor) = &mut self.editor {
                 editor.error = Some("Vault is locked.".to_owned());
@@ -1652,7 +1763,12 @@ impl CryptoSneakerApp {
 
     /// Handles drag-and-drop of files onto the explorer.
     pub fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Explorer || self.master_key.is_none() {
+        if self.screen != Screen::Explorer
+            || self.master_key.is_none()
+            || self.job.is_some()
+            || self.doctor.open
+            || self.mount.is_some()
+        {
             return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|input| {
@@ -1682,13 +1798,17 @@ impl CryptoSneakerApp {
 
 impl Drop for CryptoSneakerApp {
     fn drop(&mut self) {
+        self.job.take();
         if let Some(mounted) = self.mount.take() {
-            mounted.force_unmount();
+            if let Err(error) = mounted.normal_unmount() {
+                eprintln!("Final vault flush failed: {error}");
+            }
         }
         self.viewer = None;
         self.editor = None;
         self.entries.clear();
         self.master_key = None;
+        self.session_lock = None;
         self.lock.clear_credentials();
         self.totp_settings.clear();
         self.setup.reset();
@@ -1821,24 +1941,18 @@ pub fn viewer_kind(metadata: &VaultMetadata) -> Option<&'static str> {
     }
 }
 
-fn load_image_texture(
-    bytes: &[u8],
-    ctx: &egui::Context,
-) -> Result<(TextureHandle, [usize; 2]), String> {
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    let rgba = image.to_rgba8();
+fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let rgba = image::load_from_memory(bytes)
+        .map_err(|error| error.to_string())?
+        .into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    let texture = ctx.load_texture(
-        "cryptosneaker-secure-image",
-        color_image,
-        egui::TextureOptions::LINEAR,
-    );
-    Ok((texture, size))
+    let pixels = Zeroizing::new(rgba.into_raw());
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
 }
 
 /// Reads one zeroizing text page with an authenticated block range read.
 fn read_text_page(
+    cache: &mut RangeCache,
     key: &MasterKey,
     disk_path: &Path,
     total_size: u64,
@@ -1851,8 +1965,9 @@ fn read_text_page(
     // Request a few extra bytes so a UTF-8 code point split at the end of the
     // window can be completed instead of being cut in half.
     let request = remaining.min(TEXT_PAGE_BYTES as u64 + 4);
-    let (_, bytes) =
-        decrypt_file_range(key, disk_path, offset, request).map_err(|error| error.to_string())?;
+    let (_, bytes) = cache
+        .read(key, disk_path, offset, request)
+        .map_err(|error| error.to_string())?;
     let valid_bytes = match std::str::from_utf8(&bytes) {
         Ok(_) => bytes.len(),
         Err(error) if error.error_len().is_none() => error.valid_up_to(),
@@ -1868,12 +1983,13 @@ fn read_text_page(
 }
 
 fn open_text_viewer(
+    cache: &mut RangeCache,
     key: &MasterKey,
     disk_path: &Path,
     total_size: u64,
     offset: u64,
 ) -> Result<ViewerContent, String> {
-    let (page, page_bytes) = read_text_page(key, disk_path, total_size, offset)?;
+    let (page, page_bytes) = read_text_page(cache, key, disk_path, total_size, offset)?;
     Ok(ViewerContent::Text {
         disk_path: disk_path.to_path_buf(),
         offset,
@@ -1887,8 +2003,7 @@ fn open_text_viewer(
 fn render_pdf_page(
     pdf: &hayro::hayro_syntax::Pdf,
     page_index: usize,
-    ctx: &egui::Context,
-) -> Result<Option<TextureHandle>, String> {
+) -> Result<Option<egui::ColorImage>, String> {
     use hayro::hayro_interpret::InterpreterSettings;
     use hayro::{render_pdf, RenderSettings};
 
@@ -1910,43 +2025,17 @@ fn render_pdf_page(
     }
     let color_image =
         egui::ColorImage::from_rgba_premultiplied([width, height], pixmap.data_as_u8_slice());
-    Ok(Some(ctx.load_texture(
-        format!("cryptosneaker-secure-pdf-{page_index}"),
-        color_image,
-        egui::TextureOptions::LINEAR,
-    )))
+    Ok(Some(color_image))
 }
 
-fn load_pdf_viewer(
-    bytes: Zeroizing<Vec<u8>>,
-    ctx: &egui::Context,
-) -> Result<
-    (
-        hayro::hayro_syntax::Pdf,
-        usize,
-        Option<TextureHandle>,
-        Option<String>,
-    ),
-    String,
-> {
-    use hayro::hayro_syntax::Pdf;
-
-    let pdf = Pdf::new(Arc::new(ZeroizingPdfBytes(bytes))).map_err(|error| format!("{error:?}"))?;
-    let total_pages = pdf.pages().len();
-    if total_pages == 0 {
-        return Err("the PDF has no pages".to_owned());
-    }
-    let texture = render_pdf_page(&pdf, 0, ctx)?;
-    let error = if texture.is_none() {
-        Some("Page 1 has no renderable content.".to_owned())
-    } else {
-        None
-    };
-    Ok((pdf, total_pages, texture, error))
-}
+mod doctor_ui;
+mod jobs;
+mod verified;
+use verified::{Receipt, SourceSnapshot};
 
 #[derive(Default)]
 struct ImportTreeStats {
+    sources: SourceSnapshot,
     files: usize,
     directories: usize,
     files_checked_for_compression: usize,
@@ -1995,7 +2084,8 @@ fn import_file_entry(
     relative_path: Option<&str>,
     options: EncryptOptions,
     expires_at: Option<u64>,
-) -> Result<EncryptReport, String> {
+    progress: &jobs::Progress,
+) -> Result<(EncryptReport, Receipt), String> {
     let mut metadata = metadata_for_path_with_relative(source, None, relative_path)
         .map_err(|error| error.to_string())?;
     if let Some(expires_at) = expires_at {
@@ -2004,11 +2094,26 @@ fn import_file_entry(
             .map_err(|error| error.to_string())?;
     }
     let destination = unique_vault_path(vault_dir).map_err(|error| error.to_string())?;
-    encrypt_file_with_options(key, source, &destination, &metadata, options)
-        .map_err(|error| error.to_string())
+    let (guard, receipt) =
+        Receipt::capture(source, &destination, &metadata).map_err(|e| e.to_string())?;
+    let report = crate::vault_format::encrypt_open_file(
+        key,
+        guard,
+        &destination,
+        &metadata,
+        options,
+        &|n| {
+            progress.check().map_err(std::io::Error::other)?;
+            progress.advance(n);
+            Ok(())
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((report, receipt))
 }
 
 fn import_directory_marker(
+    source: &Path,
     key: &MasterKey,
     vault_dir: &Path,
     relative_path: &str,
@@ -2047,8 +2152,16 @@ fn import_directory_marker(
             return false;
         }
     };
+    let (_guard, receipt) = match Receipt::capture(source, &destination, &metadata) {
+        Ok(pair) => pair,
+        Err(error) => {
+            errors.push(format!("{relative_path}: {error}"));
+            return false;
+        }
+    };
     match encrypt_directory_marker(key, &destination, &metadata) {
         Ok(()) => {
+            stats.sources.insert(source.to_owned(), receipt);
             stats.directories += 1;
             true
         }
@@ -2060,10 +2173,114 @@ fn import_directory_marker(
 }
 
 struct ImportWalk<'a> {
+    progress: &'a jobs::Progress,
     key: &'a MasterKey,
     vault_dir: &'a Path,
     options: EncryptOptions,
     expires_at: Option<u64>,
+}
+
+/// Best-effort recursive deletion of original plaintext files, overwriting each
+/// file with zeros first. Symlinks are never followed or deleted, and folders
+/// are removed only when every entry inside them was deleted.
+fn secure_delete_source_path(
+    key: &MasterKey,
+    path: &Path,
+    snapshot: &SourceSnapshot,
+    deleted_files: &mut usize,
+    deleted_dirs: &mut usize,
+    errors: &mut Vec<String>,
+) -> bool {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            errors.push(format!("{}: {error}", path.display()));
+            return false;
+        }
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        errors.push(format!(
+            "{}: symbolic links are not deleted",
+            path.display()
+        ));
+        return false;
+    }
+    let Some(original) = snapshot.get(path) else {
+        errors.push(format!("{}: not imported, kept", path.display()));
+        return false;
+    };
+    if file_type.is_file() {
+        return match original.erase(key, path) {
+            Ok(()) => {
+                *deleted_files += 1;
+                true
+            }
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                false
+            }
+        };
+    }
+    if verified::plain_directory(&metadata) {
+        let guard = match original.directory(key, path) {
+            Ok(guard) => guard,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                return false;
+            }
+        };
+        let read_dir = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                return false;
+            }
+        };
+        let mut all_ok = true;
+        for entry in read_dir {
+            match entry {
+                Ok(entry) => {
+                    if !secure_delete_source_path(
+                        key,
+                        &entry.path(),
+                        snapshot,
+                        deleted_files,
+                        deleted_dirs,
+                        errors,
+                    ) {
+                        all_ok = false;
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {error}", path.display()));
+                    all_ok = false;
+                }
+            }
+        }
+        if !all_ok {
+            errors.push(format!(
+                "{}: folder kept because some entries could not be deleted",
+                path.display()
+            ));
+            return false;
+        }
+        return match verified::dispose(&guard) {
+            Ok(()) => {
+                *deleted_dirs += 1;
+                true
+            }
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                false
+            }
+        };
+    }
+    errors.push(format!(
+        "{}: not a regular file or directory",
+        path.display()
+    ));
+    false
 }
 
 fn import_directory_tree(
@@ -2073,6 +2290,7 @@ fn import_directory_tree(
     options: EncryptOptions,
     expires_at: Option<u64>,
     errors: &mut Vec<String>,
+    progress: &jobs::Progress,
 ) -> ImportTreeStats {
     let mut stats = ImportTreeStats::default();
     let Some(root_name) = source_dir.file_name().and_then(|name| name.to_str()) else {
@@ -2084,6 +2302,7 @@ fn import_directory_tree(
     };
     let relative_root = root_name.to_owned();
     if import_directory_marker(
+        source_dir,
         key,
         vault_dir,
         &relative_root,
@@ -2092,6 +2311,7 @@ fn import_directory_tree(
         errors,
     ) {
         let walk = ImportWalk {
+            progress,
             key,
             vault_dir,
             options,
@@ -2109,6 +2329,17 @@ fn import_directory_contents(
     stats: &mut ImportTreeStats,
     errors: &mut Vec<String>,
 ) {
+    match fs::symlink_metadata(source_dir) {
+        Ok(metadata) if verified::plain_directory(&metadata) => {}
+        Ok(_) => {
+            errors.push(format!("{}: expected directory", source_dir.display()));
+            return;
+        }
+        Err(error) => {
+            errors.push(format!("{}: {error}", source_dir.display()));
+            return;
+        }
+    }
     let read_dir = match fs::read_dir(source_dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -2118,6 +2349,9 @@ fn import_directory_contents(
     };
     let mut entries: Vec<fs::DirEntry> = Vec::new();
     for entry in read_dir {
+        if walk.progress.check().is_err() {
+            return;
+        }
         match entry {
             Ok(entry) => entries.push(entry),
             Err(error) => errors.push(format!("{}: {error}", source_dir.display())),
@@ -2126,19 +2360,23 @@ fn import_directory_contents(
     entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
 
     for entry in entries {
+        if walk.progress.check().is_err() {
+            return;
+        }
         let path = entry.path();
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             errors.push(format!("{}: name is not valid Unicode", path.display()));
             continue;
         };
         let relative_path = format!("{virtual_dir}/{name}");
-        let file_type = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata.file_type(),
+        let source_metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) => {
                 errors.push(format!("{}: {error}", path.display()));
                 continue;
             }
         };
+        let file_type = source_metadata.file_type();
         if file_type.is_symlink() {
             errors.push(format!(
                 "{}: symbolic links are not imported",
@@ -2146,6 +2384,7 @@ fn import_directory_contents(
             ));
         } else if file_type.is_dir() {
             if import_directory_marker(
+                &path,
                 walk.key,
                 walk.vault_dir,
                 &relative_path,
@@ -2163,9 +2402,11 @@ fn import_directory_contents(
                 Some(&relative_path),
                 walk.options,
                 walk.expires_at,
+                walk.progress,
             ) {
-                Ok(report) => {
+                Ok((report, receipt)) => {
                     stats.files += 1;
+                    stats.sources.insert(path, receipt);
                     record_import_report(stats, &report);
                 }
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
@@ -2215,97 +2456,6 @@ fn purge_expired_entries(entries: &mut Vec<VaultEntry>) -> (usize, Vec<String>) 
     }
     entries.retain(|entry| !removed_paths.contains(&entry.disk_path));
     (removed_paths.len(), errors)
-}
-
-#[derive(Default)]
-struct ExportStats {
-    files: usize,
-    directories: usize,
-    skipped_expired: usize,
-    errors: Vec<String>,
-}
-
-fn export_directory_entries(
-    key: &MasterKey,
-    entries: &[VaultEntry],
-    root: &str,
-    parent: &Path,
-) -> ExportStats {
-    let prefix = format!("{root}/");
-    let now = unix_timestamp_now().unwrap_or(0);
-    let expired_roots: Vec<String> = entries
-        .iter()
-        .filter(|entry| entry.metadata.is_directory && entry.metadata.is_expired(now))
-        .map(|entry| entry.metadata.relative_path_str().to_owned())
-        .collect();
-    let mut stats = ExportStats::default();
-
-    for entry in entries {
-        let relative = entry.metadata.relative_path_str();
-        if relative != root && !relative.starts_with(&prefix) {
-            continue;
-        }
-        if expired_roots.iter().any(|expired| {
-            relative == expired
-                || relative
-                    .strip_prefix(expired)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }) {
-            stats.skipped_expired += 1;
-            continue;
-        }
-
-        let mut destination = parent.to_path_buf();
-        for component in relative.split('/') {
-            destination.push(component);
-        }
-        if entry.metadata.is_directory {
-            match fs::create_dir_all(&destination) {
-                Ok(()) => stats.directories += 1,
-                Err(error) => stats.errors.push(format!("{relative}: {error}")),
-            }
-            continue;
-        }
-        if entry.metadata.is_expired(now) {
-            stats.skipped_expired += 1;
-            continue;
-        }
-        let decrypted = match decrypt_file(key, &entry.disk_path) {
-            Ok(decrypted) => decrypted,
-            Err(error) => {
-                stats.errors.push(format!("{relative}: {error}"));
-                continue;
-            }
-        };
-        if let Some(directory) = destination.parent() {
-            if let Err(error) = fs::create_dir_all(directory) {
-                stats.errors.push(format!("{relative}: {error}"));
-                continue;
-            }
-        }
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-        {
-            Ok(file) => file,
-            Err(error) => {
-                stats.errors.push(format!("{relative}: {error}"));
-                continue;
-            }
-        };
-        if let Err(error) = file
-            .write_all(decrypted.plaintext())
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all())
-        {
-            stats.errors.push(format!("{relative}: {error}"));
-            let _ = fs::remove_file(&destination);
-            continue;
-        }
-        stats.files += 1;
-    }
-    stats
 }
 
 fn normalize_editor_path(input: &str) -> Result<String, String> {
@@ -2542,6 +2692,7 @@ mod tests {
             EncryptOptions::default(),
             None,
             &mut errors,
+            &Default::default(),
         );
         assert!(errors.is_empty(), "unexpected import errors: {errors:?}");
         assert_eq!(stats.directories, 3);
@@ -2578,8 +2729,14 @@ mod tests {
             .collect();
         let export_dir = base.join("export");
         fs::create_dir_all(&export_dir).unwrap();
-        let export_stats = export_directory_entries(&key, &entries, "Docs", &export_dir);
-        assert!(export_stats.errors.is_empty(), "{:?}", export_stats.errors);
+        let export_stats = jobs::export_directory_entries(
+            &key,
+            &entries,
+            "Docs",
+            &export_dir,
+            &Default::default(),
+        )
+        .expect("complete tree exported without errors");
         assert_eq!(export_stats.files, 2);
         assert_eq!(export_stats.directories, 3);
         assert_eq!(
@@ -2591,6 +2748,26 @@ mod tests {
             [1u8, 2, 3, 4]
         );
         assert!(export_dir.join("Docs").join("Empty").is_dir());
+
+        // The confirmation may arrive after the source tree has changed.
+        let added = source.join("Sub/new.txt");
+        let changed = source.join("a.txt");
+        fs::write(&added, b"new").unwrap();
+        fs::write(&changed, b"changed").unwrap();
+        let (mut files, mut dirs) = (0, 0);
+        assert!(!secure_delete_source_path(
+            &key,
+            &source,
+            &stats.sources,
+            &mut files,
+            &mut dirs,
+            &mut errors
+        ));
+        assert_eq!(fs::read(added).unwrap(), b"new");
+        assert_eq!(fs::read(changed).unwrap(), b"changed");
+        assert!(!source.join("Sub/b.bin").exists());
+        assert_eq!((files, dirs), (1, 1));
+        assert!(!errors.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2631,6 +2808,7 @@ mod tests {
             options,
             Some(expires_at),
             &mut errors,
+            &Default::default(),
         );
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         assert_eq!(stats.files, 1);
@@ -2660,8 +2838,14 @@ mod tests {
             .with_expires_at(past)
             .unwrap();
         let expired_path = unique_vault_path(&vault_dir).unwrap();
-        encrypt_file_with_options(&key, &expired_source, &expired_path, &expired_meta, options)
-            .unwrap();
+        crate::vault_format::encrypt_file_with_options(
+            &key,
+            &expired_source,
+            &expired_path,
+            &expired_meta,
+            options,
+        )
+        .unwrap();
         let expired_entry = VaultEntry {
             disk_path: expired_path.clone(),
             metadata: read_metadata_from_file(&key, &expired_path).unwrap(),
@@ -2736,6 +2920,139 @@ mod tests {
     }
 
     #[test]
+    fn verified_import_rejects_damaged_container_changed_contents_and_links() {
+        let base = std::env::temp_dir().join(format!(
+            "verified-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let source = base.join("a");
+        fs::write(&source, b"first").unwrap();
+        let time = source.metadata().unwrap().modified().unwrap();
+        let key = MasterKey::from_bytes([32; 32]);
+        let import = || {
+            import_file_entry(
+                &key,
+                &vault,
+                &source,
+                None,
+                EncryptOptions::default(),
+                None,
+                &Default::default(),
+            )
+        };
+        let (_, receipt) = import().unwrap();
+        assert!(verified::check_location(&base, &vault).is_err());
+        assert!(verified::check_location(&vault.join("."), &vault).is_err());
+        let held = base.join("held");
+        fs::rename(&source, &held).unwrap();
+        fs::write(&source, b"first").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(receipt.erase(&key, &source).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"first");
+        fs::remove_file(&source).unwrap();
+        fs::rename(held, &source).unwrap();
+        let alias = base.join("alias");
+        fs::hard_link(&source, &alias).unwrap();
+        assert!(import().is_err());
+        assert!(receipt.erase(&key, &source).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"first");
+        fs::remove_file(alias).unwrap();
+        fs::write(&source, b"other").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(receipt.erase(&key, &source).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"other");
+        fs::write(&source, b"first").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let container = fs::read_dir(&vault)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let len = container.metadata().unwrap().len();
+        fs::File::options()
+            .write(true)
+            .open(container)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert!(receipt.erase(&key, &source).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"first");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn confirmed_source_deletion_overwrites_files_and_removes_folders() {
+        let unique = format!(
+            "cryptosneaker-source-delete-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        let source = base.join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("a.txt"), b"secret a").unwrap();
+        let nested = source.join("sub").join("b.txt");
+        fs::write(&nested, b"secret b").unwrap();
+        let mut permissions = fs::metadata(&nested).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&nested, permissions).unwrap();
+
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        let mut errors = Vec::new();
+        let vault = base.join("vault");
+        fs::create_dir(&vault).unwrap();
+        let key = MasterKey::from_bytes([32; 32]);
+        let snapshot = import_directory_tree(
+            &key,
+            &vault,
+            &source,
+            EncryptOptions::default(),
+            None,
+            &mut errors,
+            &Default::default(),
+        )
+        .sources;
+        assert!(secure_delete_source_path(
+            &key,
+            &source,
+            &snapshot,
+            &mut files,
+            &mut dirs,
+            &mut errors
+        ));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(files, 2);
+        assert_eq!(dirs, 2);
+        assert!(!source.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn text_viewer_pages_large_files_and_sniffs_unknown_extensions() {
         let unique = format!(
             "cryptosneaker-pages-test-{}-{}",
@@ -2762,7 +3079,9 @@ mod tests {
         write_atomic_file(&path, &container).unwrap();
 
         // Unknown MIME/extension is recognized as text from a leading range.
-        let prefix = decrypt_file_range(&key, &path, 0, 64 * 1024).unwrap().1;
+        let prefix = crate::vault_format::decrypt_file_range(&key, &path, 0, 64 * 1024)
+            .unwrap()
+            .1;
         assert!(looks_like_text_prefix(&prefix));
         let split = "hello €";
         let partial = &split.as_bytes()[..split.len() - 1];
@@ -2770,11 +3089,12 @@ mod tests {
         assert!(!looks_like_text(partial));
 
         let mut offset = 0;
+        let mut cache = RangeCache::default();
         let mut collected = String::new();
         let mut pages = 0;
         while offset < metadata.original_size {
             let (page, page_bytes) =
-                read_text_page(&key, &path, metadata.original_size, offset).unwrap();
+                read_text_page(&mut cache, &key, &path, metadata.original_size, offset).unwrap();
             assert!(page_bytes > 0);
             collected.push_str(&page);
             offset += page_bytes;

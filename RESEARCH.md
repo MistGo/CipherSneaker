@@ -48,7 +48,7 @@ long algorithm dropdown.
   segment/frame design, per-chunk nonces, key commitment, streaming tests.
 - **NIST FIPS 203/204/205** (ML-KEM, ML-DSA, SLH-DSA) and CFRG hybrid KEM
   drafts — relevant only when a public-key sharing mode exists.
-- **NIST SP 800-88 Rev. 1** media sanitization — honest limits of secure
+- **[NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final)** media sanitization — honest limits of secure
   deletion; crypto-erasure via per-file keys is worth evaluating.
 - **RFC 9420** MLS — future group/multi-recipient vault sharing, not MVP.
 - **RFC 9058 / GOST R 34.12/34.13** — GOST MGM mode only in a separate

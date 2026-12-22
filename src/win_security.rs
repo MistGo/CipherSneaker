@@ -986,6 +986,46 @@ fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    pub(crate) volume: u32,
+    pub(crate) id: u64,
+    size: u64,
+    changed: i64,
+    written: i64,
+}
+
+#[cfg(windows)]
+pub(crate) fn file_version(file: &std::fs::File) -> Option<FileVersion> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the live file owns the handle and both output buffers have the requested layout.
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).ok()?;
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            std::ptr::from_mut(&mut basic).cast(),
+            std::mem::size_of_val(&basic) as u32,
+        )
+        .ok()?;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if id == 0 || basic.ChangeTime == 0 {
+        return None;
+    }
+    Some(FileVersion {
+        volume: info.dwVolumeSerialNumber,
+        id,
+        size: file.metadata().ok()?.len(),
+        changed: basic.ChangeTime,
+        written: basic.LastWriteTime,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

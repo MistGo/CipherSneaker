@@ -24,6 +24,7 @@
 pub mod app;
 pub mod auth;
 pub mod crypto;
+pub mod doctor;
 pub mod integrity;
 pub mod mount;
 #[cfg(windows)]

@@ -1488,11 +1488,11 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
     })
 }
 
-fn decrypt_stream<R: Read, F>(
+pub(crate) fn decrypt_stream<R: Read, F>(
     master_key: &MasterKey,
     reader: R,
     mut on_chunk: F,
-) -> Result<VaultMetadata, VaultError>
+) -> Result<(VaultMetadata, [u8; 32]), VaultError>
 where
     F: FnMut(&[u8]) -> Result<(), VaultError>,
 {
@@ -1519,14 +1519,19 @@ where
     if digest != footer.plaintext_sha256 {
         return Err(VaultError::PlaintextHashMismatch);
     }
-    Ok(metadata)
+    Ok((metadata, digest))
 }
+
+mod range_cache;
+pub(crate) use range_cache::RangeCache;
+use range_cache::Version;
 
 fn decrypt_range_reader<R: Read + Seek + ?Sized>(
     master_key: &MasterKey,
     reader: &mut R,
     offset: u64,
     length: u64,
+    cache: Option<(&mut RangeCache, Version)>,
 ) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
     reader.seek(SeekFrom::Start(0))?;
     let (context, metadata) = open_header(master_key, reader)?;
@@ -1547,12 +1552,19 @@ fn decrypt_range_reader<R: Read + Seek + ?Sized>(
         return Ok((metadata, output));
     }
 
-    let footer = read_footer_seek(reader, &context, &metadata)?;
+    let fresh;
+    let footer = if let Some((cache, version)) = cache.filter(|_| range_cache::fits(total_size)) {
+        cache.lookup(reader, &context, &metadata, version)?
+    } else {
+        fresh = read_footer_seek(reader, &context, &metadata)?;
+        &fresh
+    };
     let block_size = BLOCK_PLAIN_SIZE as u64;
     let first_block = offset / block_size;
     let last_block = (offset + wanted - 1) / block_size;
     let range_end = offset + wanted;
 
+    let mut next_position = None;
     for index in first_block..=last_block {
         let position = *footer
             .offsets
@@ -1561,11 +1573,14 @@ fn decrypt_range_reader<R: Read + Seek + ?Sized>(
         if position < context.header_end_offset() || position >= footer.footer_start {
             return Err(VaultError::InvalidFooter("block offset out of bounds"));
         }
-        reader.seek(SeekFrom::Start(position))?;
+        if next_position != Some(position) {
+            reader.seek(SeekFrom::Start(position))?;
+        }
         let (block, record_len) = read_block(reader, &context, index, metadata.original_size)?;
         let record_end = position
             .checked_add(record_len)
             .ok_or(VaultError::InvalidFooter("block offset overflow"))?;
+        next_position = Some(record_end);
         if record_end > footer.footer_start {
             return Err(VaultError::InvalidFooter("block overlaps the footer"));
         }
@@ -1708,6 +1723,31 @@ pub fn read_metadata_from_reader<R: Read>(
     Ok(metadata)
 }
 
+/// Authenticate the two indexes without reading plaintext blocks or enforcing TTL.
+pub(crate) fn inspect_structure(
+    key: &MasterKey,
+    file: &mut File,
+) -> Result<(VaultMetadata, u64), VaultError> {
+    let (context, metadata) = open_header(key, file)?;
+    let footer = read_footer_seek(file, &context, &metadata)?;
+    // Compare payload lengths only. Index records and authentication tags
+    // are present with and without compression.
+    let overhead = footer.offsets.len() as u64 * (BLOCK_RECORD_HEADER_LEN + AEAD_TAG_LEN) as u64;
+    let payload = footer
+        .footer_start
+        .checked_sub(context.header_end_offset() + overhead)
+        .ok_or(VaultError::InvalidFooter(
+            "body shorter than record overhead",
+        ))?;
+    let savings = metadata
+        .original_size
+        .checked_sub(payload)
+        .ok_or(VaultError::InvalidFooter(
+            "stored payload larger than original",
+        ))?;
+    Ok((metadata, savings))
+}
+
 /// Reads and authenticates the header of an in-memory container without
 /// inspecting its body.
 ///
@@ -1748,7 +1788,7 @@ pub fn decrypt_bytes(
     container: &[u8],
 ) -> Result<DecryptedVault, VaultError> {
     let mut plaintext = Zeroizing::new(Vec::new());
-    let metadata = decrypt_stream(master_key, Cursor::new(container), |chunk| {
+    let (metadata, _) = decrypt_stream(master_key, Cursor::new(container), |chunk| {
         plaintext
             .try_reserve(chunk.len())
             .map_err(|_| VaultError::AllocationFailed)?;
@@ -1781,6 +1821,7 @@ pub fn decrypt_to_writer<R: Read, W: Write>(
         writer.write_all(chunk)?;
         Ok(())
     })
+    .map(|(metadata, _)| metadata)
 }
 
 /// Opens and fully decrypts a vault file into memory.
@@ -1794,7 +1835,7 @@ pub fn decrypt_file(
 ) -> Result<DecryptedVault, VaultError> {
     let file = File::open(vault_path)?;
     let mut plaintext = Zeroizing::new(Vec::new());
-    let metadata = decrypt_stream(master_key, file, |chunk| {
+    let (metadata, _) = decrypt_stream(master_key, file, |chunk| {
         plaintext
             .try_reserve(chunk.len())
             .map_err(|_| VaultError::AllocationFailed)?;
@@ -1825,7 +1866,7 @@ pub fn decrypt_bytes_range(
     length: u64,
 ) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
     let mut cursor = Cursor::new(container);
-    decrypt_range_reader(master_key, &mut cursor, offset, length)
+    decrypt_range_reader(master_key, &mut cursor, offset, length, None)
 }
 
 /// Decrypts an arbitrary plaintext byte range from a `.vault` file without
@@ -1841,10 +1882,12 @@ pub fn decrypt_file_range(
     length: u64,
 ) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
     let mut file = File::open(vault_path)?;
-    decrypt_range_reader(master_key, &mut file, offset, length)
+    decrypt_range_reader(master_key, &mut file, offset, length, None)
 }
 
-fn create_temp_file_near(destination_path: &Path) -> Result<(PathBuf, File), VaultError> {
+pub(crate) fn create_temp_file_near(
+    destination_path: &Path,
+) -> Result<(PathBuf, File), VaultError> {
     let parent = destination_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1878,14 +1921,25 @@ fn create_temp_file_near(destination_path: &Path) -> Result<(PathBuf, File), Vau
     Err(VaultError::TempFileCreationFailed)
 }
 
+struct TrackedReader<'a> {
+    file: File,
+    progress: &'a dyn Fn(usize) -> io::Result<()>,
+}
+impl Read for TrackedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        (self.progress)(n)?;
+        Ok(n)
+    }
+}
+
 fn write_temp_vault(
     master_key: &MasterKey,
-    source_path: &Path,
+    source_file: TrackedReader<'_>,
     temp_file: File,
     metadata: &VaultMetadata,
     options: EncryptOptions,
 ) -> Result<EncryptReport, VaultError> {
-    let source_file = File::open(source_path)?;
     let mut reader = BufReader::new(source_file);
     let mut writer = BufWriter::new(temp_file);
 
@@ -1944,6 +1998,26 @@ pub fn encrypt_file_with_options(
     if !source_metadata.is_file() {
         return Err(VaultError::NotRegularFile(source_path.to_path_buf()));
     }
+    encrypt_open_file(
+        master_key,
+        File::open(source_path)?,
+        destination_path,
+        metadata,
+        options,
+        &|_| Ok(()),
+    )
+}
+
+pub(crate) fn encrypt_open_file(
+    master_key: &MasterKey,
+    source: File,
+    destination_path: &Path,
+    metadata: &VaultMetadata,
+    options: EncryptOptions,
+    progress: &dyn Fn(usize) -> io::Result<()>,
+) -> Result<EncryptReport, VaultError> {
+    metadata.validate()?;
+    let source_metadata = source.metadata()?;
     if source_metadata.len() != metadata.original_size {
         return Err(VaultError::SizeMismatch {
             expected: metadata.original_size,
@@ -1957,17 +2031,26 @@ pub fn encrypt_file_with_options(
     }
 
     let (temp_path, temp_file) = create_temp_file_near(destination_path)?;
-    let result = write_temp_vault(master_key, source_path, temp_file, metadata, options).and_then(
-        |report| {
-            if destination_path.exists() {
-                return Err(VaultError::DestinationExists(
-                    destination_path.to_path_buf(),
-                ));
-            }
-            fs::rename(&temp_path, destination_path).map_err(VaultError::Io)?;
-            Ok(report)
+    let result = write_temp_vault(
+        master_key,
+        TrackedReader {
+            file: source,
+            progress,
         },
-    );
+        temp_file,
+        metadata,
+        options,
+    )
+    .and_then(|report| {
+        progress(0)?;
+        if destination_path.exists() {
+            return Err(VaultError::DestinationExists(
+                destination_path.to_path_buf(),
+            ));
+        }
+        fs::rename(&temp_path, destination_path).map_err(VaultError::Io)?;
+        Ok(report)
+    });
 
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);

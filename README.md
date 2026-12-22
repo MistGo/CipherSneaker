@@ -218,8 +218,11 @@ passed as the first command-line argument). It contains:
   editor, export of files or whole directory trees (AEAD + SHA-256 verified),
   best-effort zero-overwrite delete (deleting a directory marker removes all
   containers under its virtual path), "New text file", TOTP controls and Mount
-  Drive. Periodic refresh deletes expired containers; an expired file closes
-  itself in the viewer.
+  Drive. After a successful import, CryptoSneaker asks whether the original
+  plaintext files/folders should be overwritten with zeros and deleted; nothing
+  is deleted until the user confirms, and folders are offered only when their
+  recursive import had no errors. Periodic refresh deletes expired containers;
+  an expired file closes itself in the viewer.
 - **Internal Text Editor** - creates new UTF-8 text files (any virtual path such
   as `Docs/note.md`) and edits existing UTF-8 text files directly in memory.
   Editing is decided by file content, not by extension or MIME type, so JSON
@@ -250,10 +253,98 @@ passed as the first command-line argument). It contains:
 - **Executable integrity check** — verifies the SHA-256 stored in an appended
   40-byte trailer (`CSH25601` + digest). A mismatch blocks the UI.
 
-On lock, the application stops I/O and unmounts the WinFsp drive, wipes mount
-caches, drops in-memory plaintext views and caches, and only then erases the
-master key. The clipboard is cleared and copied recovery codes are scheduled to
-clear after 30 seconds.
+Lock, minimize, idle timeout and normal close disconnect the drive and flush
+pending writes. If saving fails, the UI blocks access and offers Retry save.
+The disconnected session retains its key, dirty buffers and vault lock until
+saving succeeds or Panic Lock explicitly discards them. Panic Lock skips the
+final flush. Unsaved internal editor text is discarded on lock. Copied recovery
+codes are scheduled to clear after 30 seconds.
+
+### Large files and background jobs
+
+Import, export, image decoding and PDF rendering use a background worker.
+The progress view shows bytes processed and a percentage when the total is
+known. Cancel and lock request a cooperative stop. A running decoder or OS
+write may take time to return. Lock waits for cleanup. Cancelled imports keep
+completed encrypted entries and never offer to erase the originals.
+
+File export checks available space, streams authenticated blocks into a
+temporary file beside the destination, syncs it and publishes it only after
+full verification and a final expiry check. An existing file selected for
+replacement stays intact on verification failure. Folder export stages a
+new tree and refuses to merge into an existing folder. Cancellation and
+errors trigger cleanup. A crash or failed cleanup can leave temporary
+plaintext on the destination volume. Free-space checks cannot reserve space.
+
+Text paging and WinFsp range reads reuse authenticated offset tables. Each
+LRU cache holds at most 32 tables and 16 MiB of offsets. Larger tables and
+files without a usable Windows version identifier use uncached reads.
+Cache hits still authenticate the header and requested blocks. File identity,
+size, change time, write time and encrypted header must match. Lock releases
+the caches. The public standalone range functions remain uncached.
+
+### Move transactions and recovery
+
+A writable session holds the vault lock from unlock through final flush.
+While mounted, use the drive for file operations and unmount before returning
+to the explorer. Single-container changes use a synced temporary file and an
+atomic rename. Tree moves first persist dirty sources and record an encrypted
+move journal in `.cryptosneaker-move`. The journal uses a separate derived key
+and records physical names and SHA-256 digests of the encrypted containers.
+
+Normal unlock and mount check this journal before indexing or expiry cleanup.
+If all destination digests match, recovery finishes removing old containers.
+If only some new files exist and the originals are intact, recovery removes
+the matching partial copies. The journal is removed last. A conflict or an
+unreadable journal blocks normal access. Keep the whole directory together,
+including hidden files, and inspect with Vault Doctor. Do not delete the journal.
+A failed cleanup blocks subsequent drive operations until retry succeeds.
+
+The protocol depends on the underlying filesystem and device honoring synced
+writes and atomic renames. It cannot guarantee durability on faulty media.
+Tree moves currently buffer the encrypted destinations in memory and require
+space for both trees. The journal is limited to 64 MiB.
+
+### Vault Doctor
+
+Open **Vault Doctor** from the unmounted explorer, or select **Open Vault
+Doctor only** before unlocking to inspect a vault without replaying moves
+or purging expired entries. Authentication still updates the attempt counter.
+The isolated mode cannot save an inventory. It can observe a changing vault
+if another process is writing to it.
+
+- **Quick scan** authenticates headers and footers, checks the offset table
+  and reports duplicate virtual paths, expiry and read errors.
+- **Full verification + Duplicate Finder** additionally streams unexpired contents into a discard
+  sink and checks every block and the plaintext hash. Both scans run in the
+  background, support cancellation and leave containers untouched.
+- The report lists leftover temporary files and previews pending move recovery.
+  Temporary files are never promoted or deleted by the scanner.
+- **Save encrypted inventory** records physical names, combined container size
+  and scan time in `.cryptosneaker-inventory` after a clean full scan and confirmation.
+  Future scans compare against this snapshot. Intentional moves, expiry and
+  deletions can also cause missing entries. Review them before replacing the
+  inventory. No missing-file check is possible without a trusted baseline.
+  This local snapshot cannot detect rollback of the whole vault.
+
+### Storage and portable diagnostics
+
+- **Duplicate Finder** groups files by original size and verified plaintext
+  SHA-256 during the full scan. Expand a group to review virtual paths.
+  Expired or damaged files and directory markers are excluded. Nothing is deleted.
+- **Vault statistics** shows passed files and folder markers, original bytes
+  and savings from compression excluding record headers and tags. Container
+  size includes overhead and all measurable .vault files, including expired
+  entries. Growth compares this total with the last saved encrypted inventory.
+  Older inventories still work for missing files. Save a new inventory after a
+  successful full scan to establish a size baseline.
+- The unlocked explorer polls the vault volume every three seconds. A warning
+  appears at or below 5% of the capacity available to the Windows user, with
+  the threshold capped at 10 GiB. This is informational and reserves no space.
+- **Preview diagnostic report** shows the exact plain JSON available for export
+  to a new file. It contains the app version, scan type, aggregate counts and
+  sizes, and low-space status. Unavailable checks use null. It excludes names,
+  paths, content hashes, file data and error messages. Review totals before sharing.
 
 ## Build and test
 
@@ -328,7 +419,14 @@ been generated or published by this repository yet.
 - **Viewer memory is not perfectly erasable.** Text and texture caches inside
   the GUI and graphics driver cannot be guaranteed to be wiped completely.
 - **Exports and drag-and-drop sources.** Exporting decrypts a file to disk.
-  Encrypting a dropped file does not remove the original plaintext file.
+  Importing a dropped file keeps the original until the user confirms the
+  post-import deletion prompt. Import excludes overlapping source and vault
+  trees, reparse points and files with multiple hard links. On confirmation,
+  each original is checked against its import identity and the fully verified
+  container. Comparison, zero overwrite and deletion use the same exclusive
+  source handle. Verification failures preserve the source. An I/O error after
+  overwriting begins can leave a partially overwritten original. Overwriting
+  cannot guarantee erasure on SSDs or remove snapshots and backups.
 - **TTL is best effort.** Expired files are rejected by decrypt/export and
   deleted on the next unlock, refresh or access. Nothing runs while the app is
   closed, old backups keep ciphertext, and moving the clock backwards can

@@ -15,6 +15,7 @@
 //! * panic lock stops I/O, unmounts the drive, wipes caches and only then
 //!   drops the master key (enforced by [`MountedVault`]).
 
+pub(crate) mod transaction;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -28,8 +29,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, MasterKey};
 use crate::vault_format::{
-    self, decrypt_file, decrypt_file_range, encrypt_bytes_with_options, read_metadata_from_file,
-    secure_delete_file, unix_timestamp_now, EncryptOptions, VaultError, VaultMetadata,
+    self, decrypt_file, encrypt_bytes_with_options, read_metadata_from_file, secure_delete_file,
+    unix_timestamp_now, EncryptOptions, RangeCache, VaultError, VaultMetadata,
 };
 
 /// Default debounce delay for dirty files.
@@ -157,6 +158,7 @@ struct Node {
 }
 
 struct FsState {
+    cache: RangeCache,
     nodes: BTreeMap<NodeId, Node>,
     index: HashMap<String, NodeId>,
     next_id: NodeId,
@@ -169,6 +171,7 @@ pub struct VaultFs {
     state: Mutex<FsState>,
     flush_delay: Duration,
     last_error: Mutex<Option<String>>,
+    recovery_pending: AtomicBool,
 }
 
 impl VaultFs {
@@ -194,19 +197,17 @@ impl VaultFs {
         vault_dir: &Path,
         flush_delay: Duration,
     ) -> Result<Arc<Self>, MountError> {
-        let now_unix = unix_timestamp_now().unwrap_or(0);
+        transaction::recover(vault_dir, &master_key)?;
+        let now_unix = unix_timestamp_now()?;
         let mut loaded: Vec<(String, VaultMetadata, PathBuf)> = Vec::new();
-        if let Ok(directory) = fs::read_dir(vault_dir) {
-            for entry in directory.flatten() {
+        {
+            for entry in fs::read_dir(vault_dir)? {
+                let entry = entry?;
                 let path = entry.path();
-                if !entry.file_type().is_ok_and(|kind| kind.is_file())
-                    || !vault_format::has_vault_extension(&path)
-                {
+                if !entry.file_type()?.is_file() || !vault_format::has_vault_extension(&path) {
                     continue;
                 }
-                let Ok(metadata) = read_metadata_from_file(&master_key, &path) else {
-                    continue;
-                };
+                let metadata = read_metadata_from_file(&master_key, &path)?;
                 if metadata.is_expired(now_unix) {
                     let _ = secure_delete_file(&path);
                     continue;
@@ -223,6 +224,7 @@ impl VaultFs {
         loaded.sort_by(|left, right| left.0.cmp(&right.0));
 
         let mut state = FsState {
+            cache: RangeCache::default(),
             nodes: BTreeMap::new(),
             index: HashMap::new(),
             next_id: 2,
@@ -246,7 +248,7 @@ impl VaultFs {
         for (relative, metadata, disk_path) in loaded {
             let key = path_key(&relative);
             if state.index.contains_key(&key) {
-                continue;
+                return Err(MountError::AlreadyExists);
             }
             let id = state.next_id;
             state.next_id += 1;
@@ -282,6 +284,7 @@ impl VaultFs {
             state: Mutex::new(state),
             flush_delay,
             last_error: Mutex::new(None),
+            recovery_pending: AtomicBool::new(false),
         }))
     }
 
@@ -304,7 +307,12 @@ impl VaultFs {
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, FsState>, MountError> {
-        self.state.lock().map_err(|_| MountError::Unsupported)
+        let state = self.state.lock().map_err(|_| MountError::Unsupported)?;
+        if self.recovery_pending.load(Ordering::Acquire) {
+            transaction::recover(&self.vault_dir, &self.master_key)?;
+            self.recovery_pending.store(false, Ordering::Release);
+        }
+        Ok(state)
     }
 
     /// Returns the root node id.
@@ -384,7 +392,7 @@ impl VaultFs {
         offset: u64,
         length: usize,
     ) -> Result<Zeroizing<Vec<u8>>, MountError> {
-        let state = self.lock_state()?;
+        let mut state = self.lock_state()?;
         let node = state.nodes.get(&node_id).ok_or(MountError::NotFound)?;
         if node.is_directory {
             return Err(MountError::IsDirectory);
@@ -403,9 +411,10 @@ impl VaultFs {
         let Some(disk_path) = &node.disk_path else {
             return Ok(Zeroizing::new(Vec::new()));
         };
-        let (_, data) = decrypt_file_range(
+        let disk_path = disk_path.clone();
+        let (_, data) = state.cache.read(
             &self.master_key,
-            disk_path,
+            &disk_path,
             offset,
             u64::try_from(length).unwrap_or(u64::MAX),
         )?;
@@ -429,6 +438,7 @@ impl VaultFs {
         constrained: bool,
     ) -> Result<usize, MountError> {
         let mut state = self.lock_state()?;
+        state.cache.clear();
         let master_key = Arc::clone(&self.master_key);
         let node = state.nodes.get_mut(&node_id).ok_or(MountError::NotFound)?;
         if node.is_directory {
@@ -482,6 +492,7 @@ impl VaultFs {
     /// [`MountError::Expired`], or decryption errors.
     pub fn set_len(&self, node_id: NodeId, new_size: u64) -> Result<(), MountError> {
         let mut state = self.lock_state()?;
+        state.cache.clear();
         let master_key = Arc::clone(&self.master_key);
         let node = state.nodes.get_mut(&node_id).ok_or(MountError::NotFound)?;
         if node.is_directory {
@@ -619,6 +630,7 @@ impl VaultFs {
     pub fn delete(&self, node_id: NodeId) -> Result<(), MountError> {
         self.can_delete(node_id)?;
         let mut state = self.lock_state()?;
+        state.cache.clear();
         let Some(node) = state.nodes.remove(&node_id) else {
             return Err(MountError::NotFound);
         };
@@ -644,6 +656,7 @@ impl VaultFs {
             return Err(MountError::InvalidPath);
         }
         let mut state = self.lock_state()?;
+        state.cache.clear();
         let master_key = Arc::clone(&self.master_key);
         if node_id == ROOT_NODE_ID {
             return Err(MountError::InvalidPath);
@@ -713,34 +726,41 @@ impl VaultFs {
             return Err(MountError::NotFound);
         }
 
-        if let Some(existing_id) = state.index.get(&new_key).copied() {
-            if existing_id != node_id && !affected.contains(&existing_id) {
-                if !replace {
-                    return Err(MountError::AlreadyExists);
-                }
-                let existing = state.nodes.get(&existing_id).ok_or(MountError::NotFound)?;
-                if existing.is_directory && has_children(&state, &existing.relative_path) {
-                    return Err(MountError::DirectoryNotEmpty);
-                }
-                // Remove the replaced entry directly; calling `delete` here
-                // would try to lock `state` again and deadlock.
-                let removed = state
-                    .nodes
-                    .remove(&existing_id)
-                    .ok_or(MountError::NotFound)?;
-                state.index.remove(&path_key(&removed.relative_path));
-                if let Some(disk_path) = &removed.disk_path {
-                    let _ = secure_delete_file(disk_path);
-                }
+        // A replacement is committed by one atomic rename over the target
+        // container. Do not remove the original from either index before then.
+        let replacement = state
+            .index
+            .get(&new_key)
+            .copied()
+            .filter(|id| !affected.contains(id));
+        let mut target = None;
+        if let Some(id) = replacement {
+            if !replace {
+                return Err(MountError::AlreadyExists);
             }
+            let existing = state.nodes.get(&id).ok_or(MountError::NotFound)?;
+            if existing.is_directory != node.is_directory {
+                return Err(MountError::InvalidPath);
+            }
+            if existing.is_directory && has_children(&state, &existing.relative_path) {
+                return Err(MountError::DirectoryNotEmpty);
+            }
+            target = existing.disk_path.clone();
         }
 
-        // Prepare new metadata and plaintext for every affected node.
+        // Persist dirty originals first so an interrupted tree move has a
+        // complete rollback image, including newly created files.
+        if affected.len() > 1 {
+            for id in &affected {
+                self.flush_node_locked(&mut state, *id)?;
+            }
+        }
+        // Prepare the encrypted destinations before publishing the journal.
         struct PendingMove {
             id: NodeId,
             new_relative: String,
             metadata: VaultMetadata,
-            data: Zeroizing<Vec<u8>>,
+            encoded: Vec<u8>,
             old_disk_path: Option<PathBuf>,
             new_disk_path: PathBuf,
         }
@@ -776,44 +796,64 @@ impl VaultFs {
                 decrypt_file(&master_key, disk_path)?.into_parts().1
             };
             metadata.original_size = data.len() as u64;
-            let new_disk_path = unique_vault_path(&self.vault_dir)?;
+            let new_disk_path = match target.take().or_else(|| {
+                if affected.len() == 1 && replacement.is_none() {
+                    node.disk_path.clone()
+                } else {
+                    None
+                }
+            }) {
+                Some(path) => path,
+                None => unique_vault_path(&self.vault_dir)?,
+            };
+            let encoded = encrypt_bytes_with_options(
+                &master_key,
+                &data,
+                &metadata,
+                EncryptOptions::default(),
+            )?;
             pending.push(PendingMove {
                 id: *id,
                 new_relative,
                 metadata,
-                data,
+                encoded,
                 old_disk_path: node.disk_path.clone(),
                 new_disk_path,
             });
         }
 
-        // Write all new containers first; roll back on failure.
-        let mut written: Vec<PathBuf> = Vec::new();
+        let journaled = pending.len() > 1
+            || pending.iter().any(|item| {
+                item.old_disk_path
+                    .as_ref()
+                    .is_some_and(|p| p != &item.new_disk_path)
+            });
+        if journaled {
+            let records = pending
+                .iter()
+                .map(|item| {
+                    transaction::Record::new(
+                        item.old_disk_path.as_deref(),
+                        &item.new_disk_path,
+                        &item.encoded,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            transaction::begin(&self.vault_dir, &master_key, &records)?;
+        }
         for item in &pending {
-            let bytes = if item.metadata.is_directory {
-                Zeroizing::new(encrypt_bytes_with_options(
-                    &master_key,
-                    &[],
-                    &item.metadata,
-                    EncryptOptions::default(),
-                )?)
-            } else {
-                Zeroizing::new(encrypt_bytes_with_options(
-                    &master_key,
-                    &item.data,
-                    &item.metadata,
-                    EncryptOptions::default(),
-                )?)
-            };
-            if let Err(error) = write_atomic_container(&item.new_disk_path, &bytes) {
-                for path in &written {
-                    let _ = fs::remove_file(path);
+            if let Err(error) = write_atomic_container(&item.new_disk_path, &item.encoded) {
+                if journaled {
+                    self.finish_move();
                 }
                 return Err(error);
             }
-            written.push(item.new_disk_path.clone());
         }
 
+        if let Some(id) = replacement {
+            state.nodes.remove(&id);
+            state.index.remove(&new_key);
+        }
         // Remove old index entries for all affected nodes.
         for item in &pending {
             let old_key = state
@@ -837,15 +877,17 @@ impl VaultFs {
             node.dirty_since = None;
             state.index.insert(path_key(&item.new_relative), item.id);
         }
-        // Best-effort delete old containers.
-        for item in &pending {
-            if let Some(old_path) = &item.old_disk_path {
-                if old_path != &item.new_disk_path {
-                    let _ = secure_delete_file(old_path);
-                }
-            }
+        if journaled {
+            self.finish_move();
         }
         Ok(())
+    }
+
+    fn finish_move(&self) {
+        if let Err(error) = transaction::recover(&self.vault_dir, &self.master_key) {
+            self.recovery_pending.store(true, Ordering::Release);
+            self.set_last_error(Some(format!("Move cleanup pending: {error}")));
+        }
     }
 
     fn persist_directory_marker(
@@ -1176,6 +1218,7 @@ fn write_atomic_container(destination: &Path, bytes: &[u8]) -> Result<(), MountE
 /// Holds the vault directory lock file for the lifetime of a mount.
 pub struct VaultLock {
     path: PathBuf,
+    owner: Option<fs::File>,
 }
 
 impl VaultLock {
@@ -1188,11 +1231,21 @@ impl VaultLock {
     pub fn acquire(vault_dir: &Path) -> Result<Self, MountError> {
         let path = vault_dir.join(MOUNT_LOCK_FILE);
         for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut options = OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Keep the lock file readable, but deny replacement while publishing the PID.
+                options.share_mode(1);
+            }
+            match options.write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
-                    let _ = write!(file, "{}", std::process::id());
-                    let _ = file.flush();
-                    return Ok(Self { path });
+                    write!(file, "{}", std::process::id())?;
+                    file.flush()?;
+                    return Ok(Self {
+                        path,
+                        owner: Some(file),
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let owner_pid = fs::read_to_string(&path)
@@ -1217,6 +1270,7 @@ impl VaultLock {
 
 impl Drop for VaultLock {
     fn drop(&mut self) {
+        self.owner.take();
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -1310,7 +1364,7 @@ pub struct MountedVault {
     fs: Arc<VaultFs>,
     driver: Option<Box<dyn DriverHandle>>,
     worker: Option<FlushWorker>,
-    lock: Option<VaultLock>,
+    lock: Option<Arc<VaultLock>>,
     info: MountInfo,
     stopped: AtomicBool,
 }
@@ -1344,7 +1398,21 @@ impl MountedVault {
     /// [`MountError::Locked`] when the vault is already mounted, or other
     /// mount/I/O errors.
     pub fn mount(master_key: Arc<MasterKey>, vault_dir: &Path) -> Result<Self, MountError> {
-        let lock = VaultLock::acquire(vault_dir)?;
+        Self::mount_locked(
+            master_key,
+            vault_dir,
+            Arc::new(VaultLock::acquire(vault_dir)?),
+        )
+    }
+
+    pub(crate) fn mount_locked(
+        master_key: Arc<MasterKey>,
+        vault_dir: &Path,
+        lock: Arc<VaultLock>,
+    ) -> Result<Self, MountError> {
+        if lock.path != vault_dir.join(MOUNT_LOCK_FILE) {
+            return Err(MountError::InvalidPath);
+        }
         let fs = VaultFs::open(master_key, vault_dir)?;
         let worker = FlushWorker::start(Arc::clone(&fs))?;
 
@@ -1400,25 +1468,24 @@ impl MountedVault {
     /// Returns the first flush error, but still completes the unmount and
     /// cleanup.
     pub fn normal_unmount(mut self) -> Result<(), MountError> {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Some(mut worker) = self.worker.take() {
-            worker.stop();
-        }
-        // Stop the driver first so no new I/O enters while pending writes are
-        // flushed to disk; the mount point is removed before the final key
-        // drop.
-        if let Some(mut driver) = self.driver.take() {
-            driver.unmount();
-        }
-        let flush_result = self.fs.flush_all().map(|_| ());
-        self.lock.take();
-        flush_result
+        self.try_unmount()
     }
 
-    /// Panic-lock unmount: stop I/O and unmount first, then discard and wipe
-    /// all caches. The master key stored inside the filesystem is dropped when
-    /// this value is consumed.
+    /// Keep ownership of pending buffers and the vault lock on failure.
+    pub(crate) fn try_unmount(&mut self) -> Result<(), MountError> {
+        self.stop_io();
+        self.fs.flush_all()?;
+        self.lock.take();
+        Ok(())
+    }
+
+    /// Discard outstanding changes for explicit panic lock only.
     pub fn force_unmount(mut self) {
+        self.stop_io();
+        self.lock.take();
+    }
+
+    pub(crate) fn stop_io(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(mut driver) = self.driver.take() {
             driver.unmount();
@@ -1426,9 +1493,6 @@ impl MountedVault {
         if let Some(mut worker) = self.worker.take() {
             worker.stop();
         }
-        self.lock.take();
-        // `self.fs` is dropped with `self` when this function returns, which
-        // wipes all dirty plaintext caches and its master key copy.
     }
 }
 
