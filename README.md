@@ -384,7 +384,7 @@ WinFsp remains optional and is loaded dynamically only when Mount Drive is used.
 pull requests and manual `workflow_dispatch`. After formatting, clippy, tests,
 rustdoc checks and a locked release build, it seals
 `target/release/CipherSneaker.exe`, writes `SHA256SUMS.txt` for that sealed file
-and uploads both with `actions/upload-artifact@v4` as
+and uploads both with `actions/upload-artifact@v6` as
 `CipherSneaker-windows-x64-<run_number>` for 14 days. Download it from the
 workflow run's **Artifacts** section. This is an unsigned CI build artifact,
 not a GitHub Release or a signed release; each run has its own retention and

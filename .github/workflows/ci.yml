@@ -13,7 +13,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,7 +38,7 @@ jobs:
           $hash = (Get-FileHash target/release/CipherSneaker.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  CipherSneaker.exe" | Set-Content target/release/SHA256SUMS.txt -Encoding ascii
       - name: Upload Windows executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: CipherSneaker-windows-x64-${{ github.run_number }}
           path: |
