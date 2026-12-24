@@ -32,7 +32,13 @@ where
     let mut hasher = Sha256::new();
 
     for index in 0..block_count {
-        let (block, record_len) = read_block(&mut reader, &context, index, metadata.original_size)?;
+        let (block, record_len) = read_block(
+            &mut reader,
+            &context,
+            index,
+            metadata.original_size,
+            index + 1 == block_count,
+        )?;
         footer_start = footer_start
             .checked_add(record_len)
             .ok_or(VaultError::InvalidFooter("container length overflow"))?;
@@ -79,6 +85,7 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
         &fresh
     };
     let block_size = BLOCK_PLAIN_SIZE as u64;
+    let block_count = expected_block_count(total_size)?;
     let first_block = offset / block_size;
     let last_block = (offset + wanted - 1) / block_size;
     let range_end = offset + wanted;
@@ -95,7 +102,13 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
         if next_position != Some(position) {
             reader.seek(SeekFrom::Start(position))?;
         }
-        let (block, record_len) = read_block(reader, &context, index, metadata.original_size)?;
+        let (block, record_len) = read_block(
+            reader,
+            &context,
+            index,
+            metadata.original_size,
+            index + 1 == block_count,
+        )?;
         let record_end = position
             .checked_add(record_len)
             .ok_or(VaultError::InvalidFooter("block offset overflow"))?;

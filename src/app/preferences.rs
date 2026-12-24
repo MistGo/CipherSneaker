@@ -1,13 +1,16 @@
 //! Non-secret desktop preferences persisted beside the vault.
 //!
-//! The file contains only the auto-close choice. Damage or an unknown value
-//! falls back to the secure default instead of disabling the protection.
+//! The file contains only the auto-close choice and the cipher suite for new
+//! files. Damage or an unknown value falls back to the secure default instead
+//! of disabling a protection.
 
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::vault_format::CipherSuite;
 
 /// File holding non-secret application preferences.
 pub const PREFERENCES_FILE: &str = ".ciphersneaker-preferences.json";
@@ -78,12 +81,16 @@ impl AutoCloseDelay {
 pub struct Preferences {
     /// Idle timeout for the full application exit.
     pub auto_close: AutoCloseDelay,
+    /// AEAD suite selected for newly created containers; existing files remain
+    /// readable regardless of this preference.
+    pub new_file_suite: CipherSuite,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             auto_close: AutoCloseDelay::ThirtyMinutes,
+            new_file_suite: CipherSuite::XChaCha20Poly1305,
         }
     }
 }
@@ -101,7 +108,7 @@ pub fn load(directory: &Path) -> (Preferences, Option<String>) {
             return (
                 Preferences::default(),
                 Some(format!(
-                    "Could not read app preferences ({}). Auto-close uses the {} default: {error}",
+                    "Could not read app preferences ({}). Auto-close uses {} and new files use the default cipher: {error}",
                     path.display(),
                     Preferences::default().auto_close.label()
                 )),
@@ -123,7 +130,7 @@ pub fn load(directory: &Path) -> (Preferences, Option<String>) {
         Err(error) => (
             Preferences::default(),
             Some(format!(
-                "App preferences are invalid; auto-close uses the {} default. {error}",
+                "App preferences are invalid; auto-close uses {} and new files use the default cipher. {error}",
                 Preferences::default().auto_close.label()
             )),
         ),
@@ -172,6 +179,7 @@ mod tests {
         let (loaded, warning) = load(&directory.0);
         assert_eq!(loaded, Preferences::default());
         assert_eq!(loaded.auto_close, AutoCloseDelay::ThirtyMinutes);
+        assert_eq!(loaded.new_file_suite, CipherSuite::XChaCha20Poly1305);
         assert!(warning.is_none());
     }
 
@@ -179,7 +187,10 @@ mod tests {
     fn every_auto_close_choice_roundtrips() {
         let directory = Directory::new("roundtrip");
         for choice in AutoCloseDelay::ALL {
-            let preferences = Preferences { auto_close: choice };
+            let preferences = Preferences {
+                auto_close: choice,
+                ..Preferences::default()
+            };
             save(&directory.0, &preferences).unwrap();
             let (loaded, warning) = load(&directory.0);
             assert_eq!(loaded, preferences);
@@ -190,6 +201,31 @@ mod tests {
             AutoCloseDelay::OneMinute.duration(),
             Some(Duration::from_secs(60))
         );
+    }
+
+    #[test]
+    fn both_cipher_choices_roundtrip_and_old_preferences_keep_the_default() {
+        let directory = Directory::new("suite-roundtrip");
+        for choice in [CipherSuite::XChaCha20Poly1305, CipherSuite::Aes256Gcm] {
+            let preferences = Preferences {
+                new_file_suite: choice,
+                ..Preferences::default()
+            };
+            save(&directory.0, &preferences).unwrap();
+            let (loaded, warning) = load(&directory.0);
+            assert_eq!(loaded, preferences);
+            assert!(warning.is_none());
+        }
+
+        fs::write(
+            directory.0.join(PREFERENCES_FILE),
+            br#"{"auto_close":"one_minute"}"#,
+        )
+        .unwrap();
+        let (loaded, warning) = load(&directory.0);
+        assert_eq!(loaded.auto_close, AutoCloseDelay::OneMinute);
+        assert_eq!(loaded.new_file_suite, CipherSuite::XChaCha20Poly1305);
+        assert!(warning.is_none());
     }
 
     #[test]

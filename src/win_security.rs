@@ -1849,6 +1849,47 @@ pub(crate) struct FileVersion {
 }
 
 #[cfg(windows)]
+/// Rewrites creation, last-access and last-write times to one fixed UTC value.
+///
+/// The caller passes a path that has already been closed and will be renamed
+/// into place without further reads, so no ordinary filesystem operation
+/// replaces the normalised timestamps afterwards.
+///
+/// # Errors
+///
+/// Returns an error if the attribute handle cannot be opened or Windows
+/// rejects the timestamp update.
+pub(crate) fn normalize_file_timestamps(
+    path: &std::path::Path,
+    unix_seconds: u64,
+) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        SetFileTime, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .open(path)?;
+    let ticks = unix_seconds
+        .checked_add(11_644_473_600)
+        .and_then(|seconds| seconds.checked_mul(10_000_000))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timestamp out of range"))?;
+    let time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: `file` owns a live handle opened with FILE_WRITE_ATTRIBUTES and
+    // `time` is a valid FILETIME for the entire call. Windows accepts an
+    // attribute-only handle for SetFileTime.
+    unsafe { SetFileTime(handle, Some(&time), Some(&time), Some(&time)) }.map_err(io::Error::other)
+}
+
 pub(crate) fn file_version(file: &std::fs::File) -> Option<FileVersion> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};

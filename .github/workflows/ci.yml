@@ -21,6 +21,10 @@ jobs:
           toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit dependencies
+        run: cargo audit
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

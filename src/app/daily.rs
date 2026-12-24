@@ -3,6 +3,7 @@ use super::{
     unix_timestamp_now, validate_new_password_input, win_security, CipherSneakerApp,
 };
 use crate::storage::backup;
+use crate::vault_format::CipherSuite;
 use crate::{auth::Keyfile, crypto::MasterKey};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -256,6 +257,32 @@ impl CipherSneakerApp {
             if auto_close != self.preferences.auto_close {
                 self.preferences.auto_close = auto_close;
                 self.auto_close_blocked = false;
+                match super::preferences::save(&self.vault_dir, &self.preferences) {
+                    Ok(()) => self.preferences_warning = None,
+                    Err(error) => {
+                        self.preferences_warning = Some(format!(
+                            "Could not save app preferences: {error}. This choice applies until exit only."
+                        ));
+                    }
+                }
+            }
+            let mut new_file_suite = self.preferences.new_file_suite;
+            ui.menu_button(
+                format!("New files: {}", new_file_suite.label()),
+                |ui| {
+                    ui.label(
+                        "AEAD cipher for newly created vault containers. Existing files stay readable and are re-encrypted with this choice on their next successful save.",
+                    );
+                    for suite in [
+                        CipherSuite::XChaCha20Poly1305,
+                        CipherSuite::Aes256Gcm,
+                    ] {
+                        ui.radio_value(&mut new_file_suite, suite, suite.label());
+                    }
+                },
+            );
+            if new_file_suite != self.preferences.new_file_suite {
+                self.preferences.new_file_suite = new_file_suite;
                 match super::preferences::save(&self.vault_dir, &self.preferences) {
                     Ok(()) => self.preferences_warning = None,
                     Err(error) => {

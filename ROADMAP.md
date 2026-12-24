@@ -5,9 +5,11 @@ before 1.0 and in what order. [IDEAS.md](IDEAS.md) is an archive of deferred
 ideas; [RESEARCH.md](RESEARCH.md) contains research notes. Neither is a release
 commitment.
 
-**Status (2026-12-24):** Stages A and B are complete for the practical baseline
-described below. Stages C and D are open. There is no tagged stable release and
-the format is not frozen yet.
+**Status (2026-12-24, Stage C implemented):** Stages A and B are complete for
+the practical baseline described below. Stage C is complete in the working
+tree with the four selected capabilities and their host-side automated checks.
+Stages D and E are open. There is no tagged stable release and the format is
+not frozen yet.
 
 ## 1. What we are building
 
@@ -22,6 +24,10 @@ worse in basic scenarios and to occupy a clear niche: a small local vault for
 Windows that works without installation, administrator rights, an account or a
 network connection. Capture exclusion requires Windows 10 version 2004 or newer
 (or Windows 11), because older builds reject `WDA_EXCLUDEFROMCAPTURE`.
+The 1.0 scope includes four explicitly selected capabilities: established
+streaming-encryption design, AES-256-GCM, filesystem metadata concealment and
+background deletion of large folders. They are implemented in the current
+working tree; requirements and evidence are in Stage C.
 
 ### What we promise
 
@@ -115,44 +121,58 @@ Residual risks are not hidden: in particular, standard egui/decoder/GPU copies,
 system memory images, explicit exports and offline physical media remain
 outside absolute guarantees.
 
-**Stage C is open.** There is no standalone public threat model yet, and
+**Stage C is complete in the working tree.** The writer now emits pre-release
+container format version 2 with an authenticated final-block marker,
+suite-specific nonce layouts, authenticated canonical size-class padding and
+fixed external file timestamps. Suite 1 (XChaCha20-Poly1305) remains the
+default; suite 2 (AES-256-GCM) is selectable for new files. Earlier pre-release
+v1 containers are intentionally not read: there is no compatibility or
+migration layer before 1.0. Large-folder deletion runs in the background with
+progress and between-file cancellation; lock/close join it. Suite 2 is the
+only new cipher; no speed claim is made. D and E remain open.
+
+**Stage D is open.** There is no standalone public threat model yet, and
 ordinary-user documentation, plain-language status and confirmations are not
 complete. Recovery-copy confirmation UX is implemented and manually exercised,
-but the broader stage is not done.
+but the broader stage is not done and must cover the Stage C capabilities.
 
-**Stage D is open.** CI runs formatting, clippy, tests, rustdoc, a sealed
+**Stage E is open.** CI runs formatting, clippy, tests, rustdoc, a sealed
 Windows release build and uploads that build as a GitHub Actions artifact for
 14 days; it is not a signed release. Dependency auditing, reproducible signed
 builds, a Windows 10/11 manual matrix, upgrade proofs, an independent review and
 format freeze remain open.
 
-### Final verified build
+### Last verified code build
 
-On 2026-12-24 the final working tree passed:
+On 2026-12-24, after the Stage C implementation, the working tree passed:
 
 - `cargo fmt --all -- --check`;
 - `cargo clippy --all-targets --locked -- -D warnings`;
-- `cargo test --locked`: **145 passed** (106 library, 9 auth, 8 crypto,
-  1 power-notification integration, 20 vault-format integration and 1 vector;
-  no failures or ignored tests);
+- `cargo test --locked`: **161 passed** (114 library, 9 auth, 9 crypto,
+  1 power-notification, 6 Stage C format/data-metadata/background-deletion
+  integration, 20 vault-format integration, 2 independent v2 vectors; no
+  failures or ignored tests);
+- `cargo audit`: no vulnerability advisories; three `unmaintained` warnings for
+  transitive `zbus_names`, `zvariant` and `zvariant_derive` dependencies;
 - `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --locked`.
 
-The sealed release at `target/release/CipherSneaker.exe` was also copied to the
-user's `Documents\CipherSneaker.exe`. Final artifact:
-
-- length **13 431 848 bytes** (13 431 808 protected bytes + 40-byte trailer);
-- SHA-256 **`61bf4b049b6ec3f8635915d31dd24dcc30aa08bc69fac7524da079e80fdffc25`**;
-- protected-prefix SHA-256 `885d92cbbf28f85c6ae0ab3555c3d72bafa64ade4abb49a7926ed52acd5156e7`.
-
-A matching `SHA256SUMS.txt` is produced beside the executable by CI and locally.
-Manual kill/logoff evidence below used earlier sealed Stage B builds; the final
-artifact passed the complete automated checks and was rebuilt after the last
-production change.
+These are host automated checks. The historical Stage A/B manual evidence
+below was produced with earlier builds and is not re-labelled as Stage C
+evidence. A fresh local optimized build was sealed at
+`target/release/CipherSneaker.exe`: 13,509,160 bytes, SHA-256
+`d44d9de17c2019b21d900deb50452697fe704d9e59e444098a3384dcd99a4736`.
+It is an unsigned local artifact, not a signed release, and it was not copied
+over the older `Documents\CipherSneaker.exe`. Stage C did not change the
+declared keyboard/UI flows, but no fresh interactive walkthrough of the New
+files menu or a large-folder UI deletion was performed in this pass; those
+remain for the D/E manual matrix. The repository has no independent security
+review yet.
 
 ## 5. Stages before 1.0
 
-The stages set priority order; they do not forbid parallel work. New features do
-not outrank data safety or honest verification.
+The stages set priority order; they do not forbid parallel work. The four
+Stage C capabilities are explicitly in 1.0 scope; data safety and honest
+verification still outrank feature delivery.
 
 ### Stage A. Reliable core and data preservation
 
@@ -161,7 +181,7 @@ not outrank data safety or honest verification.
   in a fresh instance, deletion, export, write-failure retry and mount. The
   clean Windows 11 sandbox run covered the automated scenarios and app startup;
   drag-and-drop was automated rather than a manual sandbox gesture. Windows 10
-  manual coverage is still a Stage D item.
+  manual coverage is still a Stage E item.
 - [x] **Restore on a new computer:** backup restore with recovery code and
   crash-recovery restart boundaries passed in a freshly provisioned Windows
   Sandbox. A manually created nested document, history restore and restored
@@ -315,7 +335,97 @@ on a clean system, and a backup can actually be restored. — Met.
 limitations are described in plain language, and no unfulfilled promises remain.
 — Met for the practical baseline above.
 
-### Stage C. A clear product and documentation
+### Stage C. Selected capabilities for 1.0 — container and lifecycle work
+
+**Status: complete in the working tree (2026-12-24).** These four items were
+explicitly moved from deferred ideas and research into pre-1.0 scope and are
+now implemented with host-side automated verification. Interactive GUI
+walkthrough, Windows 10/Sandbox proof and independent review remain release
+work under Stages D/E; they are not claimed here.
+
+- [x] **Streaming encryption aligned with established designs.** The previous
+  container already splits plaintext into 64 KiB AEAD blocks with per-block
+  nonces, an authenticated footer and an end-to-end plaintext hash; this is not
+  a greenfield introduction of chunking. Review that construction against the
+  published designs of age STREAM, Google Tink Streaming AEAD and the AWS
+  Encryption SDK. Record the chosen model, the exact properties imported and
+  every deviation. Settle chunk and final-chunk handling, nonce construction
+  and uniqueness (including random access), AAD binding to the file, suite,
+  header and record order, and detection of truncation, reordering,
+  duplication, appended data and cross-file block substitution. Produce an
+  explicit format decision, independent vectors and regression tests for those
+  failure paths. **Done:** the specification records the adopted
+  properties and deviations from age, Tink and AWS in `FORMAT.md`. Version 2
+  adds a cryptographically authenticated final-block flag, suite-specific
+  counter nonces and an authenticated padding length. Regression tests cover missing,
+  unexpected and unknown flags, every truncation and byte flip, reordering,
+  appended/duplicated footers, cross-file splicing and range reads. Two
+  independent v2 vectors (direct HKDF and literal framing) pass. Earlier
+  pre-release v1 containers are rejected as invalid magic by design.
+- [x] **AES-256-GCM as suite 2.** Add it as a selectable authenticated cipher
+  for new files, keep suite 1 readable and writable, and retain suite 1 as the
+  default unless a separate decision changes it. Design nonce allocation for
+  all header, block and footer uses without reuse, account for the different
+  nonce size in the prefix layout, and bind the suite into authenticated
+  context and key derivation. Cover header, block, footer, random access,
+  export, history and backup paths; add independent suite-1/suite-2 vectors and
+  tamper, cross-suite and unknown-suite tests. Do not claim a speed benefit
+  without a measured benchmark. **Done:** suite 2 is selectable in the New
+  files preference and is used for imports, directory markers, editor saves
+  and Work Session writes; suite 1 remains the default. The 12-byte nonce
+  slots, zeroed unused bytes, HKDF suite labels, header/block/footer
+  roundtrips, random access, wrong-key, downgrade and unknown-suite paths are
+  tested. No speed claim was added.
+- [x] **Metadata concealment.** The encrypted header already hides names,
+  paths, sizes, types and internal times, and physical container names are
+  random. An observer can still see those containers, their count, their exact
+  sizes and filesystem timestamps. Add authenticated padding under a documented
+  size-class policy and normalise externally visible filesystem timestamps for
+  live containers. Audit history, drafts, journals, notes, backups and cleanup
+  artifacts and state which of them this policy covers. Padding must preserve
+  the authenticated original size and exported bytes, work with range reads and
+  be rejected when modified, truncated or ambiguous. Test every class boundary,
+  including empty files, and the practical timestamp behaviour on NTFS. Keep
+  honest limits: existence and count, the size class and total disk usage,
+  appearance/disappearance timing, filesystem allocation, journals, shadow
+  copies, backups and explicit exports can still reveal information. This is
+  not plausible deniability or a promise to hide that a vault exists.
+  **Done:** every v2 container is padded to the documented class schedule
+  (4 KiB powers of two through 1 MiB, then 256 KiB steps, authenticated
+  maximum below 512 KiB). Both suites, empty files, class boundaries,
+  canonical/rejected padding lengths and tampering are tested. Published
+  vault-format artifacts are stamped `2000-01-01T00:00:00Z` before rename on
+  NTFS and the creation, access and write times are checked. README/FORMAT
+  list the uncovered public settings, directories, coarse size buckets,
+  activity, filesystem and external-copy leaks.
+- [x] **Background deletion.** Move the current container-deletion work —
+  best-effort zero-overwrite, flush, sync and unlink of each container, plus
+  unlinking its history sidecars — off the UI thread. Show progress, allow
+  cancellation only between files, and report partial success and every failed
+  target accurately. Define which concurrent operations are refused or
+  serialised, and make lock, close, auto-close and shutdown account for an
+  active deletion so no worker keeps mutating after lock or exit. Test success,
+  per-file errors after partial progress, cancellation, directory markers,
+  history removal, read-only mode and the lock/close paths. The existing
+  best-effort erasure limits remain unchanged: neither background work nor a
+  progress bar makes SSD, snapshot or backup erasure guaranteed. **Done:**
+  deletion runs as a single cancellable worker job, reports progress per
+  overwritten live container and counts every failed target. Tests cover
+  partial failure followed by success, cancellation before start and only
+  after a complete file, progress totals, history unlink behaviour (existing
+  version tests), read-only guards and locking while a deletion is active.
+  Lock/close wait for the worker; a worker panic produces a
+  deletion-specific warning. Active mount and another background job refuse
+  a new deletion.
+
+**Done when:** all four capabilities are implemented and covered by success and
+error tests, the streaming/AES/padding changes are reflected in `FORMAT.md` and
+independent vectors, deletion remains safe across cancel and lifecycle paths,
+and user-facing documentation states the new behaviour and remaining limits. —
+Met in the working tree by automated host checks listed below; no independent
+external review, manual Windows 10/11 matrix or signed release is claimed.
+
+### Stage D. A clear product and documentation
 
 - [ ] **Public threat model and security notes (`SECURITY.md`).** README and
   ROADMAP contain the current technical model and limits, but no standalone
@@ -342,7 +452,7 @@ limitations are described in plain language, and no unfulfilled promises remain.
 **Done when:** a new user can create a vault, add files, make a backup and
 understand the protection boundaries without a developer.
 
-### Stage D. Readiness for the 1.0 release
+### Stage E. Readiness for the 1.0 release
 
 - [ ] **Automated primary-scenario tests and manual matrix on supported Windows
   10/11; separate optional WinFsp check.** Progress: 145 automated tests pass,
@@ -362,27 +472,30 @@ understand the protection boundaries without a developer.
   format is not complete.
 - [ ] **Independent external security review and remediation.** Not performed;
   README prominently discloses this.
-- [ ] **Format test vectors and freeze `FORMAT.md` v1.** A passing frozen
-  length/SHA vector regression exists. It calls production HKDF/metadata
-  serialization helpers and is not a fully independent reference assembly;
-  stronger independent vectors and the release-time format freeze remain.
+- [ ] **Format test vectors and freeze `FORMAT.md` v2.** The current v2
+  candidate has independent length/SHA vectors for both suites that derive
+  keys directly with HKDF, write framing literally and use deterministic
+  padding. Remaining: literal metadata JSON bytes and additional independent
+  implementations, final review of the frozen bytes, and the release-time
+  document freeze.
 
-**Done when:** stages A–C are complete, independent review has passed, the format
-is frozen, and released files can be verified against source and signature.
+**Done when:** Stages A–D are complete, independent review has passed, the
+format is frozen, and released files can be verified against source and
+signature.
 
 ## 6. Deliberately outside 1.0
 
 - Decoy passwords, panic passwords, plausible deniability and hidden volumes.
   The existing **Panic Lock** is only an immediate lock/discard-pending-writes
   action, not destruction or a decoy mechanism.
-- Hiding container sizes and normalising file timestamps.
 - Deep cleaning of GPU textures, driver caches and DWM previews.
 - Certification profiles and standards such as NIST SP 800-88, NIST SP 800-132
   and CNSA 2.0.
-- New ciphers (AES-256-GCM), key exchange, hardware factors and federation.
+- Additional ciphers beyond the selected AES-256-GCM suite, key exchange,
+  hardware factors and federation.
 - Cloud sync, mobile and other platforms, browser extensions and plugins,
   full-disk encryption and hidden operating systems.
-- Background deletion of large folders and complex enterprise access policies.
+- Complex enterprise access policies.
 
 These ideas are preserved in [IDEAS.md](IDEAS.md) and [RESEARCH.md](RESEARCH.md);
 they are not release blockers.
@@ -391,15 +504,12 @@ they are not release blockers.
 
 Only after a stable release and separate design work:
 
-- **Elevated-risk mode:** decoy/panic passwords, metadata concealment and
-  extended memory protection with an honest warning that coercion and seizure
-  are not guaranteed safe.
-- **Technical evolution:** an additional cipher with validated nonces, encrypted
-  sharing/hardware factors, background cleanup of large folders and safe
-  sharing of one chosen file.
-- **Research and certification:** NIST SP 800-88 Rev. 2, NIST SP 800-132,
-  CNSA 2.0 and deeper GPU-memory protection. These are research topics, not
-  promises.
+- **Elevated-risk mode:** decoy/panic passwords and extended memory protection
+  with an honest warning that coercion and seizure are not guaranteed safe.
+- **Technical evolution:** additional ciphers with validated nonces, encrypted
+  sharing/hardware factors and safe sharing of one chosen file.
+- **Research and certification:** NIST SP 800-132, CNSA 2.0 and deeper
+  GPU-memory protection. These are research topics, not promises.
 
 ## 8. How we work
 

@@ -7,11 +7,13 @@ use crate::protected::ProtectedBuffer;
 use sha2::{Digest, Sha256};
 
 use super::block::encode_block;
+use super::concealment::{normalize_file_timestamps, padded_container_len};
 use super::footer::write_footer;
 use super::header::seal_header;
 use super::{
     expected_block_count, read_up_to, EncryptOptions, EncryptReport, VaultError, VaultMetadata,
-    BLOCK_PLAIN_SIZE, MAX_BLOCKS,
+    BLOCK_PLAIN_SIZE, FOOTER_LENGTH_LEN, FOOTER_V2_FIXED_PLAINTEXT_LEN, MAX_BLOCKS,
+    MAX_FOOTER_PADDING_LEN,
 };
 
 fn write_encrypted<R: Read, W: Write + ?Sized>(
@@ -59,7 +61,13 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
         if index >= MAX_BLOCKS {
             return Err(VaultError::FileTooLarge(metadata.original_size));
         }
-        let block = encode_block(&context, index, &buffer[..filled], options.compress)?;
+        let block = encode_block(
+            &context,
+            index,
+            &buffer[..filled],
+            options.compress,
+            index + 1 == expected_blocks,
+        )?;
         writer.write_all(&block.record)?;
         offsets.push(position);
         position = position
@@ -97,6 +105,33 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
     }
 
     let digest: [u8; 32] = hasher.finalize().into();
+    let offset_table_bytes = offsets
+        .len()
+        .checked_mul(8)
+        .ok_or(VaultError::AllocationFailed)?;
+    let footer_plaintext_without_padding = FOOTER_V2_FIXED_PLAINTEXT_LEN
+        .checked_add(offset_table_bytes)
+        .ok_or(VaultError::AllocationFailed)?;
+    let unpadded_total = position
+        .checked_add(
+            u64::try_from(footer_plaintext_without_padding)
+                .map_err(|_| VaultError::AllocationFailed)?,
+        )
+        .and_then(|length| length.checked_add(AEAD_TAG_LEN as u64))
+        .and_then(|length| length.checked_add(FOOTER_LENGTH_LEN as u64))
+        .ok_or(VaultError::FileTooLarge(u64::MAX))?;
+    let padded_total = padded_container_len(unpadded_total)?;
+    let padding_len = usize::try_from(
+        padded_total
+            .checked_sub(unpadded_total)
+            .ok_or(VaultError::AllocationFailed)?,
+    )
+    .map_err(|_| VaultError::AllocationFailed)?;
+    if padding_len > MAX_FOOTER_PADDING_LEN {
+        return Err(VaultError::InvalidFooter(
+            "canonical padding exceeds the format bound",
+        ));
+    }
     write_footer(
         writer,
         &context,
@@ -104,6 +139,7 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
         position,
         &digest,
         options.compress,
+        padding_len,
     )?;
     let saved_bytes = if options.compress {
         raw_block_bytes.saturating_sub(stored_block_bytes)
@@ -386,6 +422,7 @@ pub(crate) fn encrypt_open_file(
     )
     .and_then(|report| {
         progress(0)?;
+        normalize_file_timestamps(&temp_path)?;
         if destination_path.exists() {
             return Err(VaultError::DestinationExists(
                 destination_path.to_path_buf(),
@@ -416,6 +453,25 @@ pub fn encrypt_directory_marker(
     destination_path: &Path,
     metadata: &VaultMetadata,
 ) -> Result<(), VaultError> {
+    encrypt_directory_marker_with_options(
+        master_key,
+        destination_path,
+        metadata,
+        EncryptOptions::default(),
+    )
+}
+
+/// Like [`encrypt_directory_marker`], with an explicit cipher suite.
+///
+/// # Errors
+///
+/// See [`encrypt_directory_marker`].
+pub fn encrypt_directory_marker_with_options(
+    master_key: &MasterKey,
+    destination_path: &Path,
+    metadata: &VaultMetadata,
+    options: EncryptOptions,
+) -> Result<(), VaultError> {
     metadata.validate()?;
     if !metadata.is_directory {
         return Err(VaultError::InvalidRelativePath(
@@ -432,18 +488,14 @@ pub fn encrypt_directory_marker(
     let write_result = (|| -> Result<(), VaultError> {
         let mut writer = BufWriter::new(temp_file);
         let mut empty = Cursor::new(&[][..]);
-        let _report = write_encrypted(
-            master_key,
-            &mut empty,
-            &mut writer,
-            metadata,
-            EncryptOptions::default(),
-        )?;
+        let _report = write_encrypted(master_key, &mut empty, &mut writer, metadata, options)?;
         writer.flush()?;
         let file = writer
             .into_inner()
             .map_err(|error| VaultError::Io(error.into_error()))?;
         file.sync_all()?;
+        drop(file);
+        normalize_file_timestamps(&temp_path)?;
         if destination_path.exists() {
             return Err(VaultError::DestinationExists(
                 destination_path.to_path_buf(),

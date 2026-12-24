@@ -11,7 +11,7 @@ or Chromium.
 
 > **Pre-release status.** No stable release exists yet. Formats and APIs may
 > change until 1.0. The first stable release will freeze the block container
-> format as version 1. See [ROADMAP.md](ROADMAP.md) for the active plan and
+> format as version 2. See [ROADMAP.md](ROADMAP.md) for the active plan and
 > current status, and [FORMAT.md](FORMAT.md) for the format specification.
 
 > [!WARNING]
@@ -30,7 +30,16 @@ or Chromium.
   compression toggle with saved-bytes statistics and optional TTL in days.
   Export files or directory trees with AEAD/SHA-256 verification, edit text in
   the internal editor, open **History**, and best-effort zero-overwrite delete.
-  Search virtual paths (`Ctrl+F`), pin favorites and filter by favorites.
+  Large deletions run in the background with byte progress and cancel only
+  between whole files. Search virtual paths (`Ctrl+F`), pin favorites and
+  filter by favorites.
+- **Format version 2, AES choice and metadata concealment.** New containers are
+  written with canonical size-class padding, an authenticated final-block
+  marker, and a fixed external timestamp. The **New files** menu chooses
+  XChaCha20-Poly1305 (suite 1, default) or AES-256-GCM (suite 2); an existing
+  file stays readable under either choice and is rewritten with the selected
+  suite on its next successful save. See [FORMAT.md](FORMAT.md) for the exact
+  wire format.
 - **Read-only and Work sessions.** Choose Built-in explorer (default),
   Read-only drive or Work session before unlocking. Read-only mode blocks
   mutations and hides expired entries without purging them.
@@ -96,23 +105,26 @@ or Chromium.
   It can be enabled/disabled at setup or later while unlocked. TOTP is an
   application-level second step, not part of the key-encryption key; the
   recovery code bypasses it.
-- **Per-file containers.** Each `.vault` file has a random 16-byte HKDF salt,
-  random header nonce and random block/footer nonce prefix. Separate
-  `header_key`, `body_key` and `footer_key` are derived with HKDF-SHA256; the
-  authenticated cipher suite ID is appended to every HKDF label and bound into
-  all AAD. Only suite 1 (XChaCha20-Poly1305) is implemented today; additional
-  suites are planned.
+- **Per-file containers.** Each `.vault` file has a random 16-byte HKDF salt
+  and separate `header_key`, `body_key` and `footer_key` derived with
+  HKDF-SHA256. The authenticated cipher suite ID is appended to every HKDF
+  label and bound into all AAD. **Suite 1** is XChaCha20-Poly1305 (24-byte
+  nonces, default); **suite 2** is AES-256-GCM (12-byte nonces, selectable for
+  new files). Only one suite is used for each container; both are implemented
+  and tested, and unknown suites are rejected before decryption.
 - **Block format.** Plaintext is split into independent 64 KiB blocks. Each
   block is compressed with Zstandard only if that makes it smaller, then
-  encrypted with XChaCha20-Poly1305 using its own nonce and AAD. The encrypted
+  encrypted with the file's selected suite using its own counter nonce and AAD.
+  Version 2 cryptographically marks only the last block as final. The encrypted
   JSON header stores name, size, creation/optional-expiry timestamps, MIME type,
-  virtual path and directory marker. The encrypted footer stores the offset table,
-  plaintext SHA-256, compression option and body end. Full decryption verifies
-  the SHA-256; range reads authenticate only the footer and overlapping blocks.
-  Full decryption rejects truncation, reordering, appended data and cross-file
-  splicing. Non-empty range reads authenticate the footer and overlapping
-  blocks, but not the whole-file SHA-256. See [FORMAT.md](FORMAT.md) for the
-  byte-level specification, including the zero-length range case.
+  virtual path and directory marker. The encrypted footer stores the offset
+  table, plaintext SHA-256, compression option, body end and authenticated
+  padding. Full decryption verifies the SHA-256 and final-block marker; range
+  reads authenticate only the footer and overlapping blocks. Full decryption
+  rejects truncation, reordering, appended data and cross-file splicing.
+  Non-empty range reads do not recompute the whole-file SHA-256. See
+  [FORMAT.md](FORMAT.md) for the byte-level specification, size classes,
+  reference-design comparison and zero-length range case.
 - **Memory hygiene.** Keys and decrypted buffers are wiped with `zeroize`;
   key types and credential buffers redact their contents in `Debug`; vault
   metadata `Debug` still shows encrypted-at-rest names and paths. On Windows,
@@ -317,7 +329,7 @@ key, recovery code or failed-attempt state.
 | `.ciphersneaker-move` | Encrypted move transaction journal |
 | `.ciphersneaker-notes` | Encrypted Secure Notes and favorites |
 | `.ciphersneaker-inventory` | Encrypted Vault Doctor baseline |
-| `.ciphersneaker-preferences.json` | Non-secret app preference: auto-close delay |
+| `.ciphersneaker-preferences.json` | Non-secret app preferences: auto-close delay and selected cipher for new files |
 | `%LOCALAPPDATA%\CipherSneaker\pending-cleanup\` | Per-user DPAPI-encrypted export cleanup journals (outside the vault; legacy vault-local journals are also scanned) |
 | `.ciphersneaker-mount.lock` | Active session lock |
 | `*.csbackup/` | Backup generations (usually stored on another disk) |
@@ -327,10 +339,10 @@ key, recovery code or failed-attempt state.
 
 ```text
 src/
-├── crypto.rs          # Argon2id, HKDF-SHA256, XChaCha20-Poly1305, key types
+├── crypto.rs          # Argon2id, HKDF-SHA256, XChaCha20-Poly1305, AES-256-GCM, key types
 ├── protected.rs       # growable VirtualLock-backed plaintext buffers and DPAPI sealing
 ├── vault_format/      # block container: mod, header, block, footer, reader,
-│                      # writer, verification, range_cache
+│                      # writer, verification, range_cache, concealment
 ├── auth/              # auth mod, config, password, totp, throttle
 ├── storage/           # mod (Progress/Space), transactions, backup, health, verified
 ├── versions.rs        # document history and crash-recovery journal
@@ -346,7 +358,7 @@ src/
 scripts/
 ├── seal_exe.py        # appends integrity trailer after a release build
 └── release_sign.py    # Ed25519 keygen/sign/verify via OpenSSH ssh-keygen
-tests/                 # integration tests, hidden-window notification test and format vector
+tests/                 # integration tests, hidden-window notifications and current format vectors
 ```
 
 ## Build, test and release
@@ -355,6 +367,7 @@ tests/                 # integration tests, hidden-window notification test and 
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo audit
 $env:RUSTDOCFLAGS='-D warnings'; cargo doc --no-deps --locked
 cargo build --release --locked
 python scripts\seal_exe.py target\release\CipherSneaker.exe
@@ -367,8 +380,9 @@ trailer, and the sealed executable stays runnable. When WinFsp 2.x is installed,
 pagination, rename/delete, Git workflow, remount persistence, normal and forced
 unmount); otherwise that test is skipped. The integration suite also includes
 `tests/power_notifications.rs`, which uses a hidden window and the real Windows
-message queue to check the posted-notification hook, and
-`tests/vectors.rs`, which checks the frozen format vector.
+message queue to check the posted-notification hook. The independent
+`tests/vectors_v2.rs` covers both version 2 suites. `tests/stage_c_format.rs`
+covers both suites, final-block flags, size classes and external timestamps.
 Real WinFsp tests return early and count as passed when the driver is absent.
 The mounted roundtrip includes a Git workflow step only when `git` is on
 `PATH`; separate tests cover the native read-only drive and forced unmount.
@@ -381,8 +395,9 @@ WinFsp remains optional and is loaded dynamically only when Mount Drive is used.
 ### GitHub Actions artifact
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main`,
-pull requests and manual `workflow_dispatch`. After formatting, clippy, tests,
-rustdoc checks and a locked release build, it seals
+pull requests and manual `workflow_dispatch`. It installs `cargo-audit` and
+audits the locked dependency graph first, then runs formatting, clippy, tests,
+rustdoc checks and a locked release build. Finally it seals
 `target/release/CipherSneaker.exe`, writes `SHA256SUMS.txt` for that sealed file
 and uploads both with `actions/upload-artifact@v6` as
 `CipherSneaker-windows-x64-<run_number>` for 14 days. Download it from the
@@ -399,9 +414,25 @@ key, detached signature or checksum set is present in the repository.
 
 - **Secure deletion is best effort.** Zero-overwrite before unlink cannot
   guarantee erasure on SSDs, NTFS journals, Volume Shadow Copies, backups or
-  cloud sync. Deleting large folders overwrites each container synchronously on
-  the UI thread, so the interface can pause while zeros are written and synced.
-  Live `.vault` containers are overwritten; history sidecars are only unlinked.
+  cloud sync. Deletion runs on a background worker with byte progress and
+  cancellation only between whole files; a single large container can still
+  take time to finish before the job or cancellation completes. Live `.vault`
+  containers are overwritten; history sidecars are only unlinked. Lock, close
+  and auto-close wait for the worker to stop. A per-file failure is reported
+  after any earlier files were already deleted, and a failed partial overwrite
+  can leave that container unusable.
+- **Filesystem metadata concealment is partial.** Encrypted containers are
+  padded to size classes (powers of two from 4 KiB through 1 MiB, then 256 KiB
+  steps) with an authenticated footer padding of at most about 512 KiB, and
+  protected files written by the vault are stamped with one fixed external
+  timestamp. Names, paths, original size and content remain encrypted. Padding
+  reveals the class rather than the exact length, which is still coarse-sized
+  information for large files; file count, existence, addition/removal timing,
+  directory timestamps, total disk use, filesystem allocation, journals,
+  shadow copies, backups and exports are not hidden. Public settings,
+  preferences, keyfiles and recovery text are not normalised. The timestamp
+  policy is tested on NTFS. This is not plausible deniability or a promise to
+  hide that the vault exists.
 - **Screen protection is not absolute.** It does not stop a camera pointed at
   the screen. Threat-monitor warnings are best effort: process names can be
   spoofed, tool lists are incomplete, some tools consume `PrintScreen` before

@@ -2,7 +2,7 @@
 //! authenticated 64 KiB blocks, encrypted offset footer, random range reads,
 //! atomic file encryption and best-effort secure deletion.
 //!
-//! # Wire format (pre-release block format, format version 1)
+//! # Wire format (pre-release block format, version 2)
 //!
 //! All integers are big-endian.
 //!
@@ -12,11 +12,11 @@
 //!
 //! | Offset | Size | Field |
 //! |---:|---:|---|
-//! | 0 | 8 | Magic `VAULT\0\x01\0` |
+//! | 0 | 8 | Magic `VAULT\0\x02\0` |
 //! | 8 | 16 | Random per-file salt for HKDF-SHA256 |
-//! | 24 | 24 | XChaCha20-Poly1305 nonce for the encrypted header |
-//! | 48 | 16 | Random prefix for per-block and footer nonces |
-//! | 64 | 2 | Cipher suite identifier (`u16`; suite 1 = XChaCha20-Poly1305) |
+//! | 24 | 24 | Header nonce slot (suite 1 uses 24 bytes; suite 2 uses 12 and the rest must be zero) |
+//! | 48 | 16 | Random prefix slot for per-block and footer nonces (unused bytes are zero) |
+//! | 64 | 2 | Cipher suite identifier (`u16`; 1 = XChaCha20-Poly1305, 2 = AES-256-GCM) |
 //! | 66 | 4 | `u32` length of the encrypted header (ciphertext + tag) |
 //! | 70 | `N` | Encrypted JSON metadata header |
 //! | ... | ... | Blocks (see below) |
@@ -28,19 +28,23 @@
 //!
 //! * Header AAD: the complete 70-byte prefix. The cipher suite identifier is
 //!   part of the prefix and of every HKDF key label.
-//! * Block nonce: the 16-byte block nonce prefix followed by the 8-byte block
-//!   index. Each block is a 20-byte record header followed by the AEAD
+//! * Block nonce: the suite's nonce prefix followed by the 8-byte block
+//!   index. Suite 1 uses a 16-byte prefix (24-byte nonce); suite 2 uses a
+//!   4-byte prefix (12-byte nonce). Each block is a 20-byte record header
+//!   followed by the AEAD
 //!   ciphertext (with 16-byte tag):
 //!   `[u64 index][u8 flags][3 reserved zero bytes][u32 stored_len][u32 plaintext_len]`.
 //!   Block AAD: the 70-byte prefix, the encrypted header and the 20-byte record
-//!   header. `flags` is 0 for raw and 1 for Zstandard-compressed data; a block
-//!   is compressed only when it becomes smaller. Blocks hold up to 64 KiB of
-//!   plaintext; every block except the last is exactly 64 KiB.
-//! * Footer nonce: the 16-byte block nonce prefix followed by `u64::MAX`.
-//!   Footer plaintext:
-//!   `[u64 block_count][u64 body_end][u8 plaintext_sha256[32]][u64 options][u64 offset]*`.
+//!   header. `flags` bit 1 marks the final block and bit 0 marks
+//!   Zstandard compression; all other bits are zero. A block is compressed
+//!   only when it becomes smaller. Blocks hold up to 64 KiB of plaintext;
+//!   every block except the last is exactly 64 KiB.
+//! * Footer nonce: the suite's block nonce prefix followed by `u64::MAX`;
+//!   the footer has its own HKDF-derived key. Footer plaintext:
+//!   `[u64 block_count][u64 body_end][u8 plaintext_sha256[32]][u64 options][u64 offset]*[u32 padding_len][u8 padding]`.
 //!   Footer AAD: the 70-byte prefix, the encrypted header, the ASCII domain
-//!   `CSFTR001` and the `u32` footer length.
+//!   `CSFTR002` and the `u32` footer length. Padding is random but
+//!   authenticated; its length is canonical for the container size class.
 //!
 //! The authenticated metadata stores the exact original size. The number of
 //! blocks and every block's plaintext length are derived from it, so full
@@ -51,6 +55,7 @@
 #![forbid(unsafe_code)]
 
 mod block;
+mod concealment;
 mod footer;
 mod header;
 mod range_cache;
@@ -71,6 +76,11 @@ use crate::protected::ProtectedBuffer;
 
 use crate::crypto::{CryptoError, AEAD_NONCE_LEN, AEAD_TAG_LEN, SALT_LEN};
 
+pub(crate) use concealment::normalize_file_timestamps;
+pub use concealment::{
+    padded_container_len, LINEAR_CLASS_STEP, MAX_FOOTER_PADDING_LEN, MIN_CONTAINER_CLASS,
+    NORMALIZED_FILESYSTEM_UNIX_SECONDS, POWER_OF_TWO_CLASS_LIMIT,
+};
 pub(crate) use range_cache::RangeCache;
 pub(crate) use reader::decrypt_stream;
 pub use reader::{
@@ -83,10 +93,11 @@ pub use verification::{
 pub(crate) use writer::{create_temp_file_near, encrypt_open_file};
 pub use writer::{
     encrypt_bytes, encrypt_bytes_with_options, encrypt_bytes_with_report, encrypt_directory_marker,
-    encrypt_file, encrypt_file_with_options, encrypt_reader, encrypt_reader_with_options,
+    encrypt_directory_marker_with_options, encrypt_file, encrypt_file_with_options, encrypt_reader,
+    encrypt_reader_with_options,
 };
 
-pub const MAGIC: [u8; 8] = *b"VAULT\x00\x01\x00";
+pub const MAGIC: [u8; 8] = *b"VAULT\x00\x02\x00";
 
 /// Random per-file HKDF salt length.
 pub const FILE_SALT_LEN: usize = SALT_LEN;
@@ -114,6 +125,11 @@ pub const FOOTER_LENGTH_LEN: usize = 4;
 /// Fixed part of the footer plaintext before the offset table:
 /// `block_count (8) + body_end (8) + sha256 (32) + options (8)`.
 pub const FOOTER_FIXED_PLAINTEXT_LEN: usize = 56;
+/// Length of the footer `padding_len` field.
+pub const FOOTER_PADDING_LEN_LEN: usize = 4;
+/// Footer plaintext length excluding offsets and padding bytes.
+pub const FOOTER_V2_FIXED_PLAINTEXT_LEN: usize =
+    FOOTER_FIXED_PLAINTEXT_LEN + FOOTER_PADDING_LEN_LEN;
 /// Footer option bit: compression was enabled for the file.
 pub const FOOTER_OPTION_COMPRESS: u64 = 0x01;
 /// Maximum number of blocks supported by the format.
@@ -133,7 +149,8 @@ pub const DIRECTORY_MIME_TYPE: &str = "inode/directory";
 pub const VAULT_EXTENSION: &str = "vault";
 
 const BLOCK_FLAG_COMPRESSED: u8 = 0x01;
-const FOOTER_DOMAIN: &[u8; 8] = b"CSFTR001";
+const BLOCK_FLAG_FINAL: u8 = 0x02;
+const FOOTER_DOMAIN_V2: &[u8; 8] = b"CSFTR002";
 const ZERO_BLOCK_LEN: usize = 64 * 1024;
 
 const OFFSET_MAGIC: usize = 0;
@@ -147,12 +164,16 @@ const _: () = assert!(OFFSET_HEADER_LENGTH + HEADER_LENGTH_LEN == FIXED_PREFIX_L
 const _: () = assert!(FIXED_PREFIX_LEN == 70);
 
 /// Cipher suite identifier stored in the authenticated prefix of every file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u16)]
 pub enum CipherSuite {
     /// Suite 1: XChaCha20-Poly1305 (default).
     #[default]
+    #[serde(rename = "xchacha20-poly1305")]
     XChaCha20Poly1305 = 1,
+    /// Suite 2: AES-256-GCM for new version 2 containers.
+    #[serde(rename = "aes-256-gcm")]
+    Aes256Gcm = 2,
 }
 
 impl CipherSuite {
@@ -160,6 +181,30 @@ impl CipherSuite {
     #[must_use]
     pub const fn id(self) -> u16 {
         self as u16
+    }
+
+    /// AEAD nonce length in bytes for this suite.
+    #[must_use]
+    pub const fn nonce_len(self) -> usize {
+        match self {
+            Self::XChaCha20Poly1305 => AEAD_NONCE_LEN,
+            Self::Aes256Gcm => crate::crypto::AES_GCM_NONCE_LEN,
+        }
+    }
+
+    /// Random prefix length used before the 8-byte block index in nonces.
+    #[must_use]
+    pub const fn block_nonce_prefix_len(self) -> usize {
+        self.nonce_len() - 8
+    }
+
+    /// Human-readable name for selection in the interface.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "XChaCha20-Poly1305 (suite 1)",
+            Self::Aes256Gcm => "AES-256-GCM (suite 2)",
+        }
     }
 
     /// Parses a suite identifier from a container prefix.
@@ -170,6 +215,7 @@ impl CipherSuite {
     pub fn from_id(id: u16) -> Result<Self, VaultError> {
         match id {
             1 => Ok(Self::XChaCha20Poly1305),
+            2 => Ok(Self::Aes256Gcm),
             other => Err(VaultError::UnsupportedCipherSuite(other)),
         }
     }
@@ -425,6 +471,8 @@ pub enum VaultError {
     Crypto(CryptoError),
     /// The container does not start with [`MAGIC`].
     InvalidMagic,
+    /// Fixed-prefix fields violate the container's canonical constraints.
+    InvalidHeader(&'static str),
     /// The prefix names a cipher suite this build does not support.
     UnsupportedCipherSuite(u16),
     /// The encrypted header length field is smaller than a Poly1305 tag or
@@ -489,6 +537,9 @@ impl fmt::Display for VaultError {
             Self::Crypto(error) => write!(formatter, "cryptographic error: {error}"),
             Self::InvalidMagic => {
                 formatter.write_str("not a CipherSneaker vault: invalid magic bytes")
+            }
+            Self::InvalidHeader(reason) => {
+                write!(formatter, "invalid vault header: {reason}")
             }
             Self::UnsupportedCipherSuite(suite) => {
                 write!(formatter, "unsupported cipher suite: {suite}")
@@ -808,16 +859,21 @@ fn expected_block_plaintext_len(index: u64, original_size: u64) -> Result<usize,
 /// Returns I/O errors or [`VaultError::TempFileCreationFailed`].
 pub fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let (temp_path, mut temp_file) = create_temp_file_near(destination)?;
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> Result<(), VaultError> {
         temp_file.write_all(bytes)?;
         temp_file.flush()?;
         temp_file.sync_all()?;
         drop(temp_file);
-        fs::rename(&temp_path, destination)
+        normalize_file_timestamps(&temp_path)?;
+        fs::rename(&temp_path, destination).map_err(VaultError::Io)
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(VaultError::Io(error));
+        if let Err(cleanup) = fs::remove_file(&temp_path) {
+            if cleanup.kind() != ErrorKind::NotFound {
+                return Err(VaultError::Io(cleanup));
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -836,6 +892,21 @@ pub fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<(), VaultEr
 /// Returns [`VaultError::NotRegularFile`] for non-regular files, or an I/O
 /// error if opening, overwriting, syncing or removing fails.
 pub fn secure_delete_file(path: &Path) -> Result<(), VaultError> {
+    secure_delete_file_with_progress(path, &mut |_| {})
+}
+
+/// Like [`secure_delete_file`], reporting bytes overwritten after each
+/// successful write so a background job can show smooth progress. The callback
+/// does not control cancellation or failure: cancellation is checked only
+/// between files by the caller.
+///
+/// # Errors
+///
+/// See [`secure_delete_file`].
+pub(crate) fn secure_delete_file_with_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(usize),
+) -> Result<(), VaultError> {
     let link_metadata = fs::symlink_metadata(path)?;
     if !link_metadata.file_type().is_file() {
         return Err(VaultError::NotRegularFile(path.to_path_buf()));
@@ -849,6 +920,7 @@ pub fn secure_delete_file(path: &Path) -> Result<(), VaultError> {
         let take = remaining.min(ZERO_BLOCK_LEN as u64);
         let batch = usize::try_from(take).map_err(|_| VaultError::FileTooLarge(remaining))?;
         file.write_all(&zeros[..batch])?;
+        progress(batch);
         remaining -= take;
     }
     file.flush()?;
@@ -977,7 +1049,7 @@ mod tests {
         .unwrap();
         let context = seal_header(&master, &metadata, CipherSuite::XChaCha20Poly1305).unwrap();
         let offset = context.header_end_offset();
-        let block = encode_block(&context, 0, plaintext, true).unwrap();
+        let block = encode_block(&context, 0, plaintext, true, true).unwrap();
 
         let build_container = |hash: &[u8; 32]| {
             let mut container = Vec::new();
@@ -985,7 +1057,22 @@ mod tests {
             container.extend_from_slice(&context.encrypted_header);
             container.extend_from_slice(&block.record);
             let body_end = container.len() as u64;
-            write_footer(&mut container, &context, &[offset], body_end, hash, true).unwrap();
+            let unpadded = body_end
+                + FOOTER_V2_FIXED_PLAINTEXT_LEN as u64
+                + 8
+                + AEAD_TAG_LEN as u64
+                + FOOTER_LENGTH_LEN as u64;
+            let padding_len = (padded_container_len(unpadded).unwrap() - unpadded) as usize;
+            write_footer(
+                &mut container,
+                &context,
+                &[offset],
+                body_end,
+                hash,
+                true,
+                padding_len,
+            )
+            .unwrap();
             container
         };
 

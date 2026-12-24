@@ -2,12 +2,14 @@ use std::io::Read;
 
 use zeroize::Zeroizing;
 
-use crate::crypto::{self, FileKeys, MasterKey, AEAD_NONCE_LEN, AEAD_TAG_LEN};
+use crate::crypto::{
+    self, FileKeys, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, AES_GCM_NONCE_LEN,
+};
 
 use super::{
     map_open_crypto_error, read_exact_or_truncated, CipherSuite, VaultError, VaultMetadata,
     BLOCK_NONCE_PREFIX_LEN, BLOCK_RECORD_HEADER_LEN, FILE_SALT_LEN, FIXED_PREFIX_LEN,
-    FOOTER_DOMAIN, HEADER_LENGTH_LEN, HEADER_NONCE_LEN, MAGIC, MAX_ENCRYPTED_HEADER_LEN,
+    FOOTER_DOMAIN_V2, HEADER_LENGTH_LEN, HEADER_NONCE_LEN, MAGIC, MAX_ENCRYPTED_HEADER_LEN,
     OFFSET_BLOCK_NONCE_PREFIX, OFFSET_FILE_SALT, OFFSET_HEADER_LENGTH, OFFSET_HEADER_NONCE,
     OFFSET_MAGIC, OFFSET_SUITE_ID, SUITE_ID_LEN,
 };
@@ -32,8 +34,8 @@ impl Prefix {
             encrypted_header_len,
         };
         crypto::fill_random(&mut prefix.file_salt)?;
-        crypto::fill_random(&mut prefix.header_nonce)?;
-        crypto::fill_random(&mut prefix.block_nonce_prefix)?;
+        crypto::fill_random(&mut prefix.header_nonce[..suite.nonce_len()])?;
+        crypto::fill_random(&mut prefix.block_nonce_prefix[..suite.block_nonce_prefix_len()])?;
         Ok(prefix)
     }
 
@@ -53,14 +55,24 @@ impl Prefix {
             return Err(VaultError::InvalidHeaderLength(header_len));
         }
 
+        let header_nonce_slice = &bytes[OFFSET_HEADER_NONCE..OFFSET_BLOCK_NONCE_PREFIX];
+        let prefix_slice = &bytes[OFFSET_BLOCK_NONCE_PREFIX..OFFSET_SUITE_ID];
+        if header_nonce_slice[suite.nonce_len()..]
+            .iter()
+            .any(|byte| *byte != 0)
+            || prefix_slice[suite.block_nonce_prefix_len()..]
+                .iter()
+                .any(|byte| *byte != 0)
+        {
+            return Err(VaultError::InvalidHeader(
+                "unused suite nonce bytes are not zero",
+            ));
+        }
+
         Ok(Self {
             file_salt: copy_array::<FILE_SALT_LEN>(&bytes[OFFSET_FILE_SALT..OFFSET_HEADER_NONCE]),
-            header_nonce: copy_array::<HEADER_NONCE_LEN>(
-                &bytes[OFFSET_HEADER_NONCE..OFFSET_BLOCK_NONCE_PREFIX],
-            ),
-            block_nonce_prefix: copy_array::<BLOCK_NONCE_PREFIX_LEN>(
-                &bytes[OFFSET_BLOCK_NONCE_PREFIX..OFFSET_SUITE_ID],
-            ),
+            header_nonce: copy_array::<HEADER_NONCE_LEN>(header_nonce_slice),
+            block_nonce_prefix: copy_array::<BLOCK_NONCE_PREFIX_LEN>(prefix_slice),
             suite,
             encrypted_header_len,
         })
@@ -89,16 +101,33 @@ pub(super) struct HeaderContext {
 }
 
 impl HeaderContext {
+    pub(super) fn suite(&self) -> CipherSuite {
+        self.prefix.suite
+    }
+
     pub(super) fn header_end_offset(&self) -> u64 {
         (FIXED_PREFIX_LEN + self.encrypted_header.len()) as u64
     }
 
+    fn suite_nonce(
+        &self,
+        prefix: &[u8; BLOCK_NONCE_PREFIX_LEN],
+        index: u64,
+    ) -> [u8; AEAD_NONCE_LEN] {
+        let nonce_len = self.prefix.suite.nonce_len();
+        let prefix_len = nonce_len - 8;
+        let mut nonce = [0u8; AEAD_NONCE_LEN];
+        nonce[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+        nonce[prefix_len..nonce_len].copy_from_slice(&index.to_be_bytes());
+        nonce
+    }
+
     pub(super) fn block_nonce(&self, index: u64) -> [u8; AEAD_NONCE_LEN] {
-        nonce_for_index(&self.prefix.block_nonce_prefix, index)
+        self.suite_nonce(&self.prefix.block_nonce_prefix, index)
     }
 
     pub(super) fn footer_nonce(&self) -> [u8; AEAD_NONCE_LEN] {
-        nonce_for_index(&self.prefix.block_nonce_prefix, u64::MAX)
+        self.suite_nonce(&self.prefix.block_nonce_prefix, u64::MAX)
     }
 
     pub(super) fn block_aad(&self, record_header: &[u8; BLOCK_RECORD_HEADER_LEN]) -> Vec<u8> {
@@ -113,24 +142,57 @@ impl HeaderContext {
 
     pub(super) fn footer_aad(&self, encrypted_footer_len: u32) -> Vec<u8> {
         let mut aad = Vec::with_capacity(
-            FIXED_PREFIX_LEN + self.encrypted_header.len() + FOOTER_DOMAIN.len() + 4,
+            FIXED_PREFIX_LEN + self.encrypted_header.len() + FOOTER_DOMAIN_V2.len() + 4,
         );
         aad.extend_from_slice(&self.prefix_bytes);
         aad.extend_from_slice(&self.encrypted_header);
-        aad.extend_from_slice(FOOTER_DOMAIN);
+        aad.extend_from_slice(FOOTER_DOMAIN_V2);
         aad.extend_from_slice(&encrypted_footer_len.to_be_bytes());
         aad
     }
-}
 
-pub(super) fn nonce_for_index(
-    prefix: &[u8; BLOCK_NONCE_PREFIX_LEN],
-    index: u64,
-) -> [u8; AEAD_NONCE_LEN] {
-    let mut nonce = [0u8; AEAD_NONCE_LEN];
-    nonce[..BLOCK_NONCE_PREFIX_LEN].copy_from_slice(prefix);
-    nonce[BLOCK_NONCE_PREFIX_LEN..].copy_from_slice(&index.to_be_bytes());
-    nonce
+    pub(super) fn seal(
+        &self,
+        key: &SecretKey,
+        nonce: &[u8; AEAD_NONCE_LEN],
+        plaintext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>, VaultError> {
+        match self.suite() {
+            CipherSuite::XChaCha20Poly1305 => {
+                Ok(crypto::seal(key, nonce, plaintext, associated_data)?)
+            }
+            CipherSuite::Aes256Gcm => {
+                let nonce = copy_array::<AES_GCM_NONCE_LEN>(&nonce[..AES_GCM_NONCE_LEN]);
+                Ok(crypto::seal_aes256_gcm(
+                    key,
+                    &nonce,
+                    plaintext,
+                    associated_data,
+                )?)
+            }
+        }
+    }
+
+    pub(super) fn open(
+        &self,
+        key: &SecretKey,
+        nonce: &[u8; AEAD_NONCE_LEN],
+        ciphertext: &[u8],
+        associated_data: &[u8],
+    ) -> Result<crate::protected::ProtectedBuffer, VaultError> {
+        match self.suite() {
+            CipherSuite::XChaCha20Poly1305 => {
+                crate::crypto::open(key, nonce, ciphertext, associated_data)
+                    .map_err(map_open_crypto_error)
+            }
+            CipherSuite::Aes256Gcm => {
+                let nonce = copy_array::<AES_GCM_NONCE_LEN>(&nonce[..AES_GCM_NONCE_LEN]);
+                crypto::open_aes256_gcm(key, &nonce, ciphertext, associated_data)
+                    .map_err(map_open_crypto_error)
+            }
+        }
+    }
 }
 
 pub(super) fn copy_array<const N: usize>(slice: &[u8]) -> [u8; N] {
@@ -161,18 +223,24 @@ pub(super) fn seal_header(
     let prefix = Prefix::generate(suite, encrypted_header_len)?;
     let prefix_bytes = prefix.to_bytes();
     let keys = crypto::derive_file_keys(master_key, &prefix.file_salt, suite.id())?;
-    let encrypted_header = crypto::seal(
-        keys.header_key(),
-        &prefix.header_nonce,
+    let context = HeaderContext {
+        prefix,
+        prefix_bytes,
+        encrypted_header: Vec::new(),
+        keys,
+    };
+    let encrypted_header = context.seal(
+        context.keys.header_key(),
+        &context.prefix.header_nonce,
         &plaintext,
         &prefix_bytes,
     )?;
 
     Ok(HeaderContext {
-        prefix,
-        prefix_bytes,
+        prefix: context.prefix,
+        prefix_bytes: context.prefix_bytes,
         encrypted_header,
-        keys,
+        keys: context.keys,
     })
 }
 
@@ -188,25 +256,22 @@ pub(super) fn open_header<R: Read + ?Sized>(
     read_exact_or_truncated(reader, &mut encrypted_header, "encrypted header")?;
 
     let keys = crypto::derive_file_keys(master_key, &prefix.file_salt, prefix.suite.id())?;
-    let plaintext = crypto::open(
-        keys.header_key(),
-        &prefix.header_nonce,
-        &encrypted_header,
+    let context = HeaderContext {
+        prefix,
+        prefix_bytes,
+        encrypted_header,
+        keys,
+    };
+    let plaintext = context.open(
+        context.keys.header_key(),
+        &context.prefix.header_nonce,
+        &context.encrypted_header,
         &prefix_bytes,
-    )
-    .map_err(map_open_crypto_error)?;
+    )?;
 
     let metadata: VaultMetadata =
         serde_json::from_slice(&plaintext).map_err(|_| VaultError::InvalidHeaderEncoding)?;
     metadata.validate()?;
 
-    Ok((
-        HeaderContext {
-            prefix,
-            prefix_bytes,
-            encrypted_header,
-            keys,
-        },
-        metadata,
-    ))
+    Ok((context, metadata))
 }

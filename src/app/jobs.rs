@@ -10,6 +10,7 @@ pub(super) enum Output {
     Preview(super::import::Preview),
     Message(String),
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
+    Deleted(DeleteReport),
     Image(VaultMetadata, ProtectedImage),
     Pdf(
         VaultMetadata,
@@ -19,8 +20,31 @@ pub(super) enum Output {
     Page(usize, Option<ProtectedImage>),
 }
 
+/// Outcome of a cancellable deletion job.
+pub(super) struct DeleteReport {
+    pub(super) deleted: usize,
+    pub(super) failed: usize,
+    pub(super) skipped: usize,
+    pub(super) errors: Vec<String>,
+    pub(super) cancelled: bool,
+}
+
+/// A container selected for background deletion with its externally visible
+/// length, used only for progress display.
+pub(super) struct DeleteTarget {
+    pub(super) path: PathBuf,
+    pub(super) bytes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    Operation,
+    Deletion,
+}
+
 pub(crate) struct Job {
     label: &'static str,
+    kind: JobKind,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<Result<Output, String>>>,
 }
@@ -35,6 +59,17 @@ impl Job {
             }
         }
         !self.progress.cleanup_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn interruption_warning(&self) -> &'static str {
+        match self.kind {
+            JobKind::Operation => {
+                "The background operation did not confirm that its temporary plaintext was removed. Check the export destination."
+            }
+            JobKind::Deletion => {
+                "The background deletion did not confirm completion. Some vault containers may remain or a partially overwritten container may be unusable. Inspect the vault before retrying."
+            }
+        }
     }
 
     pub(crate) fn panel(&self, ui: &mut egui::Ui) {
@@ -66,7 +101,7 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         if self.worker.is_some() && !self.stop() {
-            eprintln!("Background worker cleanup failed. Check the export destination.");
+            eprintln!("{}", self.interruption_warning());
         }
     }
 }
@@ -76,6 +111,16 @@ impl CipherSneakerApp {
         &mut self,
         label: &'static str,
         total: u64,
+        work: impl FnOnce(&Progress) -> Result<Output, String> + Send + 'static,
+    ) {
+        self.begin_job_with_kind(label, total, JobKind::Operation, work);
+    }
+
+    fn begin_job_with_kind(
+        &mut self,
+        label: &'static str,
+        total: u64,
+        kind: JobKind,
         work: impl FnOnce(&Progress) -> Result<Output, String> + Send + 'static,
     ) {
         if self.job.is_some() {
@@ -102,6 +147,7 @@ impl CipherSneakerApp {
             Ok(worker) => {
                 self.job = Some(Job {
                     label,
+                    kind,
                     progress,
                     worker: Some(worker),
                 })
@@ -109,6 +155,18 @@ impl CipherSneakerApp {
             Err(error) if self.backups.open => self.backups.message = error.to_string(),
             Err(error) => self.status_message = Some(error.to_string()),
         }
+    }
+
+    pub(super) fn begin_deletion_job(&mut self, targets: Vec<DeleteTarget>) {
+        let total = targets
+            .iter()
+            .fold(0u64, |sum, target| sum.saturating_add(target.bytes));
+        self.begin_job_with_kind(
+            "Shredding deleted containers",
+            total,
+            JobKind::Deletion,
+            move |progress| Ok(Output::Deleted(delete_targets(&targets, progress))),
+        );
     }
 
     pub(crate) fn poll_job(&mut self, ctx: &egui::Context) {
@@ -126,10 +184,7 @@ impl CipherSneakerApp {
             Ok(result) => result,
             Err(_) => {
                 job.progress.cleanup_failed.store(true, Ordering::Release);
-                self.startup_cleanup_warning = Some(
-                    "A background operation stopped unexpectedly. Temporary plaintext may remain; check the export destination before continuing."
-                        .into(),
-                );
+                self.startup_cleanup_warning = Some(job.interruption_warning().into());
                 Err("Background operation failed.".into())
             }
         };
@@ -148,6 +203,31 @@ impl CipherSneakerApp {
         };
         match result {
             Ok(Output::Preview(preview)) => self.daily.preview = Some(preview),
+            Ok(Output::Deleted(report)) => {
+                self.range_cache.clear();
+                self.pending_delete = None;
+                self.selected_entry = None;
+                self.refresh_entries();
+                let mut message = if report.cancelled {
+                    format!(
+                        "Deletion cancelled after {} container(s); {} not processed.",
+                        report.deleted, report.skipped
+                    )
+                } else {
+                    format!(
+                        "Deleted {} container(s). Live containers were overwritten with zeros before unlinking; SSD, journal, snapshot and backup copies are not guaranteed erased.",
+                        report.deleted
+                    )
+                };
+                if report.failed > 0 {
+                    message.push_str(&format!(
+                        " {} failed: {}",
+                        report.failed,
+                        report.errors.join("; ")
+                    ));
+                }
+                self.status_message = Some(message);
+            }
             Ok(Output::Message(message)) | Err(message) if self.backups.open => {
                 self.backups.message = message
             }
@@ -215,6 +295,47 @@ impl CipherSneakerApp {
             }
         }
     }
+}
+
+/// Deletes complete containers in order. Cancellation is observed only before
+/// starting the next file, never in the middle of zero-overwriting a container.
+fn delete_targets(targets: &[DeleteTarget], progress: &Progress) -> DeleteReport {
+    delete_targets_with_hook(targets, progress, &mut |_| {})
+}
+
+fn delete_targets_with_hook(
+    targets: &[DeleteTarget],
+    progress: &Progress,
+    after_target: &mut dyn FnMut(usize),
+) -> DeleteReport {
+    let mut report = DeleteReport {
+        deleted: 0,
+        failed: 0,
+        skipped: 0,
+        errors: Vec::new(),
+        cancelled: false,
+    };
+    for (index, target) in targets.iter().enumerate() {
+        if progress.check().is_err() {
+            report.cancelled = true;
+            report.skipped = targets.len() - index;
+            break;
+        }
+        let result = crate::versions::delete_with_progress(&target.path, &mut |bytes| {
+            progress.advance(bytes);
+        });
+        match result {
+            Ok(()) => report.deleted += 1,
+            Err(error) => {
+                report.failed += 1;
+                report
+                    .errors
+                    .push(format!("{}: {error}", target.path.display()));
+            }
+        }
+        after_target(index);
+    }
+    report
 }
 
 pub(super) fn stream(
@@ -382,5 +503,91 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&source).unwrap(), data);
         assert_eq!(fs::read_dir(&f.dir).unwrap().count(), 1);
+    }
+
+    fn deletion_fixture(f: &Fixture, names: &[(&str, usize)]) -> Vec<DeleteTarget> {
+        names
+            .iter()
+            .map(|(name, length)| {
+                let path = f.dir.join(name);
+                fs::write(&path, vec![0x5a; *length]).unwrap();
+                DeleteTarget {
+                    path,
+                    bytes: *length as u64,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn background_deletion_reports_partial_failure_and_continues() {
+        let f = Fixture::new();
+        let missing = f.dir.join("missing.vault");
+        let existing = f.dir.join("existing.vault");
+        fs::write(&existing, vec![0x6b; 5000]).unwrap();
+        let targets = vec![
+            DeleteTarget {
+                path: missing.clone(),
+                bytes: 1,
+            },
+            DeleteTarget {
+                path: existing.clone(),
+                bytes: 5000,
+            },
+        ];
+        let progress = Progress::new(5001);
+        let report = delete_targets(&targets, &progress);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(!report.cancelled);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("missing.vault"));
+        assert!(!missing.exists());
+        assert!(!existing.exists());
+        assert_eq!(progress.done.load(Ordering::Relaxed), 5000);
+    }
+
+    #[test]
+    fn background_deletion_cancels_only_between_complete_files() {
+        let f = Fixture::new();
+        let targets = deletion_fixture(
+            &f,
+            &[
+                ("first.vault", 300_000),
+                ("second.vault", 200_000),
+                ("third.vault", 100_000),
+            ],
+        );
+        let progress = Progress::new(600_000);
+        let report = delete_targets_with_hook(&targets, &progress, &mut |index| {
+            if index == 0 {
+                progress.cancel();
+            }
+        });
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.skipped, 2);
+        assert!(!targets[0].path.exists());
+        assert_eq!(fs::read(&targets[1].path).unwrap(), vec![0x5a; 200_000]);
+        assert_eq!(fs::read(&targets[2].path).unwrap(), vec![0x5a; 100_000]);
+        assert_eq!(progress.done.load(Ordering::Relaxed), 300_000);
+        assert!(progress.check().is_err());
+    }
+
+    #[test]
+    fn background_deletion_cancelled_before_start_touches_nothing() {
+        let f = Fixture::new();
+        let targets = deletion_fixture(&f, &[("one.vault", 17), ("two.vault", 23)]);
+        let progress = Progress::new(40);
+        progress.cancel();
+        let report = delete_targets(&targets, &progress);
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(fs::read(&targets[0].path).unwrap(), vec![0x5a; 17]);
+        assert_eq!(fs::read(&targets[1].path).unwrap(), vec![0x5a; 23]);
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
     }
 }

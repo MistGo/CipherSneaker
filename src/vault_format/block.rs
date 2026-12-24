@@ -4,12 +4,12 @@ use zeroize::Zeroizing;
 
 use crate::protected::ProtectedBuffer;
 
-use crate::crypto::{self, AEAD_TAG_LEN};
+use crate::crypto::AEAD_TAG_LEN;
 
 use super::header::{copy_array, HeaderContext};
 use super::{
-    expected_block_plaintext_len, map_open_crypto_error, read_exact_or_truncated, VaultError,
-    BLOCK_FLAG_COMPRESSED, BLOCK_PLAIN_SIZE, BLOCK_RECORD_HEADER_LEN, MAX_BLOCK_STORED_LEN,
+    expected_block_plaintext_len, read_exact_or_truncated, VaultError, BLOCK_FLAG_COMPRESSED,
+    BLOCK_FLAG_FINAL, BLOCK_PLAIN_SIZE, BLOCK_RECORD_HEADER_LEN, MAX_BLOCK_STORED_LEN,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +39,7 @@ impl BlockRecordHeader {
                 "reserved header bytes are not zero",
             ));
         }
-        if flags != 0 && flags != BLOCK_FLAG_COMPRESSED {
+        if flags & !(BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_FINAL) != 0 {
             return Err(VaultError::InvalidBlock("unknown block flags"));
         }
         let stored_len = u32::from_be_bytes(copy_array::<4>(&bytes[12..16]));
@@ -70,6 +70,7 @@ pub(super) fn encode_block(
     index: u64,
     plaintext: &[u8],
     compress: bool,
+    final_block: bool,
 ) -> Result<EncodedBlock, VaultError> {
     if plaintext.is_empty() || plaintext.len() > BLOCK_PLAIN_SIZE {
         return Err(VaultError::InvalidBlock("plaintext block has invalid size"));
@@ -85,9 +86,12 @@ pub(super) fn encode_block(
     } else {
         None
     };
+    let final_flag = if final_block { BLOCK_FLAG_FINAL } else { 0 };
     let (flags, payload, is_compressed): (u8, &[u8], bool) = match &compressed {
-        Some(bytes) if bytes.len() < plaintext.len() => (BLOCK_FLAG_COMPRESSED, &bytes[..], true),
-        _ => (0, plaintext, false),
+        Some(bytes) if bytes.len() < plaintext.len() => {
+            (BLOCK_FLAG_COMPRESSED | final_flag, &bytes[..], true)
+        }
+        _ => (final_flag, plaintext, false),
     };
 
     let stored_len = payload
@@ -104,7 +108,7 @@ pub(super) fn encode_block(
 
     let nonce = context.block_nonce(index);
     let aad = context.block_aad(&record_header);
-    let ciphertext = crypto::seal(context.keys.body_key(), &nonce, payload, &aad)?;
+    let ciphertext = context.seal(context.keys.body_key(), &nonce, payload, &aad)?;
 
     let mut record = Vec::with_capacity(BLOCK_RECORD_HEADER_LEN + ciphertext.len());
     record.extend_from_slice(&record_header);
@@ -121,12 +125,17 @@ pub(super) fn read_block<R: Read + ?Sized>(
     context: &HeaderContext,
     expected_index: u64,
     original_size: u64,
+    expected_final: bool,
 ) -> Result<(ProtectedBuffer, u64), VaultError> {
     let mut record_header_bytes = [0u8; BLOCK_RECORD_HEADER_LEN];
     read_exact_or_truncated(reader, &mut record_header_bytes, "block header")?;
     let record_header = BlockRecordHeader::parse(&record_header_bytes)?;
     if record_header.index != expected_index {
         return Err(VaultError::InvalidBlock("block index mismatch"));
+    }
+    let marked_final = record_header.flags & BLOCK_FLAG_FINAL != 0;
+    if marked_final != expected_final {
+        return Err(VaultError::InvalidBlock("final block flag mismatch"));
     }
     let expected_len = expected_block_plaintext_len(expected_index, original_size)?;
     if record_header.plaintext_len as usize != expected_len {
@@ -137,10 +146,9 @@ pub(super) fn read_block<R: Read + ?Sized>(
     read_exact_or_truncated(reader, &mut ciphertext, "block ciphertext")?;
     let nonce = context.block_nonce(expected_index);
     let aad = context.block_aad(&record_header_bytes);
-    let plaintext = crypto::open(context.keys.body_key(), &nonce, &ciphertext, &aad)
-        .map_err(map_open_crypto_error)?;
+    let plaintext = context.open(context.keys.body_key(), &nonce, &ciphertext, &aad)?;
 
-    let block = if record_header.flags == BLOCK_FLAG_COMPRESSED {
+    let block = if record_header.flags & BLOCK_FLAG_COMPRESSED != 0 {
         let mut decompressed = ProtectedBuffer::zeroed(expected_len);
         let written = zstd::bulk::decompress_to_buffer(&plaintext, &mut decompressed)
             .map_err(|_| VaultError::DecompressionFailed)?;

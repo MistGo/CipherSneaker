@@ -1,9 +1,12 @@
-# Ideas outside the plan
+# Ideas outside the 1.0 plan
 
 The active project plan is [ROADMAP.md](ROADMAP.md). This file is only an archive
-of ideas deliberately deferred until after 1.0. An idea appearing here is not a
-promise to implement it or include it in a release. Research notes live in
-[RESEARCH.md](RESEARCH.md).
+of ideas still deliberately deferred until after 1.0. On 2026-12-24 metadata
+concealment, AES-256-GCM, background deletion of large folders and streaming
+encryption design were moved into 1.0 scope; their requirements now live only in
+[ROADMAP.md](ROADMAP.md) Stage C and are not repeated here. An idea appearing
+in this archive is not a promise to implement it or include it in a release.
+Research notes live in [RESEARCH.md](RESEARCH.md).
 
 ## Elevated risk
 
@@ -22,9 +25,6 @@ promise protection under physical coercion or device seizure.
   erasure limits on SSDs, snapshots and external copies. This is not the
   existing **Panic Lock**, which only locks immediately and discards pending
   mount writes; it does not destroy data or provide a decoy.
-- **Metadata concealment.** Padding containers to a common size or fixed size
-  classes, and normalising external timestamps. This changes the format and is
-  not part of the first-priority leak perimeter.
 - **Deep GPU-memory protection.** Do not leave decrypted content in GPU
   textures, driver caches or DWM previews. This cannot be guaranteed at the
   application level. The Stage B baseline covers clipboard and screen-capture
@@ -32,11 +32,6 @@ promise protection under physical coercion or device seizure.
 
 ## Technical evolution after 1.0
 
-- **Suite 2: AES-256-GCM** as a cipher choice for new files. The authenticated
-  `suite_id` and separate HKDF labels already exist; unique 12-byte nonces, a
-  concrete reason to add it and tests are still required.
-- **Background deletion.** Move overwriting of large folders into a background
-  job with progress; cancellation only between files.
 - **Sharing and hardware factors.** Hybrid `X25519 + ML-KEM-768` / HPKE for
   recipients and FIDO2/TPM as a real second factor. Design this after the
   single-vault core is frozen.
@@ -49,8 +44,6 @@ These are not 1.0 requirements or release blockers. The current Suite 1 and
 Argon2id must not be declared compatible with them without a separate gap
 analysis and a decision to change the profile.
 
-- [NIST SP 800-88 Rev. 2 — Guidelines for Media Sanitization](https://csrc.nist.gov/pubs/sp/800/88/r2/final):
-  an honest description of erasure and its limits for a future panic password.
 - [NIST SP 800-132 — Recommendation for Password-Based Key Derivation: Part 1: Storage Applications](https://csrc.nist.gov/pubs/sp/800/132/final):
   requirements for deriving keys from passwords; the current Argon2id must not
   be replaced automatically.

@@ -399,7 +399,13 @@ impl CipherSneakerApp {
             self.status_message = Some("Unlock the writable vault first.".into());
             return;
         };
-        match MountedVault::mount_locked(key, &self.vault_dir, lock, self.daily.read_only()) {
+        match MountedVault::mount_locked_with_suite(
+            key,
+            &self.vault_dir,
+            lock,
+            self.daily.read_only(),
+            self.preferences.new_file_suite,
+        ) {
             Ok(mounted) => {
                 let info = mounted.info().clone();
                 self.status_message = Some(format!(
@@ -431,8 +437,12 @@ impl CipherSneakerApp {
         if let Some(mount) = mounted.as_mut() {
             mount.stop_io();
         }
-        let mut reason = if self.job.take().is_some_and(|mut job| !job.stop()) {
-            Some("Locked. Background cleanup failed. Check the export destination for partial plaintext.".to_owned())
+        let mut reason = if let Some(mut job) = self.job.take() {
+            if job.stop() {
+                reason
+            } else {
+                Some(format!("Locked. {}", job.interruption_warning()))
+            }
         } else {
             reason
         };
@@ -1621,5 +1631,53 @@ mod tests {
             .unwrap()
             .contains("Verify the recovery code"));
         assert!(app.setup.pending_setup.is_some());
+    }
+
+    #[test]
+    fn locking_joins_an_active_deletion_and_never_leaves_partial_work_running() {
+        let directory = TestVaultDir::new("background-delete");
+        let mut app = test_app(SessionEvents::new());
+        app.vault_dir = directory.0.clone();
+        let metadata = VaultMetadata::new(
+            "large.bin",
+            (8 * 1024 * 1024) as u64,
+            1,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let key = MasterKey::from_bytes([7; 32]);
+        let encoded =
+            crate::vault_format::encrypt_bytes(&key, &vec![0x4a; 8 * 1024 * 1024], &metadata)
+                .unwrap();
+        let path = directory.0.join("large.vault");
+        fs::write(&path, &encoded).unwrap();
+        app.entries.push(VaultEntry {
+            disk_path: path.clone(),
+            metadata,
+        });
+
+        app.delete_entry(&path);
+        assert!(app.job.is_some(), "deletion must be scheduled off-thread");
+        app.lock_now(None);
+        assert!(app.job.is_none());
+        assert!(app.master_key.is_none());
+        assert_eq!(app.screen, Screen::Lock);
+
+        let after_lock = fs::read(&path);
+        match after_lock {
+            Ok(bytes) => {
+                assert_eq!(
+                    bytes, encoded,
+                    "cancelled work must leave the container intact"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!(fs::read(&path).unwrap(), encoded);
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!path.exists());
+            }
+        }
     }
 }

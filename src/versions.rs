@@ -214,12 +214,19 @@ pub(crate) fn move_history(old: &Path, new: &Path, key: &MasterKey, replace: boo
     Ok(())
 }
 pub(crate) fn delete(target: &Path) -> Result<()> {
+    delete_with_progress(target, &mut |_| {})
+}
+
+/// Deletes a container and its history sidecar. Progress is reported only for
+/// bytes actually overwritten in the live container; the sidecar is unlinked
+/// as before.
+pub(crate) fn delete_with_progress(target: &Path, progress: &mut dyn FnMut(usize)) -> Result<()> {
     let history = side(target, HISTORY)?;
     if history.try_exists()? {
         regular(&history)?;
         fs::remove_file(history)?;
     }
-    vf::secure_delete_file(target).map_err(Error::other)
+    vf::secure_delete_file_with_progress(target, progress).map_err(Error::other)
 }
 
 pub(crate) fn restore(target: &Path, key: &MasterKey, v: &Version) -> Result<()> {
@@ -434,6 +441,7 @@ fn publish(
         {
             return Err(invalid());
         }
+        vf::normalize_file_timestamps(&draft).map_err(Error::other)?;
         fs::rename(&draft, target)?;
         after(Step::Published)
     })();
@@ -641,5 +649,33 @@ mod tests {
         assert!(restore(&f.file, &f.key, &versions[0]).is_err());
         delete(&f.file).unwrap();
         assert!(!archive.exists());
+    }
+
+    #[test]
+    fn aes_history_keeps_ciphertext_readable_and_restores_plaintext() {
+        let f = Fixture::new();
+        let meta = vf::VaultMetadata::new("note.md", 7, now().unwrap(), "text/plain").unwrap();
+        let options = vf::EncryptOptions {
+            suite: vf::CipherSuite::Aes256Gcm,
+            ..vf::EncryptOptions::default()
+        };
+        let first = vf::encrypt_bytes_with_options(&f.key, b"aes one", &meta, options).unwrap();
+        fs::write(&f.file, &first).unwrap();
+        let meta_two = vf::VaultMetadata::new("note.md", 7, now().unwrap(), "text/plain").unwrap();
+        let second =
+            vf::encrypt_bytes_with_options(&f.key, b"aes two", &meta_two, options).unwrap();
+        write(&f.file, &f.key, &second).unwrap();
+
+        let history = list(&f.file, &f.key).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(&history[0].bytes[..8], &vf::MAGIC);
+        assert_eq!(
+            u16::from_be_bytes(history[0].bytes[64..66].try_into().unwrap()),
+            2
+        );
+        assert_eq!(f.read(), b"aes two");
+        restore(&f.file, &f.key, &history[0]).unwrap();
+        assert_eq!(f.read(), b"aes one");
+        assert!(delete(&f.file).is_ok());
     }
 }

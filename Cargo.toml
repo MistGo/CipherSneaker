@@ -21,6 +21,7 @@ path = "src/main.rs"
 # EncryptorBE32/DecryptorBE32 STREAM API required by the vault format.
 argon2 = { version = "0.5.3", default-features = false, features = ["std", "zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", features = ["stream"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
 hkdf = "0.12.1"
 sha2 = "0.10.9"
 rand_core = { version = "0.6.4", features = ["getrandom"] }

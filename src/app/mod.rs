@@ -16,10 +16,12 @@ use crate::crypto::{self, KdfParams, MasterKey};
 use crate::integrity::{self, IntegrityStatus};
 use crate::mount::MountedVault;
 use crate::protected::ProtectedBuffer;
+#[cfg(test)]
+use crate::vault_format::CipherSuite;
 use crate::vault_format::{
-    decrypt_file, encrypt_bytes_with_options, encrypt_directory_marker,
-    metadata_for_path_with_relative, read_metadata_from_file, unix_timestamp_now, CipherSuite,
-    EncryptOptions, EncryptReport, RangeCache, VaultMetadata,
+    decrypt_file, encrypt_bytes_with_options, metadata_for_path_with_relative,
+    read_metadata_from_file, unix_timestamp_now, EncryptOptions, EncryptReport, RangeCache,
+    VaultMetadata,
 };
 use crate::win_security::{self, SecurityEvent, SecurityState, SessionEvents, ThreatMonitor};
 
@@ -919,10 +921,25 @@ impl CipherSneakerApp {
         });
     }
 
-    /// Best-effort secure deletion of an entry. Deleting a directory marker
-    /// also deletes every entry whose virtual path is inside that directory.
+    /// Schedules best-effort secure deletion of an entry on a background worker.
+    /// Deleting a directory marker also selects every entry whose virtual path
+    /// is inside that directory. Progress reports bytes of live containers that
+    /// were overwritten; cancellation is honoured only before each next
+    /// container. History sidecars are unlinked by the same operation.
     pub fn delete_entry(&mut self, disk_path: &Path) {
         if self.daily.read_only() {
+            return;
+        }
+        if self.job.is_some() {
+            self.pending_delete = None;
+            self.status_message =
+                Some("Another background operation is active. Wait for it to finish.".into());
+            return;
+        }
+        if self.mount.is_some() {
+            self.pending_delete = None;
+            self.status_message =
+                Some("Unmount the Work Session drive before deleting vault files.".into());
             return;
         }
         self.range_cache.clear();
@@ -944,29 +961,26 @@ impl CipherSneakerApp {
             None => vec![disk_path.to_path_buf()],
         };
 
-        let mut deleted = 0usize;
-        let mut errors = Vec::new();
-        for target in &targets {
-            match crate::versions::delete(target) {
-                Ok(()) => deleted += 1,
-                Err(error) => errors.push(format!("{}: {error}", target.display())),
-            }
-        }
-        self.status_message = Some(if errors.is_empty() {
-            if directory_prefix.is_some() {
-                format!("Directory and {deleted} container(s) overwritten with zeros and deleted.")
-            } else {
-                "File overwritten with zeros and deleted.".to_owned()
-            }
-        } else {
-            format!(
-                "Deleted {deleted} of {} container(s). Errors: {}",
-                targets.len(),
-                errors.join("; ")
-            )
-        });
         self.pending_delete = None;
-        self.refresh_entries();
+        if targets.is_empty() {
+            self.status_message =
+                Some("Nothing was deleted: the entry is no longer present.".into());
+            return;
+        }
+        let targets = targets
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::symlink_metadata(&path).map_or(0, |metadata| {
+                    if metadata.file_type().is_file() {
+                        metadata.len()
+                    } else {
+                        0
+                    }
+                });
+                jobs::DeleteTarget { path, bytes }
+            })
+            .collect();
+        self.begin_deletion_job(targets);
     }
 }
 

@@ -8,14 +8,14 @@ use ciphersneaker::vault_format::{
     decrypt_bytes, decrypt_bytes_range, decrypt_file, decrypt_file_range, decrypt_to_writer,
     encrypt_bytes, encrypt_bytes_with_options, encrypt_bytes_with_report, encrypt_directory_marker,
     encrypt_file, encrypt_file_with_options, encrypt_reader, guess_mime_type, has_vault_extension,
-    metadata_for_path, metadata_for_path_with_relative, read_metadata_from_bytes,
-    read_metadata_from_file, read_metadata_from_reader, secure_delete_file, unix_timestamp_now,
-    CipherSuite, EncryptOptions, VaultError, VaultMetadata, BLOCK_NONCE_PREFIX_LEN,
-    BLOCK_PLAIN_SIZE, BLOCK_RECORD_HEADER_LEN, DIRECTORY_MIME_TYPE, FILE_SALT_LEN,
-    FIXED_PREFIX_LEN, FOOTER_LENGTH_LEN, HEADER_LENGTH_LEN, HEADER_NONCE_LEN, MAGIC,
-    MAX_BLOCK_STORED_LEN, MAX_ENCRYPTED_HEADER_LEN, MAX_MIME_TYPE_BYTES,
-    MAX_ORIGINAL_NAME_UTF16_UNITS, MAX_RELATIVE_PATH_UTF16_UNITS, MAX_VAULT_PLAINTEXT_SIZE,
-    SUITE_ID_LEN,
+    metadata_for_path, metadata_for_path_with_relative, padded_container_len,
+    read_metadata_from_bytes, read_metadata_from_file, read_metadata_from_reader,
+    secure_delete_file, unix_timestamp_now, CipherSuite, EncryptOptions, VaultError, VaultMetadata,
+    BLOCK_NONCE_PREFIX_LEN, BLOCK_PLAIN_SIZE, BLOCK_RECORD_HEADER_LEN, DIRECTORY_MIME_TYPE,
+    FILE_SALT_LEN, FIXED_PREFIX_LEN, FOOTER_LENGTH_LEN, FOOTER_V2_FIXED_PLAINTEXT_LEN,
+    HEADER_LENGTH_LEN, HEADER_NONCE_LEN, MAGIC, MAX_BLOCK_STORED_LEN, MAX_ENCRYPTED_HEADER_LEN,
+    MAX_FOOTER_PADDING_LEN, MAX_MIME_TYPE_BYTES, MAX_ORIGINAL_NAME_UTF16_UNITS,
+    MAX_RELATIVE_PATH_UTF16_UNITS, MAX_VAULT_PLAINTEXT_SIZE, MIN_CONTAINER_CLASS, SUITE_ID_LEN,
 };
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +47,44 @@ impl Drop for TestDir {
 }
 
 const AEAD_TAG_LEN: usize = 16;
+const FINAL_BLOCK_FLAG: u8 = 0x02;
+
+fn assert_final_flags(layout: &Layout) {
+    for (index, block) in layout.blocks.iter().enumerate() {
+        let is_final = index + 1 == layout.blocks.len();
+        assert_eq!(
+            block.flags & FINAL_BLOCK_FLAG != 0,
+            is_final,
+            "final-block flag on block {index}"
+        );
+    }
+}
+
+fn assert_padded_layout(layout: &Layout, container_len: usize) {
+    assert_eq!(layout.blocks.len() as u64, {
+        let block_size = BLOCK_PLAIN_SIZE as u64;
+        let plaintext_len = layout
+            .blocks
+            .iter()
+            .map(|block| block.plaintext_len as u64)
+            .sum::<u64>();
+        if plaintext_len == 0 {
+            0
+        } else {
+            plaintext_len.div_ceil(block_size)
+        }
+    });
+    let base = FOOTER_V2_FIXED_PLAINTEXT_LEN + 8 * layout.blocks.len() + AEAD_TAG_LEN;
+    assert!(layout.footer_len >= base);
+    let padding = layout.footer_len - base;
+    assert!(padding <= MAX_FOOTER_PADDING_LEN);
+    let unpadded = layout.footer_start + base + FOOTER_LENGTH_LEN;
+    let expected_len = padded_container_len(unpadded as u64).unwrap() as usize;
+    assert_eq!(container_len, expected_len);
+    assert!(container_len >= MIN_CONTAINER_CLASS as usize);
+    assert_eq!(container_len % 4096, 0);
+    assert_final_flags(layout);
+}
 
 fn master_key(seed: u8) -> MasterKey {
     MasterKey::from_bytes([seed; 32])
@@ -149,7 +187,7 @@ fn parse_layout(container: &[u8]) -> Layout {
 
 #[test]
 fn format_constants_and_prefix_layout_match_the_specification() {
-    assert_eq!(MAGIC, *b"VAULT\x00\x01\x00");
+    assert_eq!(MAGIC, *b"VAULT\x00\x02\x00");
     assert_eq!(MAGIC.len(), 8);
     assert_eq!(FILE_SALT_LEN, 16);
     assert_eq!(HEADER_NONCE_LEN, 24);
@@ -199,6 +237,10 @@ fn cipher_suite_id_is_authenticated_and_unknown_suites_are_rejected() {
         CipherSuite::XChaCha20Poly1305
     );
     assert_eq!(CipherSuite::XChaCha20Poly1305.id(), 1);
+    assert_eq!(CipherSuite::from_id(2).unwrap(), CipherSuite::Aes256Gcm);
+    assert_eq!(CipherSuite::Aes256Gcm.id(), 2);
+    assert_eq!(CipherSuite::XChaCha20Poly1305.nonce_len(), 24);
+    assert_eq!(CipherSuite::Aes256Gcm.nonce_len(), 12);
     assert_eq!(u16::from_be_bytes(container[64..66].try_into().unwrap()), 1);
     let layout = parse_layout(&container);
     assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
@@ -209,7 +251,7 @@ fn cipher_suite_id_is_authenticated_and_unknown_suites_are_rejected() {
 
     // An unknown suite identifier is rejected before any key derivation or
     // decryption is attempted. Flipping other suite bytes also fails.
-    for unknown in [0u16, 2, 99, u16::MAX] {
+    for unknown in [0u16, 3, 99, u16::MAX] {
         assert!(matches!(
             CipherSuite::from_id(unknown),
             Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown
@@ -272,11 +314,7 @@ fn empty_file_roundtrip_and_minimal_layout() {
     let layout = parse_layout(&container);
 
     assert!(layout.blocks.is_empty());
-    assert_eq!(layout.footer_len, 56 + AEAD_TAG_LEN);
-    assert_eq!(
-        container.len(),
-        layout.header_end + layout.footer_len + FOOTER_LENGTH_LEN
-    );
+    assert_padded_layout(&layout, container.len());
     assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
 
     let (range_metadata, range) = decrypt_bytes_range(&master, &container, 0, 0).unwrap();
@@ -328,7 +366,7 @@ fn roundtrip_for_boundary_and_multi_block_sizes() {
             expected_blocks,
             "block count for {size}"
         );
-        assert_eq!(layout.footer_len, 56 + AEAD_TAG_LEN + 8 * expected_blocks);
+        assert_padded_layout(&layout, container.len());
 
         let mut remaining = size;
         for (block_index, block) in layout.blocks.iter().enumerate() {
@@ -362,7 +400,7 @@ fn blocks_compress_independently_and_store_incompressible_data_raw() {
     let layout = parse_layout(&container);
     assert_eq!(layout.blocks.len(), 4);
     for block in &layout.blocks {
-        assert_eq!(block.flags, 1, "compressed block flag");
+        assert!(block.flags & 1 != 0, "compressed block flag");
         assert!(
             block.stored_len < 2_000,
             "64 KiB of repeated bytes must shrink (got {})",
@@ -382,11 +420,14 @@ fn blocks_compress_independently_and_store_incompressible_data_raw() {
     let layout = parse_layout(&container);
     assert_eq!(layout.blocks.len(), 4);
     for block in &layout.blocks {
-        assert_eq!(block.flags, 0, "raw block flag");
+        assert!(block.flags & !FINAL_BLOCK_FLAG == 0, "raw block flag");
         assert_eq!(block.stored_len, block.plaintext_len + AEAD_TAG_LEN);
     }
     assert!(container.len() > random.len());
-    assert!(container.len() < random.len() + 5_000);
+    assert_eq!(
+        container.len(),
+        padded_container_len(container.len() as u64).unwrap() as usize
+    );
     assert_eq!(
         decrypt_bytes(&master, &container).unwrap().plaintext(),
         random
@@ -399,8 +440,8 @@ fn blocks_compress_independently_and_store_incompressible_data_raw() {
     let container = encrypt_bytes(&master, &mixed, &meta).unwrap();
     let layout = parse_layout(&container);
     assert_eq!(layout.blocks.len(), 2);
-    assert_eq!(layout.blocks[0].flags, 1);
-    assert_eq!(layout.blocks[1].flags, 0);
+    assert_eq!(layout.blocks[0].flags & 1, 1);
+    assert_eq!(layout.blocks[1].flags, FINAL_BLOCK_FLAG);
     assert_eq!(
         decrypt_bytes(&master, &container).unwrap().plaintext(),
         mixed
@@ -814,7 +855,7 @@ fn malformed_block_headers_and_footer_are_rejected_before_authentication() {
         decrypt_bytes(&master, &tampered)
     };
     assert!(matches!(
-        mutate_block(8, 0x02),
+        mutate_block(8, 0x04),
         Err(VaultError::InvalidBlock(_))
     ));
     assert!(matches!(
@@ -1369,7 +1410,7 @@ fn compression_options_and_report_advice() {
     assert!(report.saved_percent() > 50);
     assert_eq!(report.compression_recommended(), Some(true));
     let layout = parse_layout(&container);
-    assert!(layout.blocks.iter().all(|block| block.flags == 1));
+    assert!(layout.blocks.iter().all(|block| block.flags & 1 != 0));
     assert_eq!(
         decrypt_bytes(&master, &container).unwrap().plaintext(),
         repetitive.as_slice()
@@ -1394,7 +1435,10 @@ fn compression_options_and_report_advice() {
     assert_eq!(report_off.saved_percent(), 0);
     assert_eq!(report_off.compression_recommended(), None);
     let layout_off = parse_layout(&container_off);
-    assert!(layout_off.blocks.iter().all(|block| block.flags == 0));
+    assert!(layout_off
+        .blocks
+        .iter()
+        .all(|block| block.flags & !FINAL_BLOCK_FLAG == 0));
     for block in &layout_off.blocks {
         assert_eq!(block.stored_len, block.plaintext_len + AEAD_TAG_LEN);
     }

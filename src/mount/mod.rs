@@ -31,7 +31,7 @@ use crate::crypto::{self, MasterKey};
 use crate::protected::ProtectedBuffer;
 use crate::vault_format::{
     self, decrypt_file, encrypt_bytes_with_options, read_metadata_from_file, unix_timestamp_now,
-    EncryptOptions, RangeCache, VaultError, VaultMetadata,
+    CipherSuite, EncryptOptions, RangeCache, VaultError, VaultMetadata,
 };
 
 /// Default debounce delay for dirty files.
@@ -168,6 +168,7 @@ struct FsState {
 /// Native virtual filesystem backed by encrypted `.vault` containers.
 pub struct VaultFs {
     read_only: bool,
+    new_file_suite: CipherSuite,
     vault_dir: PathBuf,
     master_key: Arc<MasterKey>,
     state: Mutex<FsState>,
@@ -214,6 +215,22 @@ impl VaultFs {
         vault_dir: &Path,
         flush_delay: Duration,
         read_only: bool,
+    ) -> Result<Arc<Self>, MountError> {
+        Self::open_mode_with_suite(
+            master_key,
+            vault_dir,
+            flush_delay,
+            read_only,
+            CipherSuite::default(),
+        )
+    }
+
+    fn open_mode_with_suite(
+        master_key: Arc<MasterKey>,
+        vault_dir: &Path,
+        flush_delay: Duration,
+        read_only: bool,
+        new_file_suite: CipherSuite,
     ) -> Result<Arc<Self>, MountError> {
         if !read_only && crate::versions::pending(vault_dir)? {
             return Err(std::io::Error::other("Review interrupted saves before mounting.").into());
@@ -323,6 +340,7 @@ impl VaultFs {
             flush_delay,
             last_error: Mutex::new(None),
             read_only,
+            new_file_suite,
             recovery_pending: AtomicBool::new(false),
         }))
     }
@@ -862,7 +880,10 @@ impl VaultFs {
                 &master_key,
                 &data,
                 &metadata,
-                EncryptOptions::default(),
+                EncryptOptions {
+                    suite: self.new_file_suite,
+                    ..EncryptOptions::default()
+                },
             )?;
             pending.push(PendingMove {
                 id: *id,
@@ -957,7 +978,10 @@ impl VaultFs {
             &self.master_key,
             &[],
             &metadata,
-            EncryptOptions::default(),
+            EncryptOptions {
+                suite: self.new_file_suite,
+                ..EncryptOptions::default()
+            },
         )?;
         write_atomic_container(&destination, &container)?;
         if let Some(node) = state.nodes.get_mut(&node_id) {
@@ -986,7 +1010,10 @@ impl VaultFs {
             &self.master_key,
             data,
             &metadata,
-            EncryptOptions::default(),
+            EncryptOptions {
+                suite: self.new_file_suite,
+                ..EncryptOptions::default()
+            },
         )?;
         crate::versions::write(&target, &self.master_key, &container)?;
         if let Some(node) = state.nodes.get_mut(&node_id) {
@@ -1255,6 +1282,8 @@ fn write_atomic_container(destination: &Path, bytes: &[u8]) -> Result<(), MountE
         file.flush()?;
         file.sync_all()?;
         drop(file);
+        crate::vault_format::normalize_file_timestamps(&temp_path)
+            .map_err(std::io::Error::other)?;
         // std::fs::rename replaces an existing destination atomically on Windows.
         fs::rename(&temp_path, destination)
     })();
@@ -1490,10 +1519,32 @@ impl MountedVault {
         lock: Arc<VaultLock>,
         read_only: bool,
     ) -> Result<Self, MountError> {
+        Self::mount_locked_with_suite(
+            master_key,
+            vault_dir,
+            lock,
+            read_only,
+            CipherSuite::default(),
+        )
+    }
+
+    pub(crate) fn mount_locked_with_suite(
+        master_key: Arc<MasterKey>,
+        vault_dir: &Path,
+        lock: Arc<VaultLock>,
+        read_only: bool,
+        new_file_suite: CipherSuite,
+    ) -> Result<Self, MountError> {
         if lock.path != vault_dir.join(MOUNT_LOCK_FILE) {
             return Err(MountError::InvalidPath);
         }
-        let fs = VaultFs::open_mode(master_key, vault_dir, DEFAULT_FLUSH_DELAY, read_only)?;
+        let fs = VaultFs::open_mode_with_suite(
+            master_key,
+            vault_dir,
+            DEFAULT_FLUSH_DELAY,
+            read_only,
+            new_file_suite,
+        )?;
         let worker = FlushWorker::start(Arc::clone(&fs))?;
 
         #[cfg(windows)]

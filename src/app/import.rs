@@ -123,7 +123,7 @@ impl CipherSneakerApp {
             }
         };
         let options = EncryptOptions {
-            suite: CipherSuite::default(),
+            suite: self.preferences.new_file_suite,
             compress: self.compress_imports,
         };
         let paths = paths.to_vec();
@@ -227,6 +227,7 @@ impl CipherSneakerApp {
             if let Some(expires_at) = expires_at {
                 summary.push_str(&format!(" New entries expire at Unix time {expires_at}."));
             }
+            summary.push_str(&format!(" New entries use {}.", options.suite.label()));
             if !delete_candidates.is_empty() {
                 summary.push_str(
                     " Original file(s) are still on disk; confirm or decline deletion below.",
@@ -394,10 +395,8 @@ fn import_file_entry(
 
 fn import_directory_marker(
     source: &Path,
-    key: &MasterKey,
-    vault_dir: &Path,
+    walk: &ImportWalk<'_>,
     relative_path: &str,
-    expires_at: Option<u64>,
     stats: &mut ImportTreeStats,
     errors: &mut Vec<String>,
 ) -> bool {
@@ -415,7 +414,7 @@ fn import_directory_marker(
             return false;
         }
     };
-    let metadata = match expires_at {
+    let metadata = match walk.expires_at {
         Some(expires_at) => match metadata.with_expires_at(expires_at) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -425,7 +424,7 @@ fn import_directory_marker(
         },
         None => metadata,
     };
-    let destination = match unique_vault_path(vault_dir) {
+    let destination = match unique_vault_path(walk.vault_dir) {
         Ok(path) => path,
         Err(error) => {
             errors.push(format!("{relative_path}: {error}"));
@@ -439,7 +438,12 @@ fn import_directory_marker(
             return false;
         }
     };
-    match encrypt_directory_marker(key, &destination, &metadata) {
+    match crate::vault_format::encrypt_directory_marker_with_options(
+        walk.key,
+        &destination,
+        &metadata,
+        walk.options,
+    ) {
         Ok(()) => {
             stats.sources.insert(source.to_owned(), receipt);
             stats.directories += 1;
@@ -573,22 +577,14 @@ fn import_directory_tree(
         return stats;
     };
     let relative_root = root_name.to_owned();
-    if import_directory_marker(
-        source_dir,
+    let walk = ImportWalk {
+        progress,
         key,
         vault_dir,
-        &relative_root,
+        options,
         expires_at,
-        &mut stats,
-        errors,
-    ) {
-        let walk = ImportWalk {
-            progress,
-            key,
-            vault_dir,
-            options,
-            expires_at,
-        };
+    };
+    if import_directory_marker(source_dir, &walk, &relative_root, &mut stats, errors) {
         import_directory_contents(&walk, source_dir, &relative_root, &mut stats, errors);
     }
     stats
@@ -655,15 +651,7 @@ fn import_directory_contents(
                 path.display()
             ));
         } else if file_type.is_dir() {
-            if import_directory_marker(
-                &path,
-                walk.key,
-                walk.vault_dir,
-                &relative_path,
-                walk.expires_at,
-                stats,
-                errors,
-            ) {
+            if import_directory_marker(&path, walk, &relative_path, stats, errors) {
                 import_directory_contents(walk, &path, &relative_path, stats, errors);
             }
         } else if file_type.is_file() {

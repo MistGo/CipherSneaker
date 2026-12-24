@@ -42,10 +42,10 @@ impl eframe::App for CipherSneakerApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(mut job) = self.job.take() {
                 if !job.stop() {
-                    self.startup_cleanup_warning = Some(
-                        "Close paused: the background operation did not confirm that its temporary plaintext was removed. Check the export destination. Press Close again to exit anyway and leave cleanup to a later launch."
-                            .into(),
-                    );
+                    self.startup_cleanup_warning = Some(format!(
+                        "Close paused: {}. Press Close again to exit anyway; inspect the vault or export destination on the next launch.",
+                        job.interruption_warning()
+                    ));
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     return;
                 }

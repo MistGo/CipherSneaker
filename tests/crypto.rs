@@ -1,6 +1,7 @@
 use ciphersneaker::crypto::{
-    derive_file_keys, derive_password_key, derive_subkey, fill_random, open, seal, CryptoError,
-    KdfParams, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, MAX_KDF_MEMORY_KIB,
+    derive_file_keys, derive_password_key, derive_subkey, fill_random, open, open_aes256_gcm, seal,
+    seal_aes256_gcm, CryptoError, KdfParams, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN,
+    AES_GCM_NONCE_LEN, MAX_KDF_MEMORY_KIB,
 };
 
 fn cheap_kdf_params() -> KdfParams {
@@ -263,4 +264,53 @@ fn empty_plaintext_produces_only_a_tag() {
         open(&key, &nonce, &ciphertext, b"different").unwrap_err(),
         CryptoError::AuthenticationFailed
     );
+}
+
+#[test]
+fn aes256_gcm_roundtrip_and_authentication_failures() {
+    let key = SecretKey::generate().unwrap();
+    let wrong_key = SecretKey::generate().unwrap();
+    let nonce = [0x42u8; AES_GCM_NONCE_LEN];
+    let wrong_nonce = [0x43u8; AES_GCM_NONCE_LEN];
+    let plaintext = b"attack at dawn; bring the strong tea";
+    let aad = b"version-2 suite-2 header context";
+
+    let ciphertext = seal_aes256_gcm(&key, &nonce, plaintext, aad).unwrap();
+    assert_eq!(ciphertext.len(), plaintext.len() + AEAD_TAG_LEN);
+    assert_ne!(&ciphertext[..plaintext.len()], plaintext);
+    assert_eq!(
+        &open_aes256_gcm(&key, &nonce, &ciphertext, aad).unwrap()[..],
+        plaintext
+    );
+    assert_eq!(
+        open_aes256_gcm(&wrong_key, &nonce, &ciphertext, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    assert_eq!(
+        open_aes256_gcm(&key, &wrong_nonce, &ciphertext, aad).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    assert_eq!(
+        open_aes256_gcm(&key, &nonce, &ciphertext, b"other-context").unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    for index in [0usize, ciphertext.len() - 1] {
+        let mut modified = ciphertext.clone();
+        modified[index] ^= 0x80;
+        assert_eq!(
+            open_aes256_gcm(&key, &nonce, &modified, aad).unwrap_err(),
+            CryptoError::AuthenticationFailed
+        );
+    }
+    for truncated_len in [0, 1, AEAD_TAG_LEN - 1, AEAD_TAG_LEN, ciphertext.len() - 1] {
+        assert_eq!(
+            open_aes256_gcm(&key, &nonce, &ciphertext[..truncated_len], aad).unwrap_err(),
+            CryptoError::AuthenticationFailed
+        );
+    }
+    let empty = seal_aes256_gcm(&key, &nonce, &[], aad).unwrap();
+    assert_eq!(empty.len(), AEAD_TAG_LEN);
+    assert!(open_aes256_gcm(&key, &nonce, &empty, aad)
+        .unwrap()
+        .is_empty());
 }

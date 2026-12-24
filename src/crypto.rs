@@ -4,8 +4,9 @@
 //!
 //! * Argon2id (RFC 9106) for password stretching;
 //! * HKDF-SHA256 (RFC 5869) for domain-separated key derivation;
-//! * XChaCha20-Poly1305 for authenticated encryption of headers and small
-//!   secrets.
+//! * XChaCha20-Poly1305 and AES-256-GCM for authenticated encryption of
+//!   per-file headers, blocks and footers;
+//! * XChaCha20-Poly1305 for small secrets and non-file-container ciphertexts.
 //!
 //! Key buffers are wiped on drop. On Windows they are preferably pinned with
 //! `VirtualLock` so the key is not written to the pagefile; if Windows rejects
@@ -16,8 +17,9 @@
 
 use std::fmt;
 
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce};
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
@@ -34,6 +36,9 @@ pub const SALT_LEN: usize = 16;
 
 /// Length of an XChaCha20-Poly1305 nonce, in bytes.
 pub const AEAD_NONCE_LEN: usize = 24;
+
+/// Length of an AES-256-GCM nonce, in bytes.
+pub const AES_GCM_NONCE_LEN: usize = 12;
 
 /// Length of a Poly1305 authentication tag, in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -340,19 +345,19 @@ pub struct FileKeys {
 }
 
 impl FileKeys {
-    /// Key used to encrypt the JSON header with XChaCha20-Poly1305.
+    /// Key used to encrypt the JSON header with the file's AEAD suite.
     #[must_use]
     pub fn header_key(&self) -> &SecretKey {
         &self.header_key
     }
 
-    /// Key used to encrypt independent body blocks.
+    /// Key used to encrypt independent body blocks with the file's AEAD suite.
     #[must_use]
     pub fn body_key(&self) -> &SecretKey {
         &self.body_key
     }
 
-    /// Key used to encrypt the block offset footer.
+    /// Key used to encrypt the block offset footer with the file's AEAD suite.
     #[must_use]
     pub fn footer_key(&self) -> &SecretKey {
         &self.footer_key
@@ -529,5 +534,70 @@ pub fn open(
         .decrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut buffer)
         .map_err(|_| CryptoError::AuthenticationFailed)?;
 
+    Ok(buffer)
+}
+
+/// Encrypts and authenticates `plaintext` with AES-256-GCM.
+///
+/// The returned vector is `ciphertext || 16-byte GCM tag`. Nonces must never
+/// repeat under the same key; per-file keys make the counter-derived nonces in
+/// the `.vault` format unique. Plaintext staging uses [`ProtectedBuffer`] and
+/// is wiped before returning.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or [`CryptoError::EncryptionFailed`].
+pub fn seal_aes256_gcm(
+    key: &SecretKey,
+    nonce: &[u8; AES_GCM_NONCE_LEN],
+    plaintext: &[u8],
+    associated_data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let capacity = plaintext
+        .len()
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or(CryptoError::AllocationFailed)?;
+    let mut buffer = ProtectedBuffer::zeroed(plaintext.len());
+    buffer.copy_from_slice(plaintext);
+
+    let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(key.expose_secret()));
+    cipher
+        .encrypt_in_place(AesNonce::from_slice(nonce), associated_data, &mut buffer)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+
+    let mut ciphertext = Vec::new();
+    ciphertext
+        .try_reserve_exact(capacity)
+        .map_err(|_| CryptoError::AllocationFailed)?;
+    ciphertext.extend_from_slice(&buffer);
+    Ok(ciphertext)
+}
+
+/// Decrypts and authenticates an AES-256-GCM ciphertext.
+///
+/// On success the plaintext is returned inside [`ProtectedBuffer`]. On failure
+/// the staging buffer is wiped while unwinding.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or
+/// [`CryptoError::AuthenticationFailed`] for a short ciphertext, a wrong key
+/// or nonce, modified associated data, or a modified ciphertext/tag.
+pub fn open_aes256_gcm(
+    key: &SecretKey,
+    nonce: &[u8; AES_GCM_NONCE_LEN],
+    ciphertext: &[u8],
+    associated_data: &[u8],
+) -> Result<ProtectedBuffer, CryptoError> {
+    if ciphertext.len() < AEAD_TAG_LEN {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    let mut buffer = ProtectedBuffer::zeroed(ciphertext.len());
+    buffer.copy_from_slice(ciphertext);
+
+    let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(key.expose_secret()));
+    cipher
+        .decrypt_in_place(AesNonce::from_slice(nonce), associated_data, &mut buffer)
+        .map_err(|_| CryptoError::AuthenticationFailed)?;
     Ok(buffer)
 }

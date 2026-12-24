@@ -560,7 +560,20 @@ mod tests {
         )
         .unwrap();
         let file = live.join("example.vault");
-        fs::write(&file, vf::encrypt_bytes(&key, &data, &meta).unwrap()).unwrap();
+        fs::write(
+            &file,
+            vf::encrypt_bytes_with_options(
+                &key,
+                &data,
+                &meta,
+                vf::EncryptOptions {
+                    suite: vf::CipherSuite::Aes256Gcm,
+                    ..vf::EncryptOptions::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
         crate::versions::snapshot(&file, &key, "before backup").unwrap();
         fs::write(live.join("private.key"), b"excluded").unwrap();
         let progress = Progress::default();
@@ -605,6 +618,7 @@ mod tests {
             book.favorites
         );
         let bytes = fs::read(restored.join("example.vault")).unwrap();
+        assert_eq!(u16::from_be_bytes(bytes[64..66].try_into().unwrap()), 2);
         assert_eq!(
             vf::decrypt_bytes(&restored_key, &bytes)
                 .unwrap()
