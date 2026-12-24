@@ -5,7 +5,9 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+
+use crate::protected::ProtectedBuffer;
 
 use super::footer::{read_footer_seek, FooterInfo};
 use super::header::HeaderContext;
@@ -62,7 +64,7 @@ impl RangeCache {
         path: &Path,
         offset: u64,
         length: u64,
-    ) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
+    ) -> Result<(VaultMetadata, ProtectedBuffer), VaultError> {
         let mut options = OpenOptions::new();
         #[cfg(windows)]
         {

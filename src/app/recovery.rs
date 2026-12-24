@@ -16,6 +16,12 @@ pub(crate) struct Panel {
     preview: Option<(usize, Zeroizing<String>)>,
 }
 
+impl Panel {
+    pub(crate) fn hide_preview(&mut self) {
+        self.preview = None;
+    }
+}
+
 impl CipherSneakerApp {
     pub(crate) fn scan_recovery(&mut self, manual: bool) {
         let Some(key) = self.master_key.as_ref() else {

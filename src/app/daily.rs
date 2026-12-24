@@ -1,6 +1,6 @@
 use super::{
-    format_size, format_timestamp, import::Preview, unix_timestamp_now,
-    validate_new_password_input, win_security, CipherSneakerApp,
+    format_size, format_timestamp, import::Preview, protected_text::ProtectedText,
+    unix_timestamp_now, validate_new_password_input, win_security, CipherSneakerApp,
 };
 use crate::storage::backup;
 use crate::{auth::Keyfile, crypto::MasterKey};
@@ -11,10 +11,12 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 pub(crate) const FILE: &str = ".ciphersneaker-notes";
 pub(crate) const LABEL: &[u8] = b"CipherSneaker/notebook/v1";
+/// Lifetime of text copied through CipherSneaker's private clipboard path.
+pub const PRIVATE_CLIPBOARD_LIFETIME: Duration = Duration::from_secs(30);
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(crate) enum Mode {
     #[default]
@@ -25,23 +27,15 @@ pub(crate) enum Mode {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Note {
-    draft: String,
-    history: Vec<(u64, String)>,
-}
-impl Drop for Note {
-    fn drop(&mut self) {
-        self.draft.zeroize();
-        for (_, text) in &mut self.history {
-            text.zeroize();
-        }
-    }
+    draft: ProtectedText,
+    history: Vec<(u64, ProtectedText)>,
 }
 impl Note {
     fn checkpoint(&mut self, now: u64) {
         if self.history.last().is_none_or(|(_, s)| s != &self.draft) {
             self.history.push((now, self.draft.clone()));
             if self.history.len() > 10 {
-                self.history.remove(0).1.zeroize();
+                self.history.remove(0);
             }
         }
     }
@@ -58,9 +52,9 @@ pub(crate) fn read_book(path: &Path, key: &MasterKey) -> Result<Book, String> {
 
 #[derive(Default)]
 struct Password {
-    old: Zeroizing<String>,
-    new: Zeroizing<String>,
-    confirm: Zeroizing<String>,
+    old: ProtectedText,
+    new: ProtectedText,
+    confirm: ProtectedText,
     current: Option<Keyfile>,
     next: Option<Keyfile>,
     remove: bool,
@@ -79,6 +73,59 @@ pub(crate) struct Daily {
     render: bool,
     pub(super) dirty: Option<Instant>,
     message: String,
+}
+impl Daily {
+    pub(crate) fn seal_private(&mut self) -> Result<(), crate::win_security::SecurityError> {
+        if let Some(password) = &mut self.password {
+            password.old.seal()?;
+            password.new.seal()?;
+            password.confirm.seal()?;
+        }
+        for note in &mut self.book.notes {
+            note.draft.seal()?;
+            for (_, history) in &mut note.history {
+                history.seal()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unseal_private(&mut self) -> Result<(), crate::win_security::SecurityError> {
+        if let Some(password) = &mut self.password {
+            password.old.unseal()?;
+            password.new.unseal()?;
+            password.confirm.unseal()?;
+        }
+        for note in &mut self.book.notes {
+            note.draft.unseal()?;
+            for (_, history) in &mut note.history {
+                history.unseal()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_password_form(&mut self) {
+        self.password = Some(Password {
+            old: ProtectedText::from_text("old password"),
+            new: ProtectedText::from_text("new password"),
+            confirm: ProtectedText::from_text("new password"),
+            ..Password::default()
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_password_fields_sealed(&self) -> bool {
+        self.password.as_ref().is_some_and(|password| {
+            password.old.is_sealed() && password.new.is_sealed() && password.confirm.is_sealed()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_old_password(&self) -> Option<&str> {
+        self.password.as_ref().map(|password| password.old.as_str())
+    }
 }
 impl Daily {
     pub fn read_only(&self) -> bool {
@@ -160,6 +207,20 @@ impl CipherSneakerApp {
             }
         }
     }
+    /// Retries a pending private-clipboard clear during shutdown, when there is
+    /// no next UI tick to try again. Returns `true` if no guarded copy remains.
+    pub(super) fn clear_private_on_exit(&mut self, attempts: u32) -> bool {
+        for attempt in 0..attempts.max(1) {
+            self.clear_private();
+            if self.clipboard_clear_deadline.is_none() {
+                return true;
+            }
+            if attempt + 1 < attempts {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.clipboard_clear_deadline.is_none()
+    }
     pub(crate) fn private_output(&mut self, ctx: &egui::Context) {
         ctx.output_mut(|out| {
             out.commands.retain_mut(|cmd| {
@@ -172,7 +233,7 @@ impl CipherSneakerApp {
                     if let Some(seq) = result {
                         self.copied_sequence = seq;
                         self.clipboard_clear_deadline =
-                            Some(Instant::now() + Duration::from_secs(30));
+                            Some(Instant::now() + PRIVATE_CLIPBOARD_LIFETIME);
                     }
                     return false;
                 }
@@ -182,6 +243,28 @@ impl CipherSneakerApp {
     }
     pub(crate) fn access_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            let mut auto_close = self.preferences.auto_close;
+            ui.menu_button(format!("Auto-close: {}", auto_close.label()), |ui| {
+                ui.label("Exit completely after this much time without keyboard or mouse input:");
+                for choice in super::preferences::AutoCloseDelay::ALL {
+                    ui.radio_value(&mut auto_close, choice, choice.label());
+                }
+                ui.label(
+                    "Auto-close discards unsaved editor text. Pending drive writes are flushed; if saving fails, the vault locks and stays open with a warning.",
+                );
+            });
+            if auto_close != self.preferences.auto_close {
+                self.preferences.auto_close = auto_close;
+                self.auto_close_blocked = false;
+                match super::preferences::save(&self.vault_dir, &self.preferences) {
+                    Ok(()) => self.preferences_warning = None,
+                    Err(error) => {
+                        self.preferences_warning = Some(format!(
+                            "Could not save app preferences: {error}. This choice applies until exit only."
+                        ));
+                    }
+                }
+            }
             ui.menu_button("Accessibility", |ui| {
                 let mut zoom = ui.ctx().zoom_factor();
                 if ui
@@ -229,6 +312,19 @@ impl CipherSneakerApp {
                 }
             }
         });
+        ui.label(
+            egui::RichText::new(
+                "Clipboard protection: copies made here opt out of Windows clipboard history and cloud sync where supported, and are cleared after 30 seconds or on lock, sleep, hibernation and exit. Other software can read or retain the clipboard while a copy exists.",
+            )
+            .small(),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "Privacy curtain: {} locks the vault, flushes pending drive writes and hides private content without discarding saved data.",
+                super::win_security::PRIVACY_CURTAIN_HOTKEY
+            ))
+            .small(),
+        );
     }
 }
 
@@ -290,6 +386,16 @@ impl CipherSneakerApp {
             }
             return true;
         }
+        if self.security.screenshot_alert().is_some()
+            && (self.daily.password.is_some() || self.daily.notes)
+        {
+            ui.heading("Sensitive content hidden");
+            ui.label("A screenshot attempt or clipboard image was detected. The hidden text is temporarily encrypted in memory.");
+            if ui.button("Show again").clicked() {
+                self.show_again();
+            }
+            return true;
+        }
         if let Some(pass) = &mut self.daily.password {
             ui.heading("Change password and keyfile");
             ui.label("Use the existing keyfile to keep it. Older backups still require their original credentials.");
@@ -299,7 +405,7 @@ impl CipherSneakerApp {
                 ("Confirm new password", &mut pass.confirm),
             ] {
                 ui.label(label);
-                ui.add(egui::TextEdit::singleline(&mut **value).password(true));
+                ui.add(egui::TextEdit::singleline(&mut *value).password(true));
             }
             if self.config.as_ref().is_some_and(|c| c.keyfile_enabled()) {
                 select_key(
@@ -354,15 +460,6 @@ impl CipherSneakerApp {
             ui.label(&self.daily.message);
             if ui.button("Back").clicked() {
                 self.daily.password = None;
-            }
-            return true;
-        }
-        if self.daily.notes && self.security.screenshot_alert().is_some() {
-            if ui
-                .button("Notes hidden after screenshot alert • Show again")
-                .clicked()
-            {
-                self.show_again();
             }
             return true;
         }
@@ -467,7 +564,6 @@ impl CipherSneakerApp {
             });
         }
         if let Some(text) = restore {
-            note.draft.zeroize();
             note.draft = text;
             d.dirty = Some(Instant::now());
         }
@@ -491,7 +587,7 @@ mod tests {
         assert!(!d.matches("Работа/other"));
         let mut note = Note::default();
         for n in 1..=12 {
-            note.draft = format!("# Version {n}");
+            note.draft = format!("# Version {n}").into();
             note.checkpoint(n);
             note.checkpoint(n);
         }
@@ -507,7 +603,7 @@ mod tests {
             .any(|s| s == b"# Version"));
         assert!(read_book(&path, &MasterKey::generate().unwrap()).is_err());
         let loaded = read_book(&path, &key).unwrap();
-        assert_eq!(loaded.notes[0].draft, "# Version 12");
+        assert_eq!(loaded.notes[0].draft.as_str(), "# Version 12");
         assert_eq!(loaded.notes[0].history.len(), 10);
         assert_eq!(loaded.favorites, d.book.favorites);
         fs::remove_file(path).unwrap();

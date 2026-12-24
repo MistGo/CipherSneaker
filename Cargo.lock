@@ -679,6 +679,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciphersneaker"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "eframe",
+ "hayro",
+ "hkdf",
+ "image",
+ "libloading 0.9.1",
+ "qrcode",
+ "rand_core 0.6.4",
+ "raw-window-handle",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "totp-rs",
+ "windows 0.101.0",
+ "winit",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -814,31 +840,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "ciphersneaker"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chacha20poly1305",
- "eframe",
- "hayro",
- "hkdf",
- "image",
- "libloading 0.9.1",
- "qrcode",
- "rand_core 0.6.4",
- "raw-window-handle",
- "rfd",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sysinfo",
- "totp-rs",
- "windows 0.101.0",
- "zeroize",
- "zstd",
 ]
 
 [[package]]

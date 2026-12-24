@@ -290,7 +290,7 @@ pub(super) fn open_sealed(
     sealed: &SealedBox,
     key: &SecretKey,
     aad: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, AuthError> {
+) -> Result<crate::protected::ProtectedBuffer, AuthError> {
     let nonce = decode_hex_exact::<AEAD_NONCE_LEN>(&sealed.nonce)
         .map_err(|_| AuthError::CorruptConfig("invalid sealed nonce"))?;
     let ciphertext = decode_hex(&sealed.ciphertext)

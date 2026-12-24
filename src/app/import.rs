@@ -762,8 +762,10 @@ mod tests {
             .collect();
         let export_dir = base.join("export");
         fs::create_dir_all(&export_dir).unwrap();
+        let export_progress = Progress::default();
+        export_progress.set_cleanup_journal(base.join(".ciphersneaker-cleanup-test.json"));
         let export_stats =
-            export_directory_entries(&key, &entries, "Docs", &export_dir, &Default::default())
+            export_directory_entries(&key, &entries, "Docs", &export_dir, &export_progress)
                 .expect("complete tree exported without errors");
         assert_eq!(export_stats.files, 2);
         assert_eq!(export_stats.directories, 3);

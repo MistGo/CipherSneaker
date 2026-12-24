@@ -46,7 +46,8 @@ Per-file keys are derived from the vault master key with HKDF-SHA256:
 
 ## Encrypted header
 
-The plaintext is UTF-8 JSON metadata (no trailing bytes):
+The plaintext is UTF-8 JSON metadata. The writer emits compact JSON with no
+trailing bytes; the reader also accepts insignificant JSON whitespace:
 
 ```json
 {
@@ -64,14 +65,17 @@ The plaintext is UTF-8 JSON metadata (no trailing bytes):
   space or dot, not a reserved device name (`CON`, `NUL`, `COM1`, ...).
 * `original_size`: original plaintext size in bytes, at most 1 TiB.
 * `created_at`: Unix seconds (UTC).
-* `mime_type`: printable ASCII `type/subtype` essence (optional parameters),
-  at most 255 bytes.
+* `mime_type`: non-empty printable ASCII (bytes `0x20..=0x7e`), at most 255
+  bytes, no leading or trailing whitespace, and an initial `type/subtype` pair
+  (two non-empty fields separated by `/`). Text after the first `;` is not
+  parsed or RFC-validated.
 * `relative_path` (optional; omitted for root files): virtual vault path with
   `/` separators, at most 4096 UTF-16 code units. Every component follows the
   `original_name` rules; the last component must equal `original_name`.
 * `is_directory` (optional; omitted when `false`): directory marker. A
   directory marker has `original_size = 0`, `mime_type = "inode/directory"`,
-  zero blocks, and should carry `relative_path`. Non-directory files cannot use
+  zero blocks. `VaultMetadata::directory` always sets `relative_path`, but the
+  decoder does not require it for a marker. Non-directory files cannot use
   `"inode/directory"`.
 * `expires_at` (optional; omitted when absent): expiry timestamp as Unix
   seconds (UTC). At `now >= expires_at` decryption, export and range reads are
@@ -105,16 +109,20 @@ Each block record:
 * `plaintext_len` must be the canonical length derived from `original_size`
   and the index.
 * `stored_len` must be in `16..=65,552`.
-* If flags = 1, the decrypted payload is one Zstandard block expanded to
+* If flags = 1, the decrypted payload is compressed data that must expand to
   exactly `plaintext_len` bytes; otherwise its length must equal
-  `plaintext_len`. The writer compresses a block (Zstandard level 1) only when
-  the result is strictly smaller; otherwise it stores the block raw.
+  `plaintext_len`.
 * The reader authenticates a block before decrypting or decompressing it.
+  The writer emits one Zstandard frame at level 1 only when it is strictly
+  smaller; the reader accepts compressed payloads that the Zstandard decoder
+  expands to exactly `plaintext_len` bytes (concatenated frames are not
+  rejected).
 
 ## Footer
 
-The footer stores an offset table for O(1) random range reads and ends the body
-exactly.
+The footer stores a block-aligned offset table and ends the body exactly. An
+uncached non-empty range authenticates the whole footer and then only the
+overlapping blocks; eligible cached reads reuse the authenticated table.
 
 Footer plaintext:
 
@@ -135,14 +143,20 @@ u64 offset[block_count]      (container-relative offset of each block record)
 * After the footer ciphertext comes `F` itself as a `u32` big-endian (4 bytes).
 * Footer validation:
   * `block_count` equals `ceil(original_size / 65,536)` (0 for empty files);
-  * `body_end` equals the computed start of the footer, so appended data or a
-    duplicated footer changes `body_end` and is rejected;
+  * `body_end` equals the computed start of the footer. Sequential decryption
+    requires EOF after that footer and rejects appended data or a duplicated
+    footer as `TrailingData`; seek reads derive the footer start from EOF and
+    reject a shifted boundary;
   * offsets are strictly increasing, start at the end of the header, stay
-    before the footer, and the last block record fits before the footer;
+    before the footer, and leave room for a minimum record after the last
+    offset. The format requires offsets to name the actual block starts;
+    non-empty range reads additionally verify the selected record fits before
+    the footer. Sequential decryption locates blocks by walking records and
+    does not cross-check the offset table;
   * `F` must match the expected footer length;
-  * `options` must not set unknown bits (bit 0 records whether compression was
-    enabled when the file was written; block flags still control per-block
-    decompression).
+  * `options` must not set unknown bits. Bit 0 is informational writer metadata
+    recording whether compression was enabled; it is not a decryption gate and
+    block flags control per-block decompression.
 * Full sequential decryption recomputes the plaintext SHA-256 while
   authenticating blocks and rejects any mismatch with `PlaintextHashMismatch`.
   AEAD already authenticates every block; the stored SHA-256 is an explicit
@@ -155,13 +169,26 @@ u64 offset[block_count]      (container-relative offset of each block record)
   never touch blocks or footer.
 * **Full sequential decrypt:** authenticate each block in order, deliver its
   plaintext, then authenticate the footer and require EOF (no trailing bytes).
-* **Range read:** locate the footer from EOF, authenticate it, then
-  authenticate only the blocks overlapping `[offset, offset + length)`.
-  Ranges past EOF are truncated to EOF; `offset > original_size` is
-  `InvalidRange`.
-* **Atomic file write:** encrypt to a unique temporary file
-  (`.ciphersneaker-<random>.tmp`) in the destination directory, `flush`,
-  `sync_all`, then rename. Existing destinations are never overwritten.
+  `decrypt_to_writer` delivers each block after that block's AEAD succeeds but
+  before footer/hash/trailing-data verification; earlier blocks can therefore
+  already be written when a later check fails. Callers must stage output and
+  publish it only after `Ok`. `decrypt_bytes` and `decrypt_file` buffer in
+  memory and return nothing on error.
+* **Range read:** after authenticating the header and checking expiry,
+  `offset > original_size` returns `InvalidRange`. Otherwise the wanted length
+  is `min(length, original_size - offset)`. If it is non-empty, locate and
+  authenticate the footer from EOF, then authenticate only blocks overlapping
+  `[offset, offset + length)`. Ranges past EOF are truncated to EOF. If the
+  wanted length is zero (including `length == 0` or `offset == original_size`),
+  return no bytes after only the header check: do not read or authenticate the
+  footer and do not check whether the body is truncated or has trailing data.
+* **File writes:** `encrypt_file` and `encrypt_directory_marker` write to a
+  unique temporary file (`.ciphersneaker-` plus 24 lowercase hex digits and
+  `.tmp`) in the destination directory, then `flush`, `sync_all` and rename.
+  They reject a destination that already exists at their checks, but the final
+  rename can replace a path created concurrently. `encrypt_bytes` and
+  `encrypt_reader` do not write files; `write_atomic_file` deliberately
+  replaces its destination after syncing a temporary sibling.
 * **Directory markers:** encrypted with `encrypt_directory_marker`; zero blocks,
   same header/footer layout.
 * **Secure deletion:** overwrite the whole file with zeros, flush, `sync_all`,
@@ -188,8 +215,11 @@ u64 offset[block_count]      (container-relative offset of each block record)
 
 ## Frozen test vector (v1 candidate)
 
-The integration test `tests/vectors.rs` builds a container independently from
-the production writer using only the public primitives and this document.
+The integration test `tests/vectors.rs` builds the outer container without
+calling the production writer. It still calls production public helpers for
+HKDF key derivation and metadata JSON serialization and uses the layout
+constants below, so it is a frozen regression oracle rather than a fully
+independent byte-level implementation of this specification.
 
 Inputs:
 
@@ -213,4 +243,5 @@ Expected result:
 
 Any change to this digest is a format break and must be accompanied by a new
 format version. This candidate becomes format version 1 when the first stable
-release is tagged.
+release is tagged. A stronger freeze should add an independent reference
+assembly with literal HKDF inputs and literal metadata JSON bytes.

@@ -9,11 +9,13 @@
 //! Security model:
 //! * the vault directory lock prevents two processes from mounting the same
 //!   vault at once;
-//! * dirty files live only in zeroizing memory buffers and are persisted
+//! * dirty files live only in page-locked (or zeroizing fallback) memory buffers and are persisted
 //!   atomically (temporary file + `sync_all` + rename);
 //! * normal unmount flushes pending writes before the drive disappears;
-//! * panic lock stops I/O, unmounts the drive, wipes caches and only then
-//!   drops the master key (enforced by [`MountedVault`]).
+//! * locking stops I/O, attempts a synchronous final flush, and always releases
+//!   the drive, pending buffers, master key and directory lock before returning;
+//!   a failed flush reports how many pending files were discarded;
+//! * panic lock stops I/O and discards pending writes before dropping the key.
 
 use crate::storage::transactions as transaction;
 use std::collections::{BTreeMap, HashMap};
@@ -25,9 +27,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use zeroize::Zeroizing;
-
 use crate::crypto::{self, MasterKey};
+use crate::protected::ProtectedBuffer;
 use crate::vault_format::{
     self, decrypt_file, encrypt_bytes_with_options, read_metadata_from_file, unix_timestamp_now,
     EncryptOptions, RangeCache, VaultError, VaultMetadata,
@@ -152,7 +153,7 @@ struct Node {
     is_directory: bool,
     metadata: VaultMetadata,
     disk_path: Option<PathBuf>,
-    data: Option<Zeroizing<Vec<u8>>>,
+    data: Option<ProtectedBuffer>,
     dirty: bool,
     dirty_since: Option<Instant>,
 }
@@ -430,7 +431,7 @@ impl VaultFs {
         node_id: NodeId,
         offset: u64,
         length: usize,
-    ) -> Result<Zeroizing<Vec<u8>>, MountError> {
+    ) -> Result<ProtectedBuffer, MountError> {
         let mut state = self.lock_state()?;
         let node = state.nodes.get(&node_id).ok_or(MountError::NotFound)?;
         if node.is_directory {
@@ -442,13 +443,13 @@ impl VaultFs {
         if let Some(data) = &node.data {
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             if start >= data.len() {
-                return Ok(Zeroizing::new(Vec::new()));
+                return Ok(ProtectedBuffer::zeroed(0));
             }
             let end = start.saturating_add(length).min(data.len());
-            return Ok(Zeroizing::new(data[start..end].to_vec()));
+            return Ok(ProtectedBuffer::from_slice(&data[start..end]));
         }
         let Some(disk_path) = &node.disk_path else {
-            return Ok(Zeroizing::new(Vec::new()));
+            return Ok(ProtectedBuffer::zeroed(0));
         };
         let disk_path = disk_path.clone();
         let (_, data) = state.cache.read(
@@ -511,7 +512,7 @@ impl VaultFs {
         if end > max_size {
             return Err(MountError::InvalidPath);
         }
-        let data = node.data.get_or_insert_with(|| Zeroizing::new(Vec::new()));
+        let data = node.data.get_or_insert_with(|| ProtectedBuffer::zeroed(0));
         if end > data.len() {
             data.resize(end, 0);
         }
@@ -547,7 +548,7 @@ impl VaultFs {
             return Err(MountError::InvalidPath);
         }
         ensure_data_loaded(&master_key, node)?;
-        let data = node.data.get_or_insert_with(|| Zeroizing::new(Vec::new()));
+        let data = node.data.get_or_insert_with(|| ProtectedBuffer::zeroed(0));
         data.resize(new_size, 0);
         node.metadata.original_size = new_size as u64;
         node.dirty = true;
@@ -620,7 +621,7 @@ impl VaultFs {
             data: if is_directory {
                 None
             } else {
-                Some(Zeroizing::new(Vec::new()))
+                Some(ProtectedBuffer::zeroed(0))
             },
             dirty: !is_directory,
             dirty_since: if is_directory {
@@ -837,9 +838,9 @@ impl VaultFs {
             };
             metadata.validate()?;
             let data = if node.is_directory {
-                Zeroizing::new(Vec::new())
+                ProtectedBuffer::zeroed(0)
             } else if let Some(data) = &node.data {
-                Zeroizing::new(data.to_vec())
+                ProtectedBuffer::from_slice(data)
             } else {
                 let Some(disk_path) = &node.disk_path else {
                     return Err(MountError::NotFound);
@@ -973,10 +974,7 @@ impl VaultFs {
             return Ok(());
         }
         let mut metadata = node.metadata.clone();
-        let data = node.data.as_ref().map_or_else(
-            || Zeroizing::new(Vec::new()),
-            |data| Zeroizing::new(data.to_vec()),
-        );
+        let data = node.data.as_deref().map_or(&[][..], |data| data);
         metadata.original_size = data.len() as u64;
         metadata.validate()?;
         let target_existing = node.disk_path.clone();
@@ -986,7 +984,7 @@ impl VaultFs {
         };
         let container = encrypt_bytes_with_options(
             &self.master_key,
-            &data,
+            data,
             &metadata,
             EncryptOptions::default(),
         )?;
@@ -1144,7 +1142,7 @@ fn ensure_data_loaded(master_key: &MasterKey, node: &mut Node) -> Result<(), Mou
     let data = if let Some(disk_path) = &node.disk_path {
         decrypt_file(master_key, disk_path)?.into_parts().1
     } else {
-        Zeroizing::new(Vec::new())
+        ProtectedBuffer::zeroed(0)
     };
     node.data = Some(data);
     Ok(())
@@ -1431,12 +1429,41 @@ pub struct MountInfo {
     pub winfsp: bool,
 }
 
+/// A failed final flush while locking an active Work Session drive.
+///
+/// The mount has already been torn down and its master key, plaintext buffers
+/// and directory lock have been released when this value is returned.
+#[derive(Debug)]
+pub(crate) struct MountLockError {
+    /// Persistence error from the final flush.
+    pub(crate) error: MountError,
+    /// Dirty files whose pending changes were discarded with the mount.
+    pub(crate) unsaved_files: usize,
+}
+
 /// Platform driver abstraction for the mounted filesystem.
 trait DriverHandle: Send {
     fn unmount(&mut self);
 }
 
 impl MountedVault {
+    /// Builds a mount without a native driver or background flush worker.
+    #[cfg(test)]
+    pub(crate) fn from_test_parts(fs: Arc<VaultFs>, lock: Arc<VaultLock>) -> Self {
+        Self {
+            fs,
+            driver: None,
+            worker: None,
+            lock: Some(lock),
+            info: MountInfo {
+                drive_path: "Z:".to_owned(),
+                engine: "test",
+                winfsp: false,
+            },
+            stopped: AtomicBool::new(false),
+        }
+    }
+
     /// Mounts the vault natively through WinFsp.
     ///
     /// On Windows this requires `winfsp-x64.dll` to be installed. The vault is
@@ -1524,6 +1551,31 @@ impl MountedVault {
         self.try_unmount()
     }
 
+    /// Stops I/O, flushes pending writes and then tears down the mount.
+    ///
+    /// The mount is consumed, so the driver, flush worker, plaintext buffers,
+    /// master key and directory lock are released on both success and failure.
+    /// A failed flush is reported with the number of discarded dirty files;
+    /// callers must show that error to the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MountLockError`] when the final flush could not save every
+    /// pending file. The mount is still torn down.
+    pub(crate) fn lock_and_release(mut self) -> Result<(), MountLockError> {
+        self.stop_io();
+        match self.fs.flush_all() {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let unsaved_files = self.fs.dirty_count();
+                Err(MountLockError {
+                    error,
+                    unsaved_files,
+                })
+            }
+        }
+    }
+
     /// Keep ownership of pending buffers and the vault lock on failure.
     pub(crate) fn try_unmount(&mut self) -> Result<(), MountError> {
         self.stop_io();
@@ -1535,7 +1587,6 @@ impl MountedVault {
     /// Discard outstanding changes for explicit panic lock only.
     pub fn force_unmount(mut self) {
         self.stop_io();
-        self.lock.take();
     }
 
     pub(crate) fn stop_io(&mut self) {
@@ -1557,7 +1608,6 @@ impl Drop for MountedVault {
         if let Some(mut worker) = self.worker.take() {
             worker.stop();
         }
-        self.lock.take();
     }
 }
 

@@ -2,9 +2,6 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
-
 use super::block::read_block;
 use super::footer::{read_footer_seek, read_footer_sequential};
 use super::header::open_header;
@@ -14,6 +11,8 @@ use super::{
     BLOCK_PLAIN_SIZE,
 };
 use crate::crypto::MasterKey;
+use crate::protected::ProtectedBuffer;
+use sha2::{Digest, Sha256};
 
 pub(crate) fn decrypt_stream<R: Read, F>(
     master_key: &MasterKey,
@@ -55,7 +54,7 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
     offset: u64,
     length: u64,
     cache: Option<(&mut RangeCache, Version)>,
-) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<(VaultMetadata, ProtectedBuffer), VaultError> {
     reader.seek(SeekFrom::Start(0))?;
     let (context, metadata) = open_header(master_key, reader)?;
     if metadata.is_expired(unix_timestamp_now()?) {
@@ -67,10 +66,7 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
     }
     let wanted = length.min(total_size - offset);
     let wanted_usize = usize::try_from(wanted).map_err(|_| VaultError::AllocationFailed)?;
-    let mut output = Zeroizing::new(Vec::new());
-    output
-        .try_reserve_exact(wanted_usize)
-        .map_err(|_| VaultError::AllocationFailed)?;
+    let mut output = ProtectedBuffer::zeroed(0);
     if wanted_usize == 0 {
         return Ok((metadata, output));
     }
@@ -141,11 +137,8 @@ pub fn decrypt_bytes(
     master_key: &MasterKey,
     container: &[u8],
 ) -> Result<DecryptedVault, VaultError> {
-    let mut plaintext = Zeroizing::new(Vec::new());
+    let mut plaintext = ProtectedBuffer::zeroed(0);
     let (metadata, _) = decrypt_stream(master_key, Cursor::new(container), |chunk| {
-        plaintext
-            .try_reserve(chunk.len())
-            .map_err(|_| VaultError::AllocationFailed)?;
         plaintext.extend_from_slice(chunk);
         Ok(())
     })?;
@@ -188,11 +181,8 @@ pub fn decrypt_file(
     vault_path: &Path,
 ) -> Result<DecryptedVault, VaultError> {
     let file = File::open(vault_path)?;
-    let mut plaintext = Zeroizing::new(Vec::new());
+    let mut plaintext = ProtectedBuffer::zeroed(0);
     let (metadata, _) = decrypt_stream(master_key, file, |chunk| {
-        plaintext
-            .try_reserve(chunk.len())
-            .map_err(|_| VaultError::AllocationFailed)?;
         plaintext.extend_from_slice(chunk);
         Ok(())
     })?;
@@ -218,7 +208,7 @@ pub fn decrypt_bytes_range(
     container: &[u8],
     offset: u64,
     length: u64,
-) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<(VaultMetadata, ProtectedBuffer), VaultError> {
     let mut cursor = Cursor::new(container);
     decrypt_range_reader(master_key, &mut cursor, offset, length, None)
 }
@@ -234,7 +224,7 @@ pub fn decrypt_file_range(
     vault_path: &Path,
     offset: u64,
     length: u64,
-) -> Result<(VaultMetadata, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<(VaultMetadata, ProtectedBuffer), VaultError> {
     let mut file = File::open(vault_path)?;
     decrypt_range_reader(master_key, &mut file, offset, length, None)
 }

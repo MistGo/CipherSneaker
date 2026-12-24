@@ -2,7 +2,7 @@
 //! settings go on the backup medium. The manifest authenticates both.
 use super::{verified, Progress, Space};
 use crate::{
-    app::{daily, format_timestamp},
+    app::{daily, format_timestamp, ProtectedText},
     auth::{Keyfile, VaultConfig, VAULT_CONFIG_FILE},
     crypto::{self, MasterKey},
     storage::transactions as transaction,
@@ -55,8 +55,8 @@ struct Receipt {
 #[derive(Default)]
 pub(crate) struct Credentials {
     pub recovery: bool,
-    pub secret: Zeroizing<String>,
-    pub totp: Zeroizing<String>,
+    pub secret: ProtectedText,
+    pub totp: ProtectedText,
     pub keyfile: Option<Keyfile>,
 }
 
@@ -529,7 +529,7 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
         }
         let pass = Credentials {
-            secret: Zeroizing::new(unique().unwrap()),
+            secret: unique().unwrap().into(),
             ..Default::default()
         };
         let setup = VaultSetup::new_with_totp(
@@ -540,7 +540,7 @@ mod tests {
         )
         .unwrap();
         let code = Credentials {
-            secret: Zeroizing::new(setup.recovery_code().as_str().to_owned()),
+            secret: setup.recovery_code().as_str().to_owned().into(),
             recovery: true,
             ..Default::default()
         };

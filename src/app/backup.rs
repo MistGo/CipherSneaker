@@ -63,10 +63,10 @@ impl super::CipherSneakerApp {
             } else {
                 "Snapshot password"
             });
-            ui.add(egui::TextEdit::singleline(&mut *auth.secret).password(true));
+            ui.add(egui::TextEdit::singleline(&mut auth.secret).password(true));
             if !auth.recovery {
                 ui.label("Authenticator code (if enabled)");
-                ui.add(egui::TextEdit::singleline(&mut *auth.totp).password(true));
+                ui.add(egui::TextEdit::singleline(&mut auth.totp).password(true));
                 if auth.keyfile.is_some() {
                     if ui.button("Remove keyfile").clicked() {
                         auth.keyfile = None;

@@ -16,8 +16,8 @@
 //! * [`storage`] — transactions, encrypted backups, vault health checks and
 //!   verified source tracking.
 //! * `win_security` (Windows only) — capture protection, threat monitoring,
-//!   DPAPI memory encryption, `VirtualLock`, process mitigations and idle
-//!   detection.
+//!   DPAPI memory encryption, `VirtualLock`, process mitigations, idle
+//!   detection and power/session lock notifications.
 //!
 //! On Windows, `app` and `ui` provide the `eframe` desktop application and the
 //! `CipherSneaker` binary entry point.
@@ -28,6 +28,7 @@ pub mod auth;
 pub mod crypto;
 pub mod integrity;
 pub mod mount;
+pub mod protected;
 pub mod storage;
 #[cfg(windows)]
 pub mod ui;

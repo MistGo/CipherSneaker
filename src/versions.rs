@@ -11,6 +11,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+use crate::protected::ProtectedBuffer;
+
 const LIMIT: usize = 32 * 1024 * 1024;
 const COUNT: usize = 10;
 const HISTORY: &str = ".csversions-";
@@ -77,7 +79,7 @@ fn encode(path: &Path, key: &MasterKey, data: &[u8]) -> Result<Vec<u8>> {
     .map_err(Error::other)?;
     vf::encrypt_bytes(&subkey(key, name(path)?)?, data, &meta).map_err(Error::other)
 }
-fn decode(path: &Path, id: &str, key: &MasterKey, max: u64) -> Result<Zeroizing<Vec<u8>>> {
+fn decode(path: &Path, id: &str, key: &MasterKey, max: u64) -> Result<ProtectedBuffer> {
     if regular(path)? > max + 1024 * 1024 {
         return Err(invalid());
     }

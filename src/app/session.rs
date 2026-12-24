@@ -1,9 +1,32 @@
 use super::*;
 
+/// Returns whether the recovery-code challenge may open. The user must have
+/// performed a reveal/copy/save action, waited the fixed delay, and any private
+/// clipboard copy must already have been cleared.
+pub fn recovery_confirmation_ready(
+    started: Option<Instant>,
+    clipboard_pending: bool,
+    now: Instant,
+) -> bool {
+    !clipboard_pending
+        && started.is_some_and(|started| {
+            now.saturating_duration_since(started) >= RECOVERY_COPY_CONFIRMATION_WAIT
+        })
+}
+
 impl CipherSneakerApp {
     /// Called once before every UI pass to process background events and
     /// auto-lock rules.
     pub fn tick(&mut self) {
+        if self.exit_requested {
+            return;
+        }
+        self.maintain_capture_protection();
+        self.refresh_display_topology();
+        if let Some(trigger) = self.session_events.take_lock_trigger() {
+            self.lock_now(Some(trigger.message().to_owned()));
+            return;
+        }
         if self
             .daily
             .dirty
@@ -38,6 +61,29 @@ impl CipherSneakerApp {
         if self.security.screenshot_alert().is_some() {
             if let Some(viewer) = &mut self.viewer {
                 viewer.hidden = true;
+                if let ViewerContent::Text { display, .. } = &mut viewer.content {
+                    if let Err(error) = display.seal() {
+                        self.lock_now(Some(format!(
+                            "Locked because hidden viewer text could not be protected in memory: {error}"
+                        )));
+                        return;
+                    }
+                }
+            }
+            if let Some(editor) = &mut self.editor {
+                if let Err(error) = editor.text.seal() {
+                    self.lock_now(Some(format!(
+                        "Locked because hidden editor text could not be protected in memory: {error}"
+                    )));
+                    return;
+                }
+            }
+            self.recovery.hide_preview();
+            if let Err(error) = self.daily.seal_private() {
+                self.lock_now(Some(format!(
+                    "Locked because hidden notes or credential fields could not be protected in memory: {error}"
+                )));
+                return;
             }
         }
         let viewer_expired = self.viewer.as_ref().is_some_and(|viewer| {
@@ -50,6 +96,15 @@ impl CipherSneakerApp {
             self.clear_private();
             self.status_message = Some("The open file expired and was closed.".to_owned());
             self.refresh_entries();
+        }
+
+        if self.auto_close_armed {
+            if let Ok(idle) = win_security::idle_duration() {
+                self.check_auto_close(idle);
+                if self.exit_requested {
+                    return;
+                }
+            }
         }
 
         if self.backups.open || (self.master_key.is_some() && self.screen == Screen::Explorer) {
@@ -93,6 +148,164 @@ impl CipherSneakerApp {
                 self.monitor_error = Some(message);
             }
         }
+    }
+
+    /// Re-reads the live display affinity instead of trusting the startup call.
+    /// Losing capture exclusion hides private UI and locks the vault immediately.
+    fn maintain_capture_protection(&mut self) {
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        let active = match win_security::capture_protection_active(hwnd) {
+            Ok(active) => active,
+            Err(error) => {
+                let was_ok = self.capture_protection_ok;
+                self.capture_protection_ok = false;
+                self.capture_warning = Some(format!(
+                    "Screen-capture protection could not be verified: {error}. The vault stays locked."
+                ));
+                if was_ok || self.master_key.is_some() {
+                    self.lock_now(Some(
+                        "Locked because screen-capture protection could not be verified.".into(),
+                    ));
+                }
+                return;
+            }
+        };
+        if active {
+            self.capture_protection_ok = true;
+            return;
+        }
+        let was_active = self.capture_protection_ok;
+        self.capture_protection_ok = false;
+        if was_active {
+            self.capture_warning = Some(
+                "Screen-capture protection was lost. Private UI was hidden and the vault locked; capture exclusion is being restored."
+                    .into(),
+            );
+            self.lock_now(Some(
+                "Locked because screen-capture protection was lost.".into(),
+            ));
+        } else if self.capture_warning.is_none() {
+            self.capture_warning = Some(
+                "Screen-capture protection is not active. Unlocking stays blocked until it is restored."
+                    .into(),
+            );
+        }
+        match win_security::set_capture_protection(hwnd) {
+            Ok(()) => match win_security::capture_protection_active(hwnd) {
+                Ok(true) => {
+                    self.capture_protection_ok = true;
+                    if !was_active {
+                        self.capture_warning = None;
+                    }
+                }
+                Ok(false) => {
+                    self.capture_protection_ok = false;
+                    self.capture_warning = Some(
+                        "Screen-capture protection was reapplied but Windows still reports it inactive. Unlocking is blocked."
+                            .into(),
+                    );
+                }
+                Err(error) => {
+                    self.capture_protection_ok = false;
+                    self.capture_warning = Some(format!(
+                        "Screen-capture protection could not be verified after reapply: {error}. Unlocking is blocked."
+                    ));
+                }
+            },
+            Err(error) => {
+                self.capture_protection_ok = false;
+                self.capture_warning = Some(format!(
+                    "Screen-capture protection could not be restored: {error}. The vault stays locked."
+                ));
+            }
+        }
+    }
+
+    /// Samples monitor count and clone/extend topology about once per second.
+    /// Any change locks the vault before capture exclusion is re-verified.
+    fn refresh_display_topology(&mut self) {
+        if self.hwnd.is_none() || self.last_display_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_display_check = Instant::now();
+        let current = match win_security::display_topology() {
+            Ok(topology) => topology,
+            Err(error) => {
+                let first_failure = self.display_watch_warning.is_none();
+                self.display_watch_warning = Some(format!(
+                    "Display configuration could not be verified: {error}. The vault stays locked until a successful check."
+                ));
+                if first_failure || self.master_key.is_some() {
+                    self.lock_now(Some(format!(
+                        "Locked because display configuration could not be verified: {error}"
+                    )));
+                }
+                return;
+            }
+        };
+        self.display_watch_warning = None;
+        let previous = self.display_topology.replace(current);
+        if let Some(previous) = previous.filter(|previous| *previous != current) {
+            let reason = format!(
+                "Locked because the display configuration changed: {} -> {}.",
+                previous.summary(),
+                current.summary()
+            );
+            self.lock_now(Some(reason));
+        }
+    }
+
+    /// Applies the configured full-exit idle timeout using the observed input
+    /// idle time. Returns `true` when shutdown is ready.
+    fn check_auto_close(&mut self, idle: Duration) -> bool {
+        if !self.auto_close_armed {
+            return false;
+        }
+        let Some(limit) = self.preferences.auto_close.duration() else {
+            self.auto_close_blocked = false;
+            return false;
+        };
+        if idle < limit {
+            self.auto_close_blocked = false;
+            return false;
+        }
+        if self.auto_close_blocked || self.exit_requested {
+            return self.exit_requested;
+        }
+        if let Some(job) = self.job.as_mut() {
+            if !job.stop() {
+                self.lock_now(Some(
+                    "Auto-close stopped background cleanup, but its temporary plaintext could not be removed. Review the destination before closing."
+                        .into(),
+                ));
+                self.auto_close_blocked = true;
+                return false;
+            }
+            self.job.take();
+        }
+        if let Some(mounted) = self.mount.as_mut() {
+            if let Err(error) = mounted.try_unmount() {
+                self.lock_now(Some(format!(
+                    "Auto-close could not save pending drive changes: {error}"
+                )));
+                self.auto_close_blocked = true;
+                return false;
+            }
+        }
+        let reason = format!(
+            "Auto-closed after {} without input.",
+            self.preferences.auto_close.label()
+        );
+        self.lock_now(Some(reason.clone()));
+        if self.mount_lock_warning.is_none() && self.lock_reason.as_deref() == Some(reason.as_str())
+        {
+            self.exit_requested = true;
+        } else {
+            self.auto_close_blocked = true;
+        }
+        self.exit_requested
     }
 
     /// Re-reads the list of valid `.vault` files using header-only reads.
@@ -201,38 +414,31 @@ impl CipherSneakerApp {
         }
     }
 
-    pub(crate) fn finish_pending_save(&mut self) {
-        self.flush_pending = false;
-        if let Some(mut mounted) = self.mount.take() {
-            if let Err(error) = mounted.try_unmount() {
-                self.lock_reason = Some(format!("Write failed: {error}"));
-                self.mount = Some(mounted);
-            } else {
-                self.lock_reason = Some("Pending changes saved. Vault locked.".into());
-            }
-        }
-    }
-
     pub(crate) fn panic_lock(&mut self) {
         if let Some(mounted) = self.mount.take() {
             mounted.force_unmount();
         }
-        self.flush_pending = false;
         self.lock_now(Some(
             "Panic Lock. Pending writes may have been discarded.".into(),
         ));
     }
 
-    /// Stop the driver and hide private UI before the final flush.
+    /// Stops I/O and private UI immediately, then flushes or discards pending
+    /// drive writes and releases the mount, its key material and its directory
+    /// lock before showing the lock screen.
     pub fn lock_now(&mut self, reason: Option<String>) {
-        let reason = if self.job.take().is_some_and(|mut job| !job.stop()) {
+        let mut mounted = self.mount.take();
+        if let Some(mount) = mounted.as_mut() {
+            mount.stop_io();
+        }
+        let mut reason = if self.job.take().is_some_and(|mut job| !job.stop()) {
             Some("Locked. Background cleanup failed. Check the export destination for partial plaintext.".to_owned())
         } else {
             reason
         };
         self.range_cache.clear();
         self.save_daily();
-        let reason = if self.daily.dirty.is_some() {
+        reason = if self.daily.dirty.is_some() {
             Some("Could not save pending notes or favorites before locking.".into())
         } else {
             reason
@@ -245,7 +451,7 @@ impl CipherSneakerApp {
         self.clear_private();
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
-        if self.config.is_none() && self.master_key.is_none() && self.mount.is_none() {
+        if self.config.is_none() && self.master_key.is_none() && mounted.is_none() {
             self.viewer = None;
             self.editor = None;
             self.lock.clear_credentials();
@@ -254,21 +460,31 @@ impl CipherSneakerApp {
             self.screen = Screen::Setup;
             return;
         }
-        if let Some(mounted) = self.mount.as_mut() {
-            mounted.stop_io();
-            self.flush_pending = true;
-        }
         self.viewer = None;
         self.editor = None;
         self.entries.clear();
         self.selected_entry = None;
         self.pending_delete = None;
         self.pending_source_delete = None;
+        self.pending_export = None;
         self.lock.clear_credentials();
         self.totp_settings.clear();
         self.setup.reset();
         self.master_key = None;
         self.session_lock = None;
+        if let Some(mount_failure) = mounted.and_then(|mounted| mounted.lock_and_release().err()) {
+            self.mount_lock_warning = Some(if mount_failure.unsaved_files > 0 {
+                format!(
+                    "The Work Session drive could not save {} pending file(s) before locking: {}. Those unsaved changes were discarded, and the drive, its master key and buffered state were wiped.",
+                    mount_failure.unsaved_files, mount_failure.error
+                )
+            } else {
+                format!(
+                    "Could not finish saving the Work Session drive before locking: {}. The drive, its master key and buffered state were wiped; pending changes may not have been saved.",
+                    mount_failure.error
+                )
+            });
+        }
         self.lock_reason = reason;
         if let Some(monitor) = &self.monitor {
             monitor.acknowledge_screenshot();
@@ -326,6 +542,8 @@ impl CipherSneakerApp {
                 self.setup.totp_code.zeroize();
                 self.setup.recovery_reveal_until = None;
                 self.setup.recovery_saved = false;
+                self.setup.recovery_input.zeroize();
+                self.setup.recovery_started_at = None;
                 self.setup.recovery_notice = None;
                 self.setup.message = None;
                 self.setup.step = SetupStep::Totp;
@@ -345,7 +563,7 @@ impl CipherSneakerApp {
     pub fn setup_confirm(&mut self) {
         if !self.setup.recovery_saved {
             self.setup.error =
-                Some("Confirm that you saved the recovery code before continuing.".to_owned());
+                Some("Verify the recovery code from your saved copy before continuing.".to_owned());
             return;
         }
         let Some(mut setup) = self.setup.pending_setup.take() else {
@@ -388,6 +606,13 @@ impl CipherSneakerApp {
     pub fn unlock(&mut self) {
         self.lock.error = None;
         self.lock.password_hint = None;
+        if !self.capture_protection_ok {
+            self.lock.error = Some(
+                "Screen-capture protection is not active. Unlocking is blocked until Windows confirms that it is restored."
+                    .to_owned(),
+            );
+            return;
+        }
         let whitespace_present = has_outer_whitespace(&self.lock.password);
 
         let outcome = {
@@ -412,11 +637,13 @@ impl CipherSneakerApp {
         match outcome {
             Ok(unlocked) => {
                 self.master_key = Some(Arc::new(unlocked.into_master_key()));
+                self.auto_close_armed = true;
                 self.lock.clear_credentials();
                 self.lock.error = None;
                 self.lock.password_hint = None;
                 self.lock.notice = None;
                 self.lock_reason = None;
+                self.mount_lock_warning = None;
                 self.totp_settings.clear();
                 self.screen = Screen::Explorer;
                 self.last_refresh = Instant::now();
@@ -646,6 +873,8 @@ impl CipherSneakerApp {
                 self.lock.reset_totp_code.zeroize();
                 self.lock.reset_recovery_reveal_until = None;
                 self.lock.reset_recovery_saved = false;
+                self.lock.reset_recovery_input.zeroize();
+                self.lock.reset_recovery_started_at = None;
                 self.lock.reset_recovery_notice = None;
             }
             Err(error) => {
@@ -670,8 +899,9 @@ impl CipherSneakerApp {
     /// Confirms the new authenticator and saves the reset settings.
     pub fn recovery_confirm(&mut self) {
         if !self.lock.reset_recovery_saved {
-            self.lock.error =
-                Some("Confirm that you saved the new recovery code before continuing.".to_owned());
+            self.lock.error = Some(
+                "Verify the new recovery code from your saved copy before continuing.".to_owned(),
+            );
             return;
         }
         let Some(mut setup) = self.lock.pending_reset.take() else {
@@ -706,6 +936,47 @@ impl CipherSneakerApp {
             Err(error) => self.lock.error = Some(format!("Could not save settings: {error}")),
         }
     }
+
+    /// Checks a recovery code typed from the copy saved during setup.
+    pub fn verify_setup_recovery_copy(&mut self) {
+        let matches = self.setup.pending_setup.as_ref().is_some_and(|pending| {
+            crate::auth::RecoveryCode::parse(&self.setup.recovery_input)
+                .is_ok_and(|entered| entered.as_str() == pending.recovery_code().as_str())
+        });
+        self.setup.recovery_input.zeroize();
+        if matches {
+            self.setup.recovery_saved = true;
+            self.setup.recovery_reveal_until = None;
+            self.setup.error = None;
+            self.setup.recovery_notice =
+                Some("Recovery code verified from your saved copy.".to_owned());
+        } else {
+            self.setup.error = Some(
+                "The recovery code does not match. Check the saved copy and try again.".to_owned(),
+            );
+        }
+    }
+
+    /// Checks a replacement recovery code typed from its saved copy.
+    pub fn verify_reset_recovery_copy(&mut self) {
+        let matches = self.lock.pending_reset.as_ref().is_some_and(|pending| {
+            crate::auth::RecoveryCode::parse(&self.lock.reset_recovery_input)
+                .is_ok_and(|entered| entered.as_str() == pending.recovery_code().as_str())
+        });
+        self.lock.reset_recovery_input.zeroize();
+        if matches {
+            self.lock.reset_recovery_saved = true;
+            self.lock.reset_recovery_reveal_until = None;
+            self.lock.error = None;
+            self.lock.reset_recovery_notice =
+                Some("New recovery code verified from your saved copy.".to_owned());
+        } else {
+            self.lock.error = Some(
+                "The new recovery code does not match. Check the saved copy and try again."
+                    .to_owned(),
+            );
+        }
+    }
 }
 
 /// Returns `true` for characters that must never be accepted in a password:
@@ -724,12 +995,30 @@ pub fn is_disallowed_password_char(character: char) -> bool {
         )
 }
 
+/// Mutable text storage accepted by [`sanitize_password_field`].
+pub trait PasswordBuffer: egui::TextBuffer {
+    /// Retains only characters for which `keep` returns `true`.
+    fn retain_password_chars(&mut self, keep: impl FnMut(char) -> bool);
+}
+
+impl PasswordBuffer for String {
+    fn retain_password_chars(&mut self, keep: impl FnMut(char) -> bool) {
+        self.retain(keep);
+    }
+}
+
+impl PasswordBuffer for ProtectedText {
+    fn retain_password_chars(&mut self, keep: impl FnMut(char) -> bool) {
+        self.retain(keep);
+    }
+}
+
 /// Removes control and zero-width characters from a password input field.
 /// Returns `true` when something was removed.
-pub fn sanitize_password_field(value: &mut String) -> bool {
-    let before = value.len();
-    value.retain(|character| !is_disallowed_password_char(character));
-    value.len() != before
+pub fn sanitize_password_field<T: PasswordBuffer + ?Sized>(value: &mut T) -> bool {
+    let before = value.as_str().len();
+    value.retain_password_chars(|character| !is_disallowed_password_char(character));
+    value.as_str().len() != before
 }
 
 /// Returns `true` when the password starts or ends with whitespace.
@@ -816,7 +1105,119 @@ pub(super) fn load_config_with_attempts(directory: &Path) -> Result<VaultConfig,
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::mount::{MountedVault, VaultFs, VaultLock};
+
     use super::*;
+
+    struct TestVaultDir(PathBuf);
+
+    impl TestVaultDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ciphersneaker-app-lock-{label}-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestVaultDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn suspend_events() -> SessionEvents {
+        let events = win_security::SessionEvents::new();
+        let suspend = windows::Win32::UI::WindowsAndMessaging::MSG {
+            message: windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST,
+            wParam: windows::Win32::Foundation::WPARAM(
+                windows::Win32::UI::WindowsAndMessaging::PBT_APMSUSPEND as usize,
+            ),
+            ..Default::default()
+        };
+        // SAFETY: `suspend` is a live MSG for the duration of the call.
+        unsafe {
+            win_security::observe_window_message(std::ptr::from_ref(&suspend).cast(), &events);
+        }
+        events
+    }
+
+    fn test_app(events: SessionEvents) -> CipherSneakerApp {
+        CipherSneakerApp {
+            vault_dir: PathBuf::new(),
+            config: None,
+            screen: Screen::Explorer,
+            setup: SetupUiState::default(),
+            lock: LockUiState::default(),
+            totp_settings: TotpSettingsUiState::default(),
+            entries: Vec::new(),
+            selected_entry: None,
+            pending_delete: None,
+            pending_source_delete: None,
+            pending_export: None,
+            viewer: None,
+            editor: None,
+            master_key: Some(Arc::new(MasterKey::from_bytes([7; 32]))),
+            mount: None,
+            session_lock: None,
+            monitor: None,
+            session_events: events,
+            _session_notifications: None,
+            session_notification_warning: None,
+            power_memory_warning: None,
+            power_memory_status_warning: None,
+            preferences: preferences::Preferences::default(),
+            preferences_warning: None,
+            startup_cleanup_warning: None,
+            exit_requested: false,
+            auto_close_armed: false,
+            auto_close_blocked: false,
+            security: SecurityState::default(),
+            monitor_error: None,
+            status_message: Some("Unlocked test vault".to_owned()),
+            compress_imports: true,
+            import_ttl_days: String::new(),
+            lock_reason: None,
+            mount_lock_warning: None,
+            recovery: Default::default(),
+            daily: Default::default(),
+            backups: Default::default(),
+            doctor: Default::default(),
+            range_cache: Default::default(),
+            job: None,
+            scan_only: false,
+            read_errors: 0,
+            capture_protection_ok: true,
+            capture_warning: None,
+            privacy_hotkey_warning: None,
+            display_topology: None,
+            display_watch_warning: None,
+            last_display_check: Instant::now(),
+            integrity: IntegrityStatus::Unsealed,
+            copied_sequence: 0,
+            copy_error: false,
+            clipboard_clear_deadline: None,
+            hwnd: None,
+            last_refresh: Instant::now(),
+        }
+    }
+
+    fn test_config() -> VaultConfig {
+        let setup = VaultSetup::new_with_totp(
+            b"correct horse battery staple",
+            KdfParams::new(1024, 1, 1).unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        setup.config().clone()
+    }
 
     #[test]
     fn password_input_validation_and_sanitizing() {
@@ -845,5 +1246,380 @@ mod tests {
         assert!(sanitize_password_field(&mut pasted));
         assert_eq!(pasted, "correct horsebattery");
         assert!(!sanitize_password_field(&mut pasted));
+    }
+
+    #[test]
+    fn hidden_password_form_is_not_rendered_from_sealed_memory() {
+        let mut app = test_app(SessionEvents::new());
+        app.daily.test_password_form();
+        app.daily.seal_private().unwrap();
+        app.security = SecurityState::screenshot_alert_for_test();
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = context.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(app.daily_panel(ui));
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.daily.test_password_fields_sealed());
+        app.show_again();
+        assert_eq!(app.daily.test_old_password(), Some("old password"));
+    }
+
+    #[test]
+    fn suspend_notification_locks_and_drops_the_master_key_on_tick() {
+        let mut app = test_app(suspend_events());
+
+        app.tick();
+
+        assert!(app.master_key.is_none());
+        assert_eq!(app.screen, Screen::Lock);
+        assert_eq!(
+            app.lock_reason.as_deref(),
+            Some(win_security::LockTrigger::Suspend.message())
+        );
+    }
+
+    #[test]
+    fn suspend_notification_releases_active_mount_before_returning() {
+        let dir = TestVaultDir::new("active-mount");
+        let key = Arc::new(MasterKey::from_bytes([7; 32]));
+        let fs =
+            VaultFs::open_with_delay(Arc::clone(&key), &dir.0, Duration::from_secs(3600)).unwrap();
+        let id = fs.create("pending.txt", false).unwrap();
+        fs.write(id, Some(0), b"pending data", false).unwrap();
+        let fs_ref = Arc::downgrade(&fs);
+        let key_ref = Arc::downgrade(&key);
+        let lock = Arc::new(VaultLock::acquire(&dir.0).unwrap());
+        let mut app = test_app(suspend_events());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.master_key = Some(Arc::clone(&key));
+        app.session_lock = Some(Arc::clone(&lock));
+        app.mount = Some(MountedVault::from_test_parts(fs, lock));
+        drop(key);
+
+        app.tick();
+
+        assert!(app.master_key.is_none());
+        assert!(app.session_lock.is_none());
+        assert!(app.mount.is_none());
+        assert_eq!(app.screen, Screen::Lock);
+        assert_eq!(
+            app.lock_reason.as_deref(),
+            Some(win_security::LockTrigger::Suspend.message())
+        );
+        assert!(fs_ref.upgrade().is_none());
+        assert!(key_ref.upgrade().is_none());
+        let reopened = VaultFs::open_with_delay(
+            Arc::new(MasterKey::from_bytes([7; 32])),
+            &dir.0,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let id = reopened.lookup("pending.txt").unwrap();
+        assert_eq!(
+            reopened.read(id, 0, 100).unwrap().as_slice(),
+            b"pending data"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspend_notification_reports_unsaved_mount_files_and_still_wipes_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestVaultDir::new("failed-mount-flush");
+        let key = Arc::new(MasterKey::from_bytes([7; 32]));
+        let fs =
+            VaultFs::open_with_delay(Arc::clone(&key), &dir.0, Duration::from_secs(3600)).unwrap();
+        let id = fs.create("data.txt", false).unwrap();
+        fs.write(id, Some(0), b"old", false).unwrap();
+        fs.flush_all().unwrap();
+        let path = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("vault"))
+            .unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        fs.write(id, Some(0), b"new", false).unwrap();
+        let fs_ref = Arc::downgrade(&fs);
+        let key_ref = Arc::downgrade(&key);
+        let lock = Arc::new(VaultLock::acquire(&dir.0).unwrap());
+        let mut app = test_app(suspend_events());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.master_key = Some(Arc::clone(&key));
+        app.session_lock = Some(Arc::clone(&lock));
+        app.mount = Some(MountedVault::from_test_parts(fs, lock));
+        drop(key);
+
+        app.tick();
+
+        assert!(app.master_key.is_none());
+        assert!(app.session_lock.is_none());
+        assert!(app.mount.is_none());
+        assert_eq!(app.screen, Screen::Lock);
+        let reason = app.lock_reason.as_deref().unwrap();
+        assert_eq!(reason, win_security::LockTrigger::Suspend.message());
+        let warning = app.mount_lock_warning.clone().unwrap();
+        assert!(warning.contains("could not save 1 pending file(s)"));
+        assert!(warning.contains("discarded"));
+        assert!(fs_ref.upgrade().is_none());
+        assert!(key_ref.upgrade().is_none());
+        drop(guard);
+        let resume = windows::Win32::UI::WindowsAndMessaging::MSG {
+            message: windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST,
+            wParam: windows::Win32::Foundation::WPARAM(
+                windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC as usize,
+            ),
+            ..Default::default()
+        };
+        // SAFETY: `resume` is a live MSG for the duration of the call.
+        unsafe {
+            win_security::observe_window_message(
+                std::ptr::from_ref(&resume).cast(),
+                &app.session_events,
+            );
+        }
+        app.tick();
+        assert_eq!(
+            app.lock_reason.as_deref(),
+            Some(win_security::LockTrigger::Resume.message())
+        );
+        assert_eq!(app.mount_lock_warning.as_deref(), Some(warning.as_str()));
+        let reopened = VaultFs::open_with_delay(
+            Arc::new(MasterKey::from_bytes([7; 32])),
+            &dir.0,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let id = reopened.lookup("data.txt").unwrap();
+        assert_eq!(reopened.read(id, 0, 100).unwrap().as_slice(), b"old");
+    }
+
+    #[test]
+    fn auto_close_locks_wipes_and_requests_exit_after_configured_idle() {
+        let dir = TestVaultDir::new("auto-close");
+        let mut app = test_app(SessionEvents::new());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.screen = Screen::Explorer;
+        app.auto_close_armed = true;
+        app.preferences.auto_close = preferences::AutoCloseDelay::OneMinute;
+
+        assert!(!app.check_auto_close(Duration::from_secs(59)));
+        assert!(app.master_key.is_some());
+        assert!(!app.exit_requested);
+
+        assert!(app.check_auto_close(Duration::from_secs(60)));
+        assert!(app.exit_requested);
+        assert_eq!(app.screen, Screen::Lock);
+        assert!(app.master_key.is_none());
+        assert_eq!(
+            app.lock_reason.as_deref(),
+            Some("Auto-closed after 1 minute without input.")
+        );
+    }
+
+    #[test]
+    fn auto_close_off_and_unarmed_are_inert() {
+        let mut app = test_app(SessionEvents::new());
+        app.preferences.auto_close = preferences::AutoCloseDelay::OneMinute;
+        assert!(!app.check_auto_close(Duration::from_secs(24 * 60 * 60)));
+        assert!(!app.exit_requested);
+        assert!(app.master_key.is_some());
+
+        app.auto_close_armed = true;
+        app.preferences.auto_close = preferences::AutoCloseDelay::Never;
+        assert!(!app.check_auto_close(Duration::from_secs(24 * 60 * 60)));
+        assert!(!app.exit_requested);
+        assert!(app.master_key.is_some());
+    }
+
+    #[test]
+    fn auto_close_flushes_and_unmounts_an_active_drive_before_exit() {
+        let dir = TestVaultDir::new("auto-close-mount");
+        let key = Arc::new(MasterKey::from_bytes([7; 32]));
+        let fs =
+            VaultFs::open_with_delay(Arc::clone(&key), &dir.0, Duration::from_secs(3600)).unwrap();
+        let id = fs.create("auto-close.txt", false).unwrap();
+        fs.write(id, Some(0), b"persisted before auto-close", false)
+            .unwrap();
+        let fs_ref = Arc::downgrade(&fs);
+        let key_ref = Arc::downgrade(&key);
+        let lock = Arc::new(VaultLock::acquire(&dir.0).unwrap());
+        let mut app = test_app(SessionEvents::new());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.master_key = Some(Arc::clone(&key));
+        app.session_lock = Some(Arc::clone(&lock));
+        app.mount = Some(MountedVault::from_test_parts(fs, lock));
+        app.auto_close_armed = true;
+        app.preferences.auto_close = preferences::AutoCloseDelay::OneMinute;
+        drop(key);
+
+        assert!(app.check_auto_close(Duration::from_secs(60)));
+        assert!(app.exit_requested);
+        assert!(app.mount.is_none());
+        assert!(app.master_key.is_none());
+        assert!(app.session_lock.is_none());
+        assert!(app.mount_lock_warning.is_none());
+        assert!(fs_ref.upgrade().is_none());
+        assert!(key_ref.upgrade().is_none());
+
+        let reopened = VaultFs::open_with_delay(
+            Arc::new(MasterKey::from_bytes([7; 32])),
+            &dir.0,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let id = reopened.lookup("auto-close.txt").unwrap();
+        assert_eq!(
+            reopened.read(id, 0, 100).unwrap().as_slice(),
+            b"persisted before auto-close"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_loss_locks_wipes_private_state_and_reapplies_affinity() {
+        use crate::win_security::SessionNotificationRegistration;
+
+        let dir = TestVaultDir::new("capture-loss");
+        let events = SessionEvents::new();
+        let registration = SessionNotificationRegistration::new(&events, || {}).unwrap();
+        let hwnd = registration.window_handle();
+        win_security::set_capture_protection(hwnd).unwrap();
+        let mut app = test_app(SessionEvents::new());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.hwnd = Some(hwnd);
+        app.capture_protection_ok = true;
+        app.capture_warning = None;
+
+        // SAFETY: hwnd belongs to the live test registration in this process.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WDA_NONE,
+            )
+        }
+        .unwrap();
+        assert!(!win_security::capture_protection_active(hwnd).unwrap());
+
+        app.maintain_capture_protection();
+
+        assert_eq!(app.screen, Screen::Lock);
+        assert!(app.master_key.is_none());
+        assert_eq!(
+            app.lock_reason.as_deref(),
+            Some("Locked because screen-capture protection was lost.")
+        );
+        assert!(app
+            .capture_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("was lost")));
+        assert!(app.capture_protection_ok);
+        assert!(win_security::capture_protection_active(hwnd).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_configuration_change_locks_and_updates_snapshot() {
+        use crate::win_security::SessionNotificationRegistration;
+
+        let dir = TestVaultDir::new("display-change");
+        let events = SessionEvents::new();
+        let registration = SessionNotificationRegistration::new(&events, || {}).unwrap();
+        let mut app = test_app(SessionEvents::new());
+        app.vault_dir = dir.0.clone();
+        app.config = Some(test_config());
+        app.hwnd = Some(registration.window_handle());
+        app.display_topology = Some(win_security::DisplayTopology {
+            monitor_count: 999,
+            mode: win_security::DisplayTopologyMode::Clone,
+        });
+        app.last_display_check = Instant::now() - Duration::from_secs(2);
+
+        app.refresh_display_topology();
+
+        assert_eq!(app.screen, Screen::Lock);
+        assert!(app.master_key.is_none());
+        let reason = app.lock_reason.as_deref().unwrap();
+        assert!(reason.contains("display configuration changed"));
+        let current = app.display_topology.unwrap();
+        assert_ne!(current.monitor_count, 999);
+        assert!(current.monitor_count >= 1);
+        assert!(app.display_watch_warning.is_none());
+    }
+
+    #[test]
+    fn recovery_confirmation_waits_for_delay_and_cleared_private_clipboard() {
+        let now = Instant::now();
+        let started = now - RECOVERY_COPY_CONFIRMATION_WAIT;
+        assert!(!recovery_confirmation_ready(None, false, now));
+        assert!(!recovery_confirmation_ready(
+            Some(now - Duration::from_secs(29)),
+            false,
+            now
+        ));
+        assert!(!recovery_confirmation_ready(Some(started), true, now));
+        assert!(recovery_confirmation_ready(Some(started), false, now));
+    }
+
+    #[test]
+    fn setup_requires_recovery_code_from_saved_copy_before_creation() {
+        let mut app = test_app(SessionEvents::new());
+        let setup = VaultSetup::new_with_totp(
+            b"correct horse battery staple",
+            KdfParams::new(1024, 1, 1).unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let code = setup.recovery_code().grouped();
+        app.setup.pending_setup = Some(setup);
+        app.setup.recovery_started_at = Some(Instant::now());
+        app.setup.recovery_reveal_until = Some(Instant::now() + Duration::from_secs(30));
+
+        app.setup.recovery_input = "not-the-code".into();
+        app.verify_setup_recovery_copy();
+        assert!(!app.setup.recovery_saved);
+        assert!(app.setup.recovery_input.is_empty());
+        assert!(app
+            .setup
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("does not match"));
+
+        app.setup.recovery_input = code.into();
+        app.verify_setup_recovery_copy();
+        assert!(app.setup.recovery_saved);
+        assert!(app.setup.recovery_input.is_empty());
+        assert!(app.setup.recovery_reveal_until.is_none());
+        assert!(app.setup.error.is_none());
+
+        app.setup.recovery_saved = false;
+        app.setup_confirm();
+        assert!(app
+            .setup
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Verify the recovery code"));
+        assert!(app.setup.pending_setup.is_some());
     }
 }

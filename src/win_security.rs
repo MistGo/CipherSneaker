@@ -10,6 +10,8 @@
 //!   data is not written to the page file;
 //! * `SetProcessMitigationPolicy` hardening (dynamic code generation and
 //!   legacy extension points);
+//! * power, session and console-display notifications that request an
+//!   immediate vault lock;
 //! * idle-time, minimized-window and capture shortcuts helpers;
 //! * a polling threat monitor that looks for `PrintScreen` presses and bitmap
 //!   images in the Windows clipboard every 100 ms, scans for known screen
@@ -31,7 +33,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -39,35 +41,63 @@ use std::time::{Duration, Instant};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use windows::core::{w, Error as WindowsError, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Devices::Display::{
+    GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_PATH_INFO, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{
+    LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Security::Cryptography::{
-    CryptProtectMemory, CryptUnprotectMemory, CRYPTPROTECTMEMORY_BLOCK_SIZE,
-    CRYPTPROTECTMEMORY_SAME_PROCESS,
+    CryptProtectData, CryptProtectMemory, CryptUnprotectData, CryptUnprotectMemory,
+    CRYPTPROTECTMEMORY_BLOCK_SIZE, CRYPTPROTECTMEMORY_SAME_PROCESS, CRYPTPROTECT_UI_FORBIDDEN,
+    CRYPT_INTEGER_BLOB,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW,
 };
-use windows::Win32::System::Memory::{VirtualLock, VirtualUnlock};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualLock, VirtualUnlock,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS,
+};
+use windows::Win32::System::Power::{
+    GetPwrCapabilities, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+    HPOWERNOTIFY, POWERBROADCAST_SETTING, SYSTEM_POWER_CAPABILITIES,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::{
-    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY, PROCESS_MITIGATION_DYNAMIC_CODE_POLICY_0,
-    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
+    GUID_CONSOLE_DISPLAY_STATE, PROCESS_MITIGATION_DYNAMIC_CODE_POLICY,
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY_0, PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
     PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY_0,
 };
 use windows::Win32::System::Threading::{
-    ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, SetProcessMitigationPolicy,
+    GetCurrentProcess, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
+    SetProcessMitigationPolicy,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
-    VK_SNAPSHOT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, RegisterHotKey,
+    UnregisterHotKey, LASTINPUTINFO, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CAPITAL,
+    VK_L, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowDisplayAffinity,
-    WDA_EXCLUDEFROMCAPTURE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RegisterClassW,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, CREATESTRUCTW, DEVICE_NOTIFY_WINDOW_HANDLE,
+    GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESTANDBY,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WDA_EXCLUDEFROMCAPTURE,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_NCCREATE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Fast poll interval of the background threat monitor for `PrintScreen` and
 /// clipboard image checks.
@@ -173,6 +203,8 @@ pub enum SecurityError {
     },
     /// A requested allocation is too large for a single buffer.
     AllocationFailed,
+    /// Windows could not report the active display configuration.
+    DisplayConfig(u32),
 }
 
 impl fmt::Display for SecurityError {
@@ -185,6 +217,12 @@ impl fmt::Display for SecurityError {
                 "buffer length {length} is not a non-zero multiple of {block_size}"
             ),
             Self::AllocationFailed => formatter.write_str("memory allocation failed"),
+            Self::DisplayConfig(code) => {
+                write!(
+                    formatter,
+                    "display configuration query failed (Win32 error {code})"
+                )
+            }
         }
     }
 }
@@ -226,6 +264,627 @@ pub fn set_capture_protection(hwnd: HWND) -> Result<(), SecurityError> {
     // created by this process; SetWindowDisplayAffinity only reads the handle.
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
         .map_err(SecurityError::Windows)
+}
+
+/// Returns whether `hwnd` currently has `WDA_EXCLUDEFROMCAPTURE` applied.
+///
+/// This reads the live affinity from Windows instead of trusting the fact that
+/// an earlier call succeeded. Private UI is locked when this check fails.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::Windows`] if Windows cannot read the affinity.
+pub fn capture_protection_active(hwnd: HWND) -> Result<bool, SecurityError> {
+    let mut affinity = 0u32;
+    // SAFETY: `affinity` is a valid writable u32 and `hwnd` is owned by this
+    // process; GetWindowDisplayAffinity only writes the output value.
+    unsafe { GetWindowDisplayAffinity(hwnd, &raw mut affinity) }.map_err(SecurityError::Windows)?;
+    Ok(affinity == WDA_EXCLUDEFROMCAPTURE.0)
+}
+
+/// How Windows currently maps active displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayTopologyMode {
+    /// Several outputs mirror the same desktop.
+    Clone,
+    /// Different outputs form an extended desktop.
+    Extend,
+    /// Only the internal display is active.
+    Internal,
+    /// Only external display outputs are active.
+    External,
+    /// A topology unknown to this build of CipherSneaker.
+    Other(i32),
+}
+
+impl DisplayTopologyMode {
+    fn from_active_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Self {
+        if paths.is_empty() {
+            return Self::Other(0);
+        }
+        if paths.len() == 1 {
+            let technology = paths[0].targetInfo.outputTechnology;
+            return if technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                || technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+            {
+                Self::Internal
+            } else {
+                Self::External
+            };
+        }
+        let mut sources = Vec::with_capacity(paths.len());
+        for path in paths {
+            let source = (
+                path.sourceInfo.adapterId.HighPart,
+                path.sourceInfo.adapterId.LowPart,
+                path.sourceInfo.id,
+            );
+            if sources.contains(&source) {
+                return Self::Clone;
+            }
+            sources.push(source);
+        }
+        Self::Extend
+    }
+
+    /// Plain-language description for the protection status line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clone => "clone/mirror",
+            Self::Extend => "extend",
+            Self::Internal => "internal only",
+            Self::External => "external only",
+            Self::Other(_) => "other mode",
+        }
+    }
+}
+
+/// Snapshot of the active display arrangement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayTopology {
+    /// Number of active display paths (physical or virtual outputs).
+    pub monitor_count: u32,
+    /// Current Windows display topology.
+    pub mode: DisplayTopologyMode,
+}
+
+impl DisplayTopology {
+    /// Short status text shown by the security bar.
+    #[must_use]
+    pub fn summary(self) -> String {
+        format!(
+            "{} active display(s), {}",
+            self.monitor_count,
+            self.mode.label()
+        )
+    }
+}
+
+/// Queries the active display topology from Windows display configuration.
+///
+/// CipherSneaker samples this when checking capture protection: a changed
+/// monitor count or clone/extend mode locks the vault and requires a fresh
+/// affinity verification.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::DisplayConfig`] when Windows cannot report the
+/// active display paths.
+pub fn display_topology() -> Result<DisplayTopology, SecurityError> {
+    let mut last_status = ERROR_INSUFFICIENT_BUFFER.0;
+    for _ in 0..2 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: both counters are valid writable outputs; the call only
+        // returns required array sizes for active paths.
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut path_count,
+                &raw mut mode_count,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            last_status = status.0;
+            if status != ERROR_INSUFFICIENT_BUFFER {
+                return Err(SecurityError::DisplayConfig(status.0));
+            }
+            continue;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let mut returned_paths = path_count;
+        let mut returned_modes = mode_count;
+        // SAFETY: the vectors expose the exact capacities reported above; the
+        // counters are valid writable values for the call.
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut returned_paths,
+                paths.as_mut_ptr(),
+                &raw mut returned_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            return Ok(DisplayTopology {
+                monitor_count: returned_paths,
+                mode: DisplayTopologyMode::from_active_paths(
+                    &paths[..returned_paths.min(path_count) as usize],
+                ),
+            });
+        }
+        last_status = status.0;
+        if status != ERROR_INSUFFICIENT_BUFFER {
+            return Err(SecurityError::DisplayConfig(status.0));
+        }
+    }
+    Err(SecurityError::DisplayConfig(last_status))
+}
+
+const REQUEST_SUSPEND: u32 = 1 << 0;
+const REQUEST_RESUME: u32 = 1 << 1;
+const REQUEST_SESSION_LOCK: u32 = 1 << 2;
+const REQUEST_SESSION_DISCONNECT: u32 = 1 << 3;
+const REQUEST_DISPLAY_OFF: u32 = 1 << 4;
+const REQUEST_PRIVACY_CURTAIN: u32 = 1 << 5;
+const REQUEST_DISPLAY_CHANGED: u32 = 1 << 6;
+
+/// Global privacy-curtain hotkey documented in the access bar.
+pub const PRIVACY_CURTAIN_HOTKEY: &str = "Ctrl+Alt+Shift+L";
+const PRIVACY_CURTAIN_HOTKEY_ID: i32 = 0x4353;
+const PRIVACY_CURTAIN_MODIFIERS: windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS =
+    windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
+        MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0,
+    );
+
+const CONSOLE_DISPLAY_ON: u32 = 1;
+
+/// The explanation shown while Windows keeps a hibernation image on disk.
+///
+/// A lock request stops CipherSneaker before Windows writes the image, but it
+/// cannot remove data that Windows may already have written or will write to
+/// `hiberfil.sys` and the pagefile. The text names that limit directly instead
+/// of implying that locking erases those system files.
+pub const HIBERNATION_MEMORY_WARNING: &str = "Windows hibernation is enabled. CipherSneaker locks before hibernation, but Windows can write memory that contains keys or open documents to hiberfil.sys and the pagefile, and CipherSneaker cannot erase those files. Disable hibernation or shut down for stronger protection.";
+
+/// Returns whether Windows currently has a hibernation image file enabled.
+///
+/// The status is read from [`GetPwrCapabilities`]'s `HiberFilePresent` field.
+/// It describes the system setting, not what pages have already been written.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::Windows`] if Windows cannot report its power
+/// capabilities.
+pub fn hibernation_file_present() -> Result<bool, SecurityError> {
+    let mut capabilities = SYSTEM_POWER_CAPABILITIES::default();
+    // SAFETY: `capabilities` is a valid, writable SYSTEM_POWER_CAPABILITIES
+    // for the duration of this call; the API initializes the whole structure.
+    let succeeded = unsafe { GetPwrCapabilities(&raw mut capabilities) } != 0;
+    if !succeeded {
+        return Err(SecurityError::Windows(WindowsError::from_thread()));
+    }
+    Ok(capabilities.HiberFilePresent != 0)
+}
+
+/// Returns the hibernation memory warning when an image file is present.
+///
+/// A disabled or unsupported hibernation state needs no warning. An initial
+/// check that failed is reported separately by the application; absence of a
+/// warning from this function is not proof that hibernation is disabled.
+#[must_use]
+pub fn hibernation_memory_warning(hibernation_file_present: bool) -> Option<&'static str> {
+    hibernation_file_present.then_some(HIBERNATION_MEMORY_WARNING)
+}
+
+/// Why the application must lock its vault immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockTrigger {
+    /// Windows is about to suspend or hibernate.
+    Suspend,
+    /// Windows resumed from suspend or hibernation.
+    Resume,
+    /// The interactive session was locked or logged off.
+    SessionLock,
+    /// The console or remote session was disconnected.
+    SessionDisconnect,
+    /// The display was switched off or dimmed.
+    DisplayOff,
+    /// The global privacy-curtain hotkey was pressed.
+    PrivacyCurtain,
+    /// Windows reported a change to the active display arrangement.
+    DisplayChanged,
+}
+
+impl LockTrigger {
+    fn from_request_mask(mask: u32) -> Option<Self> {
+        if mask & REQUEST_SUSPEND != 0 {
+            Some(Self::Suspend)
+        } else if mask & REQUEST_PRIVACY_CURTAIN != 0 {
+            Some(Self::PrivacyCurtain)
+        } else if mask & REQUEST_SESSION_LOCK != 0 {
+            Some(Self::SessionLock)
+        } else if mask & REQUEST_SESSION_DISCONNECT != 0 {
+            Some(Self::SessionDisconnect)
+        } else if mask & REQUEST_DISPLAY_OFF != 0 {
+            Some(Self::DisplayOff)
+        } else if mask & REQUEST_DISPLAY_CHANGED != 0 {
+            Some(Self::DisplayChanged)
+        } else if mask & REQUEST_RESUME != 0 {
+            Some(Self::Resume)
+        } else {
+            None
+        }
+    }
+
+    /// A user-facing lock-screen message for this trigger.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Suspend => "Locked because Windows is going to sleep or hibernate.",
+            Self::Resume => "Locked because Windows resumed from sleep or hibernation.",
+            Self::SessionLock => "Locked because the Windows session was locked.",
+            Self::SessionDisconnect => "Locked because the Windows session was disconnected.",
+            Self::DisplayOff => "Locked because the display was turned off or dimmed.",
+            Self::PrivacyCurtain => "Locked by the privacy curtain hotkey.",
+            Self::DisplayChanged => "Locked because the display configuration changed.",
+        }
+    }
+}
+
+/// Lock requests raised by Windows notifications and consumed by the UI thread
+/// on its next tick.
+#[derive(Clone, Debug, Default)]
+pub struct SessionEvents {
+    pending: Arc<AtomicU32>,
+}
+
+impl SessionEvents {
+    /// Creates an empty request queue.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consumes all pending notifications and returns the most urgent reason.
+    ///
+    /// A suspend request wins over a session lock or display change. A plain
+    /// resume still locks, which covers a suspend notification missed before
+    /// the machine went to sleep.
+    #[must_use]
+    pub fn take_lock_trigger(&self) -> Option<LockTrigger> {
+        LockTrigger::from_request_mask(self.pending.swap(0, Ordering::AcqRel))
+    }
+
+    fn record(&self, request: u32) {
+        self.pending.fetch_or(request, Ordering::Release);
+    }
+}
+
+/// Interprets one Windows message for the power/session lock watcher.
+///
+/// # Safety
+///
+/// `message` must be null or point to a valid [`MSG`] supplied by the native
+/// message loop for the duration of this call. For
+/// `WM_POWERBROADCAST`/`PBT_POWERSETTINGCHANGE`, `lParam` must have the
+/// documented `POWERBROADCAST_SETTING` layout and readable payload.
+pub unsafe fn observe_window_message(message: *const core::ffi::c_void, events: &SessionEvents) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees a valid MSG pointer for this call.
+    let message = unsafe { &*message.cast::<MSG>() };
+    if let Some(request) = request_for_message(message) {
+        events.record(request);
+        if !message.hwnd.0.is_null() {
+            // SAFETY: the message loop supplied an HWND owned by this thread.
+            // Invalidating its client area queues a paint so the UI consumes
+            // the request now; the regular 250 ms repaint stays as fallback.
+            let _repaint_queued = unsafe { InvalidateRect(Some(message.hwnd), None, false) };
+        }
+    }
+}
+
+fn request_for_message(message: &MSG) -> Option<u32> {
+    let code = u32::try_from(message.wParam.0).ok()?;
+    match message.message {
+        WM_POWERBROADCAST => match code {
+            PBT_APMSUSPEND => Some(REQUEST_SUSPEND),
+            PBT_APMRESUMEAUTOMATIC
+            | PBT_APMRESUMECRITICAL
+            | PBT_APMRESUMESUSPEND
+            | PBT_APMRESUMESTANDBY => Some(REQUEST_RESUME),
+            PBT_POWERSETTINGCHANGE => {
+                // SAFETY: Windows documents this payload for
+                // WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE; registered
+                // notifications provide a readable POWERBROADCAST_SETTING.
+                let state = unsafe { display_power_state(message.lParam) }?;
+                (state != CONSOLE_DISPLAY_ON).then_some(REQUEST_DISPLAY_OFF)
+            }
+            _ => None,
+        },
+        WM_WTSSESSION_CHANGE => match code {
+            WTS_SESSION_LOCK | WTS_SESSION_LOGOFF => Some(REQUEST_SESSION_LOCK),
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => Some(REQUEST_SESSION_DISCONNECT),
+            _ => None,
+        },
+        WM_HOTKEY => (code == PRIVACY_CURTAIN_HOTKEY_ID as u32).then_some(REQUEST_PRIVACY_CURTAIN),
+        WM_DISPLAYCHANGE => Some(REQUEST_DISPLAY_CHANGED),
+        _ => None,
+    }
+}
+
+unsafe fn display_power_state(lparam: LPARAM) -> Option<u32> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let setting = lparam.0 as *const POWERBROADCAST_SETTING;
+    // SAFETY: the caller guarantees a valid POWERBROADCAST_SETTING header.
+    let power_setting =
+        unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*setting).PowerSetting)) };
+    if power_setting != GUID_CONSOLE_DISPLAY_STATE {
+        return None;
+    }
+    // SAFETY: the header of a valid POWERBROADCAST_SETTING contains DataLength.
+    let data_length =
+        unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*setting).DataLength)) };
+    if data_length != size_of::<u32>() as u32 {
+        return None;
+    }
+    let data = std::ptr::addr_of!((*setting).Data).cast::<u32>();
+    // SAFETY: DataLength is four, so four bytes starting at Data are readable.
+    Some(unsafe { std::ptr::read_unaligned(data) })
+}
+
+/// Hidden native window that receives power-setting and session notifications
+/// for the calling UI thread.
+///
+/// Power notifications are delivered by a synchronous window message. A
+/// message-loop hook only sees queued messages, so it misses that delivery.
+/// This dedicated window receives them in its own window procedure until the
+/// registration is dropped. Dropping it unregisters both notifications and
+/// destroys the window.
+pub(crate) struct SessionNotificationRegistration {
+    hwnd: HWND,
+    power_notification: HPOWERNOTIFY,
+    privacy_hotkey_registered: bool,
+    _context: Box<SessionNotificationContext>,
+}
+
+struct SessionNotificationContext {
+    events: SessionEvents,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+unsafe extern "system" fn session_notification_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if message == WM_NCCREATE {
+        // SAFETY: Windows supplies a valid CREATESTRUCTW as lParam for
+        // WM_NCCREATE. `lpCreateParams` points to the session events' inner
+        // atomic, kept alive by the registration's cloned Arc.
+        let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        // SAFETY: the pointer was created by `CreateWindowExW` below and the
+        // cloned events in `SessionNotificationRegistration` outlive the window.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+    } else if matches!(
+        message,
+        WM_POWERBROADCAST
+            | WM_WTSSESSION_CHANGE
+            | WM_HOTKEY
+            | WM_DISPLAYCHANGE
+            | WM_QUERYENDSESSION
+            | WM_ENDSESSION
+    ) {
+        // SAFETY: GWLP_USERDATA points to the Box stored in the registration,
+        // which outlives the window and is never moved or changed.
+        let context =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SessionNotificationContext;
+        if !context.is_null() {
+            // SAFETY: see above; the pointer remains valid throughout the call.
+            let context = unsafe { &*context };
+            let queued = MSG {
+                hwnd,
+                message,
+                wParam: wparam,
+                lParam: lparam,
+                ..Default::default()
+            };
+            let request = if matches!(message, WM_QUERYENDSESSION | WM_ENDSESSION) {
+                Some(REQUEST_SESSION_LOCK)
+            } else {
+                request_for_message(&queued)
+            };
+            if let Some(request) = request {
+                context.events.record(request);
+                // Wake the UI event loop immediately instead of waiting for
+                // the next periodic 250 ms repaint during logoff.
+                (context.wake)();
+            }
+        }
+    }
+    // SAFETY: `hwnd`, `message`, `wparam` and `lparam` are the values supplied
+    // by Windows for this window procedure invocation.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+impl SessionNotificationRegistration {
+    /// Creates a hidden window on the current UI thread and registers power and
+    /// session notifications for it.
+    ///
+    /// The thread must keep pumping messages for the lifetime of the returned
+    /// registration; the application's event loop does this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::Windows`] if the hidden window or either
+    /// notification registration cannot be created.
+    pub(crate) fn new(
+        events: &SessionEvents,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, SecurityError> {
+        // SAFETY: a null module name requests the handle of the current
+        // executable, which stays loaded for the process lifetime.
+        let module = unsafe { GetModuleHandleW(None) }?;
+        let class = WNDCLASSW {
+            style: Default::default(),
+            lpfnWndProc: Some(session_notification_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: windows::Win32::Foundation::HINSTANCE(module.0),
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: Default::default(),
+            lpszMenuName: Default::default(),
+            lpszClassName: w!("CipherSneakerSessionNotifications"),
+        };
+        // SAFETY: `class` is a valid WNDCLASSW whose class name and procedure
+        // remain valid for the process lifetime. A second registration in the
+        // same process fails with ERROR_CLASS_ALREADY_EXISTS; the existing
+        // class already has these properties.
+        let _atom = unsafe { RegisterClassW(&class) };
+
+        let context = Box::new(SessionNotificationContext {
+            events: events.clone(),
+            wake: Box::new(wake),
+        });
+        let context_pointer = Box::into_raw(context);
+        // SAFETY: the class name is valid and context_pointer stays allocated
+        // until it is either reclaimed on failure or stored in the registration.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("CipherSneakerSessionNotifications"),
+                w!("CipherSneaker session notifications"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(windows::Win32::Foundation::HINSTANCE(module.0)),
+                Some(context_pointer.cast()),
+            )
+        };
+        let hwnd = match hwnd {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                // SAFETY: CreateWindowExW failed and did not retain the pointer.
+                drop(unsafe { Box::from_raw(context_pointer) });
+                return Err(SecurityError::Windows(error));
+            }
+        };
+        // SAFETY: the pointer is the unique Box allocation made above.
+        let context = unsafe { Box::from_raw(context_pointer) };
+
+        // SAFETY: `hwnd` is a hidden top-level window on this UI thread and is
+        // kept alive by the returned registration while the notification is
+        // registered.
+        let wts_result = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
+        if let Err(error) = wts_result {
+            // SAFETY: `hwnd` was created above and no registration succeeded.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            drop(context);
+            return Err(SecurityError::Windows(error));
+        }
+
+        // SAFETY: `hwnd` is a valid top-level window and the GUID is a static
+        // constant; the handle is unregistered by Drop below.
+        let power_notification = match unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        } {
+            Ok(handle) => handle,
+            Err(error) => {
+                // SAFETY: this undoes the WTS registration made above.
+                if let Err(cleanup) = unsafe { WTSUnRegisterSessionNotification(hwnd) } {
+                    eprintln!(
+                        "Could not undo session notification registration after a power-setting error: {cleanup}"
+                    );
+                }
+                // SAFETY: no registrations remain and the window was created
+                // above, so no further messages are expected for its data.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                drop(context);
+                return Err(SecurityError::Windows(error));
+            }
+        };
+
+        // SAFETY: `hwnd` is a live top-level window on this UI thread and the
+        // hotkey id is unique to this window. Registration failure is reported
+        // separately from the power/session watcher.
+        let privacy_hotkey_registered = match unsafe {
+            RegisterHotKey(
+                Some(hwnd),
+                PRIVACY_CURTAIN_HOTKEY_ID,
+                PRIVACY_CURTAIN_MODIFIERS,
+                u32::from(VK_L.0),
+            )
+        } {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Could not register the privacy curtain hotkey: {error}");
+                false
+            }
+        };
+
+        Ok(Self {
+            hwnd,
+            power_notification,
+            privacy_hotkey_registered,
+            _context: context,
+        })
+    }
+
+    /// Returns whether the global privacy-curtain hotkey was registered.
+    pub(crate) fn privacy_hotkey_registered(&self) -> bool {
+        self.privacy_hotkey_registered
+    }
+
+    /// Native handle of the dedicated hidden notification window.
+    #[cfg(test)]
+    pub(crate) fn window_handle(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for SessionNotificationRegistration {
+    fn drop(&mut self) {
+        if self.privacy_hotkey_registered {
+            // SAFETY: this registration successfully called RegisterHotKey for
+            // the same window and id; it is unregistered exactly once here.
+            if let Err(error) =
+                unsafe { UnregisterHotKey(Some(self.hwnd), PRIVACY_CURTAIN_HOTKEY_ID) }
+            {
+                eprintln!("Could not unregister the privacy curtain hotkey: {error}");
+            }
+        }
+        // SAFETY: the handle was returned by RegisterPowerSettingNotification
+        // and is unregistered exactly once here.
+        if let Err(error) = unsafe { UnregisterPowerSettingNotification(self.power_notification) } {
+            eprintln!("Could not unregister power-setting notifications: {error}");
+        }
+        // SAFETY: this registration succeeded for `hwnd` and is removed once.
+        if let Err(error) = unsafe { WTSUnRegisterSessionNotification(self.hwnd) } {
+            eprintln!("Could not unregister session notifications: {error}");
+        }
+        // SAFETY: `hwnd` was created by this registration on the UI thread and
+        // both notifications have been unregistered before destruction.
+        if let Err(error) = unsafe { DestroyWindow(self.hwnd) } {
+            eprintln!("Could not destroy the notification window: {error}");
+        }
+    }
 }
 
 /// Returns `true` if the window is minimized (`IsIconic`).
@@ -473,6 +1132,92 @@ pub fn dpapi_unprotect_in_place(buffer: &mut [u8]) -> Result<(), SecurityError> 
     .map_err(SecurityError::Windows)
 }
 
+fn dpapi_blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB, SecurityError> {
+    let length = u32::try_from(data.len()).map_err(|_| SecurityError::AllocationFailed)?;
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: length,
+        pbData: data.as_ptr().cast_mut(),
+    })
+}
+
+fn copy_dpapi_output(output: &CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
+    let bytes = if output.pbData.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: a successful DPAPI call returns a readable allocation of
+        // `cbData` bytes.
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }
+    };
+    Zeroizing::new(bytes.to_vec())
+}
+
+/// Protects a byte buffer with Windows DPAPI user-scope encryption
+/// (`CryptProtectData`) so it can be kept on disk and decrypted only in the
+/// same user context.
+///
+/// Used for non-vault metadata such as export cleanup paths, not as a
+/// replacement for vault encryption.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::AllocationFailed`] for a buffer larger than `u32`
+/// and [`SecurityError::Windows`] when DPAPI fails.
+pub fn dpapi_protect_bytes(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecurityError> {
+    let input = dpapi_blob(plaintext)?;
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points to `plaintext` for this call, `output` is
+    // writable, optional pointers are null, and the returned allocation is
+    // copied and freed below.
+    unsafe {
+        CryptProtectData(
+            &raw const input,
+            w!("CipherSneaker export cleanup journal"),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut output,
+        )
+    }
+    .map_err(SecurityError::Windows)?;
+    let result = copy_dpapi_output(&output);
+    // SAFETY: `output.pbData` was allocated by CryptProtectData and is freed
+    // exactly once after copying it.
+    let _ = unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    Ok(result)
+}
+
+/// Reverses [`dpapi_protect_bytes`] in the same user context.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::AllocationFailed`] for a buffer larger than `u32`
+/// and [`SecurityError::Windows`] when DPAPI fails or the blob was altered.
+pub fn dpapi_unprotect_bytes(protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecurityError> {
+    let input = dpapi_blob(protected)?;
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points to `protected` for this call, `output` is
+    // writable, optional pointers are null, and the returned allocation is
+    // copied and freed below.
+    unsafe {
+        CryptUnprotectData(
+            &raw const input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut output,
+        )
+    }
+    .map_err(SecurityError::Windows)?;
+    let result = copy_dpapi_output(&output);
+    // SAFETY: `output.pbData` was allocated by CryptUnprotectData and is freed
+    // exactly once after copying it.
+    let _ = unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    Ok(result)
+}
+
 fn validate_dpapi_length(length: usize) -> Result<(), SecurityError> {
     let block_size = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
     if length == 0 || !length.is_multiple_of(block_size) {
@@ -494,6 +1239,56 @@ pub struct LockedBuffer {
     locked: bool,
 }
 
+/// Raises this process's working-set quota so `VirtualLock` can cover a
+/// protected working memory budget rather than only a few dozen pages.
+///
+/// Windows ties the number of pages a process may lock to its minimum working
+/// set size (by default only a few hundred KiB). The quota is a ceiling, not
+/// an allocation: memory is still committed only when a buffer is created.
+/// Failures are returned to the caller, which uses the zeroizing fallback.
+fn ensure_locked_memory_quota(length: usize) -> Result<(), SecurityError> {
+    const BASE_BUDGET: usize = 256 * 1024 * 1024;
+    const HEADROOM: usize = 8 * 1024 * 1024;
+    let needed = length
+        .checked_add(HEADROOM)
+        .ok_or(SecurityError::AllocationFailed)?;
+    let desired_minimum = BASE_BUDGET.max(needed);
+    let (mut current_minimum, mut current_maximum, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: GetCurrentProcess returns a valid pseudo handle for this
+    // process; the three output pointers are writable for this call.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the process handle is valid and all output pointers are valid.
+    unsafe {
+        GetProcessWorkingSetSizeEx(
+            process,
+            &raw mut current_minimum,
+            &raw mut current_maximum,
+            &raw mut flags,
+        )
+    }
+    .ok()
+    .map_err(SecurityError::Windows)?;
+    if current_minimum >= desired_minimum {
+        return Ok(());
+    }
+    let desired_maximum = current_maximum.max(
+        desired_minimum
+            .checked_add(BASE_BUDGET)
+            .ok_or(SecurityError::AllocationFailed)?,
+    );
+    // SAFETY: the current-process pseudo handle needs no closing and the
+    // requested limits are valid for this process.
+    unsafe {
+        SetProcessWorkingSetSizeEx(
+            process,
+            desired_minimum,
+            desired_maximum,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    }
+    .map_err(SecurityError::Windows)
+}
+
 impl LockedBuffer {
     /// Allocates a zero-filled locked buffer of `length` bytes.
     ///
@@ -512,6 +1307,7 @@ impl LockedBuffer {
                 locked: false,
             });
         }
+        ensure_locked_memory_quota(length)?;
 
         let total = length
             .checked_add(WINDOWS_PAGE_SIZE)
@@ -564,6 +1360,12 @@ impl LockedBuffer {
             return &[];
         }
         &self.storage[self.offset..self.offset + self.length]
+    }
+
+    /// Borrows the locked bytes as a fixed-size array when the length matches.
+    #[must_use]
+    pub fn as_array<const N: usize>(&self) -> Option<&[u8; N]> {
+        self.as_slice().try_into().ok()
     }
 
     /// Mutably borrows the locked bytes.
@@ -845,6 +1647,14 @@ impl SecurityState {
     #[must_use]
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screenshot_alert_for_test() -> Self {
+        Self {
+            screenshot_alert: Some(ScreenshotSource::PrintScreenKey),
+            ..Self::default()
+        }
     }
 }
 
@@ -1132,29 +1942,57 @@ pub(crate) fn copy_private(owner: HWND, text: &str) -> windows::core::Result<u32
         Ok(())
     }
     let data = zeroize::Zeroizing::new(text.encode_utf16().chain([0]).collect::<Vec<_>>());
-    with_clipboard(Some(owner), || {
-        // SAFETY: the clipboard is open and the format name is NUL terminated.
+    let published = with_clipboard(Some(owner), || {
+        // SAFETY: the clipboard is open and each format name is a NUL-terminated
+        // UTF-16 literal. These Windows 10+ opt-out formats are ignored by
+        // systems or clipboard consumers that do not support them.
         let exclude =
             unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
-        if exclude == 0 {
+        // SAFETY: as above; a zero DWORD opts out of clipboard history.
+        let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+        // SAFETY: as above; a zero DWORD opts out of cloud clipboard upload.
+        let cloud = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
+        if exclude == 0 || history == 0 || cloud == 0 {
             return Err(windows::core::Error::from_thread());
         }
         // SAFETY: this thread holds the clipboard.
         unsafe {
             EmptyClipboard()?;
         }
-        put(exclude, &[0, 0])?;
-        put(13, &data)?; // CF_UNICODETEXT
-        let seq = clipboard_sequence();
-        if seq == 0 {
-            // SAFETY: fail closed while we still hold the clipboard.
-            unsafe {
-                EmptyClipboard()?;
+        let publish = (|| {
+            // Each zero DWORD opts out of the corresponding Windows feature.
+            // Metadata formats are published before the text so the secret is
+            // never present without the requested exclusions.
+            put(exclude, &[0, 0])?;
+            put(history, &[0, 0])?;
+            put(cloud, &[0, 0])?;
+            put(13, &data)?; // CF_UNICODETEXT
+            Ok(())
+        })();
+        match publish {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // SAFETY: this thread still holds the clipboard. Remove any
+                // partial copy so a secret is never left without its exclusions.
+                if let Err(cleanup) = unsafe { EmptyClipboard() } {
+                    eprintln!("Could not remove an incomplete private clipboard copy: {cleanup}");
+                }
+                Err(error)
             }
-            return Err(windows::core::Error::empty());
         }
-        Ok(seq)
-    })
+    });
+    published?;
+    // `CloseClipboard` advances the clipboard sequence number. Read it only
+    // after the clipboard is closed, otherwise the guard sees a different
+    // sequence immediately and releases without clearing the secret.
+    let sequence = clipboard_sequence();
+    if sequence == 0 {
+        if let Err(error) = clear_clipboard(CLIPBOARD_OPEN_RETRIES) {
+            eprintln!("Could not clear a private clipboard copy with no sequence number: {error}");
+        }
+        return Err(windows::core::Error::empty());
+    }
+    Ok(sequence)
 }
 
 #[cfg(test)]
@@ -1235,6 +2073,35 @@ mod tests {
     }
 
     #[test]
+    fn dpapi_file_blob_roundtrips_and_rejects_tampering() {
+        let plaintext = b"private export destination path";
+        let protected = dpapi_protect_bytes(plaintext).unwrap();
+        assert_ne!(&*protected, plaintext);
+        assert_eq!(&*dpapi_unprotect_bytes(&protected).unwrap(), plaintext);
+
+        let mut tampered = protected.to_vec();
+        tampered[0] ^= 0x40;
+        assert!(dpapi_unprotect_bytes(&tampered).is_err());
+    }
+
+    #[test]
+    fn hibernation_warning_names_the_system_files_and_its_limit() {
+        assert_eq!(hibernation_memory_warning(false), None);
+        let warning = hibernation_memory_warning(true).unwrap();
+        assert_eq!(warning, HIBERNATION_MEMORY_WARNING);
+        assert!(warning.contains("hiberfil.sys"));
+        assert!(warning.contains("pagefile"));
+        assert!(warning.contains("cannot erase"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn power_capabilities_are_readable() {
+        let present = hibernation_file_present().unwrap();
+        assert_eq!(hibernation_memory_warning(present).is_some(), present);
+    }
+
+    #[test]
     fn locked_buffer_roundtrip_and_redacted_debug() {
         let mut buffer = LockedBuffer::new(96).unwrap();
         assert_eq!(buffer.len(), 96);
@@ -1307,5 +2174,302 @@ mod tests {
         };
         assert!(report.all_applied());
         assert!(!ProcessMitigationReport::default().all_applied());
+    }
+
+    fn message(code: u32, wparam: usize, lparam: isize) -> MSG {
+        MSG {
+            message: code,
+            wParam: windows::Win32::Foundation::WPARAM(wparam),
+            lParam: LPARAM(lparam),
+            ..Default::default()
+        }
+    }
+
+    #[repr(C)]
+    struct DisplayPowerSetting {
+        guid: windows::core::GUID,
+        data_length: u32,
+        state: u32,
+    }
+
+    fn display_message(setting: &DisplayPowerSetting) -> MSG {
+        let lparam = std::ptr::from_ref(setting).cast::<core::ffi::c_void>() as isize;
+        message(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as usize, lparam)
+    }
+
+    #[test]
+    fn power_and_session_messages_map_to_lock_requests() {
+        assert_eq!(std::mem::offset_of!(POWERBROADCAST_SETTING, Data), 20);
+        assert_eq!(
+            std::mem::offset_of!(DisplayPowerSetting, state),
+            std::mem::offset_of!(POWERBROADCAST_SETTING, Data)
+        );
+
+        let suspend = message(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+        assert_eq!(request_for_message(&suspend), Some(REQUEST_SUSPEND));
+
+        for resume in [
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMECRITICAL,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMRESUMESTANDBY,
+        ] {
+            let resume = message(WM_POWERBROADCAST, resume as usize, 0);
+            assert_eq!(request_for_message(&resume), Some(REQUEST_RESUME));
+        }
+
+        let lock = message(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+        assert_eq!(request_for_message(&lock), Some(REQUEST_SESSION_LOCK));
+        let logoff = message(WM_WTSSESSION_CHANGE, WTS_SESSION_LOGOFF as usize, 0);
+        assert_eq!(request_for_message(&logoff), Some(REQUEST_SESSION_LOCK));
+        for disconnect in [WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT] {
+            let disconnect = message(WM_WTSSESSION_CHANGE, disconnect as usize, 0);
+            assert_eq!(
+                request_for_message(&disconnect),
+                Some(REQUEST_SESSION_DISCONNECT)
+            );
+        }
+
+        let unrelated = message(WM_WTSSESSION_CHANGE, 5, 0);
+        assert_eq!(request_for_message(&unrelated), None);
+        let unrelated = message(WM_POWERBROADCAST, 0, 0);
+        assert_eq!(request_for_message(&unrelated), None);
+    }
+
+    #[test]
+    fn console_display_state_only_locks_when_not_on() {
+        let setting = DisplayPowerSetting {
+            guid: GUID_CONSOLE_DISPLAY_STATE,
+            data_length: 4,
+            state: 0,
+        };
+        let off = display_message(&setting);
+        assert_eq!(request_for_message(&off), Some(REQUEST_DISPLAY_OFF));
+        let setting = DisplayPowerSetting {
+            state: 2,
+            ..setting
+        };
+        let dimmed = display_message(&setting);
+        assert_eq!(request_for_message(&dimmed), Some(REQUEST_DISPLAY_OFF));
+        let setting = DisplayPowerSetting {
+            state: CONSOLE_DISPLAY_ON,
+            ..setting
+        };
+        let on = display_message(&setting);
+        assert_eq!(request_for_message(&on), None);
+
+        let setting = DisplayPowerSetting {
+            guid: windows::core::GUID::from_u128(1),
+            data_length: 4,
+            state: 0,
+        };
+        let other_setting = display_message(&setting);
+        assert_eq!(request_for_message(&other_setting), None);
+        let setting = DisplayPowerSetting {
+            guid: GUID_CONSOLE_DISPLAY_STATE,
+            data_length: 8,
+            state: 0,
+        };
+        let short_payload = display_message(&setting);
+        assert_eq!(request_for_message(&short_payload), None);
+        let missing_payload = message(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as usize, 0);
+        assert_eq!(request_for_message(&missing_payload), None);
+    }
+
+    #[test]
+    fn privacy_hotkey_and_display_change_map_to_lock_requests() {
+        let hotkey = message(WM_HOTKEY, PRIVACY_CURTAIN_HOTKEY_ID as usize, 0);
+        assert_eq!(request_for_message(&hotkey), Some(REQUEST_PRIVACY_CURTAIN));
+        let other_hotkey = message(WM_HOTKEY, PRIVACY_CURTAIN_HOTKEY_ID as usize + 1, 0);
+        assert_eq!(request_for_message(&other_hotkey), None);
+        let display = message(WM_DISPLAYCHANGE, 0, 0);
+        assert_eq!(request_for_message(&display), Some(REQUEST_DISPLAY_CHANGED));
+        assert_eq!(
+            LockTrigger::from_request_mask(REQUEST_PRIVACY_CURTAIN),
+            Some(LockTrigger::PrivacyCurtain)
+        );
+        assert_eq!(
+            LockTrigger::from_request_mask(REQUEST_DISPLAY_CHANGED),
+            Some(LockTrigger::DisplayChanged)
+        );
+        let mut internal = DISPLAYCONFIG_PATH_INFO::default();
+        internal.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+        assert_eq!(
+            DisplayTopologyMode::from_active_paths(&[internal]),
+            DisplayTopologyMode::Internal
+        );
+        let mut external = DISPLAYCONFIG_PATH_INFO::default();
+        external.targetInfo.outputTechnology =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+        assert_eq!(
+            DisplayTopologyMode::from_active_paths(&[external]),
+            DisplayTopologyMode::External
+        );
+        assert_eq!(
+            DisplayTopologyMode::from_active_paths(&[]),
+            DisplayTopologyMode::Other(0)
+        );
+        let mut second_mirror = internal;
+        second_mirror.sourceInfo.id = 0;
+        assert_eq!(
+            DisplayTopologyMode::from_active_paths(&[internal, second_mirror]),
+            DisplayTopologyMode::Clone
+        );
+        let mut second_screen = internal;
+        second_screen.sourceInfo.id = 1;
+        assert_eq!(
+            DisplayTopologyMode::from_active_paths(&[internal, second_screen]),
+            DisplayTopologyMode::Extend
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dedicated_notification_window_receives_synchronous_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let events = SessionEvents::new();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = wakes.clone();
+        let registration = SessionNotificationRegistration::new(&events, move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        let hwnd = registration.hwnd;
+        assert!(!hwnd.0.is_null());
+
+        let off = DisplayPowerSetting {
+            guid: GUID_CONSOLE_DISPLAY_STATE,
+            data_length: 4,
+            state: 0,
+        };
+        // SAFETY: `hwnd` is the live notification window owned by
+        // `registration`, and `off` is a readable POWERBROADCAST_SETTING
+        // payload for the duration of the synchronous call.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM(std::ptr::from_ref(&off) as isize)),
+            );
+        }
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::DisplayOff));
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        // These messages are sent directly into the window procedure, not
+        // posted to a message-loop hook. Real registered power notifications
+        // use this path.
+        // SAFETY: `hwnd` is live and these notifications carry no pointers.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_WTSSESSION_CHANGE,
+                Some(WPARAM(WTS_SESSION_LOCK as usize)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_APMSUSPEND as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::Suspend));
+        // SAFETY: `hwnd` is live and these messages carry no pointers.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_HOTKEY,
+                Some(WPARAM(PRIVACY_CURTAIN_HOTKEY_ID as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(
+            events.take_lock_trigger(),
+            Some(LockTrigger::PrivacyCurtain)
+        );
+        // SAFETY: `hwnd` is live and WM_DISPLAYCHANGE has no pointer payload.
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(
+            events.take_lock_trigger(),
+            Some(LockTrigger::DisplayChanged)
+        );
+        let wakes_before_shutdown = wakes.load(Ordering::Relaxed);
+        // SAFETY: `hwnd` is live and these shutdown notifications carry no
+        // pointer payloads. They are delivered synchronously to the dedicated
+        // window procedure exactly like the WM_QUERYENDSESSION sent during a
+        // normal Windows logoff.
+        unsafe {
+            SendMessageW(hwnd, WM_QUERYENDSESSION, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::SessionLock));
+        assert!(wakes.load(Ordering::Relaxed) > wakes_before_shutdown);
+        assert_eq!(events.take_lock_trigger(), None);
+        drop(registration);
+        assert!(events.take_lock_trigger().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_affinity_can_be_verified_lost_and_restored() {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
+
+        let events = SessionEvents::new();
+        let registration = SessionNotificationRegistration::new(&events, || {}).unwrap();
+        let hwnd = registration.hwnd;
+        set_capture_protection(hwnd).unwrap();
+        assert!(capture_protection_active(hwnd).unwrap());
+        // SAFETY: `hwnd` is a live top-level window owned by this process.
+        unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) }.unwrap();
+        assert!(!capture_protection_active(hwnd).unwrap());
+        set_capture_protection(hwnd).unwrap();
+        assert!(capture_protection_active(hwnd).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_display_topology_is_queryable() {
+        let topology = display_topology().unwrap();
+        assert!(topology.monitor_count >= 1);
+        let summary = topology.summary();
+        assert!(summary.contains("active display(s)"));
+        assert!(summary.contains(topology.mode.label()));
+    }
+
+    #[test]
+    fn observed_messages_are_drained_by_priority() {
+        let events = SessionEvents::new();
+        for handoff in [&events, &events.clone()] {
+            events.record(REQUEST_RESUME);
+            events.record(REQUEST_DISPLAY_OFF);
+            assert_eq!(handoff.take_lock_trigger(), Some(LockTrigger::DisplayOff));
+            assert_eq!(events.take_lock_trigger(), None);
+        }
+
+        events.record(REQUEST_SESSION_LOCK);
+        events.record(REQUEST_DISPLAY_OFF);
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::SessionLock));
+
+        events.record(REQUEST_RESUME);
+        events.record(REQUEST_SESSION_DISCONNECT);
+        assert_eq!(
+            events.take_lock_trigger(),
+            Some(LockTrigger::SessionDisconnect)
+        );
+
+        events.record(REQUEST_RESUME);
+        events.record(REQUEST_SUSPEND);
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::Suspend));
+        assert_eq!(events.take_lock_trigger(), None);
+
+        events.record(REQUEST_RESUME);
+        let suspend = message(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+        // SAFETY: `suspend` is a live MSG for the duration of the call.
+        unsafe { observe_window_message(std::ptr::from_ref(&suspend).cast(), &events) };
+        assert_eq!(events.take_lock_trigger(), Some(LockTrigger::Suspend));
+        assert_eq!(events.take_lock_trigger(), None);
     }
 }

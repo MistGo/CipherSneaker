@@ -766,6 +766,79 @@ fn stopped_session_can_retry_failed_flush_before_releasing_lock() {
 }
 
 #[test]
+fn lock_and_release_flushes_pending_file_and_wipes_mount_state() {
+    let dir = TestDir::new("lock-release");
+    let vault = open_vault(&dir);
+    let id = vault.create("pending.txt", false).unwrap();
+    vault
+        .write(id, Some(0), b"must survive lock", false)
+        .unwrap();
+    let fs_ref = Arc::downgrade(&vault);
+    let key_ref = {
+        let key = Arc::clone(&vault.master_key);
+        Arc::downgrade(&key)
+    };
+    let lock = Arc::new(VaultLock::acquire(&dir.path).unwrap());
+    let session = MountedVault::from_test_parts(vault, lock);
+
+    session.lock_and_release().unwrap();
+
+    assert!(fs_ref.upgrade().is_none());
+    assert!(key_ref.upgrade().is_none());
+    assert!(VaultLock::acquire(&dir.path).is_ok());
+    let reopened = open_vault(&dir);
+    let id = reopened.lookup("pending.txt").unwrap();
+    assert_eq!(
+        reopened.read(id, 0, 100).unwrap().as_slice(),
+        b"must survive lock"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn lock_and_release_wipes_mount_and_reports_unsaved_files_after_flush_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TestDir::new("lock-release-failure");
+    let vault = open_vault(&dir);
+    let id = vault.create("data.txt", false).unwrap();
+    vault.write(id, Some(0), b"old", false).unwrap();
+    vault.flush_all().unwrap();
+    let path = vault.lock_state().unwrap().nodes[&id]
+        .disk_path
+        .clone()
+        .unwrap();
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    vault.write(id, Some(0), b"new", false).unwrap();
+    assert_eq!(vault.dirty_count(), 1);
+    let fs_ref = Arc::downgrade(&vault);
+    let key_ref = {
+        let key = Arc::clone(&vault.master_key);
+        Arc::downgrade(&key)
+    };
+    let lock = Arc::new(VaultLock::acquire(&dir.path).unwrap());
+    let session = MountedVault::from_test_parts(vault, lock);
+
+    let failure = session
+        .lock_and_release()
+        .expect_err("flush must fail while another handle blocks replacement");
+
+    assert_eq!(failure.unsaved_files, 1);
+    assert!(!failure.error.to_string().is_empty());
+    assert!(fs_ref.upgrade().is_none());
+    assert!(key_ref.upgrade().is_none());
+    assert!(VaultLock::acquire(&dir.path).is_ok());
+    drop(guard);
+    let reopened = open_vault(&dir);
+    let id = reopened.lookup("data.txt").unwrap();
+    assert_eq!(reopened.read(id, 0, 100).unwrap().as_slice(), b"old");
+}
+
+#[test]
 fn interrupted_moves_recover_before_mount_at_every_publication_boundary() {
     // Two files and their directory. Simulate process loss after each write
     // and after each removal, including another restart after recovery.
@@ -1073,7 +1146,7 @@ fn read_only_drive_rejects_all_data_mutations() {
     assert!(ro.delete(id).is_err());
     assert!(ro.rename(id, "b.txt", true).is_err());
     assert_eq!(ro.flush_all().unwrap(), 0);
-    assert_eq!(&**ro.read(id, 0, 8).unwrap(), b"original");
+    assert_eq!(&*ro.read(id, 0, 8).unwrap(), b"original");
 }
 
 #[cfg(windows)]

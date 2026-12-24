@@ -10,13 +10,13 @@ pub(super) enum Output {
     Preview(super::import::Preview),
     Message(String),
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
-    Image(VaultMetadata, egui::ColorImage),
+    Image(VaultMetadata, ProtectedImage),
     Pdf(
         VaultMetadata,
         Arc<hayro::hayro_syntax::Pdf>,
-        Option<egui::ColorImage>,
+        Option<ProtectedImage>,
     ),
-    Page(usize, Option<egui::ColorImage>),
+    Page(usize, Option<ProtectedImage>),
 }
 
 pub(crate) struct Job {
@@ -27,7 +27,7 @@ pub(crate) struct Job {
 
 impl Job {
     // Join before releasing the vault lock. Do not expose paths on the lock screen.
-    pub(super) fn stop(&mut self) -> bool {
+    pub(crate) fn stop(&mut self) -> bool {
         self.progress.cancel();
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
@@ -82,6 +82,18 @@ impl CipherSneakerApp {
             return;
         }
         let progress = Arc::new(Progress::new(total));
+        let mut instance = [0u8; 8];
+        if let Err(error) = crypto::fill_random(&mut instance) {
+            self.status_message = Some(format!("Could not start background work: {error}"));
+            return;
+        }
+        let cleanup_directory =
+            crate::storage::pending_cleanup_directory().unwrap_or_else(|| self.vault_dir.clone());
+        progress.set_cleanup_journal(cleanup_directory.join(format!(
+            ".ciphersneaker-cleanup-{}-{:016x}.dat",
+            std::process::id(),
+            u64::from_le_bytes(instance)
+        )));
         let worker_progress = progress.clone();
         match std::thread::Builder::new()
             .name("vault-operation".into())
@@ -109,14 +121,25 @@ impl CipherSneakerApp {
             return;
         }
         let mut job = self.job.take().expect("finished job");
-        let result = job
-            .worker
-            .take()
-            .expect("finished worker")
-            .join()
-            .unwrap_or_else(|_| Err("Background operation failed.".into()));
-        let upload =
-            |image| ctx.load_texture("secure-document", image, egui::TextureOptions::LINEAR);
+        let joined = job.worker.take().expect("finished worker").join();
+        let result = match joined {
+            Ok(result) => result,
+            Err(_) => {
+                job.progress.cleanup_failed.store(true, Ordering::Release);
+                self.startup_cleanup_warning = Some(
+                    "A background operation stopped unexpectedly. Temporary plaintext may remain; check the export destination before continuing."
+                        .into(),
+                );
+                Err("Background operation failed.".into())
+            }
+        };
+        let upload = |image: ProtectedImage| {
+            ctx.load_texture(
+                "secure-document",
+                image.to_color_image(),
+                egui::TextureOptions::LINEAR,
+            )
+        };
         let viewer = |meta: VaultMetadata, content| SecureViewer {
             title: meta.original_name.clone(),
             content,
@@ -221,19 +244,14 @@ pub(super) fn preview(
     kind: &str,
     progress: &Progress,
 ) -> Result<Output, String> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes
-        .try_reserve_exact(
-            usize::try_from(entry.metadata.original_size).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-    stream(&key, &entry, &mut *bytes, progress)?;
+    let mut bytes = crate::protected::ProtectedBuffer::zeroed(0);
+    stream(&key, &entry, &mut bytes, progress)?;
     drop(key);
     let output = if kind == "image" {
         Output::Image(entry.metadata, decode_image(&bytes)?)
     } else {
         let pdf = Arc::new(
-            hayro::hayro_syntax::Pdf::new(Arc::new(ZeroizingPdfBytes(bytes)))
+            hayro::hayro_syntax::Pdf::new(Arc::new(PinnedPdfBytes(bytes)))
                 .map_err(|e| format!("Invalid PDF: {e:?}"))?,
         );
         if pdf.pages().is_empty() {
@@ -325,10 +343,14 @@ mod tests {
                 )
             });
             match worker.join().unwrap().unwrap() {
-                Output::Image(_, image) => assert_eq!(image.resolution(), [4, 3]),
+                Output::Image(_, image) => {
+                    assert_eq!(image.resolution(), [4, 3]);
+                    assert!(image.pixels.is_memory_locked());
+                }
                 Output::Pdf(_, pdf, Some(image)) => {
                     assert_eq!(pdf.pages().len(), 1);
                     assert_eq!(image.resolution(), [80, 80]);
+                    assert!(image.pixels.is_memory_locked());
                 }
                 _ => panic!("expected decoded document"),
             }

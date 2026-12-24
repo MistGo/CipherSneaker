@@ -2,10 +2,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
-
 use crate::crypto::{self, MasterKey, AEAD_TAG_LEN};
+use crate::protected::ProtectedBuffer;
+use sha2::{Digest, Sha256};
 
 use super::block::encode_block;
 use super::footer::write_footer;
@@ -38,7 +37,7 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
     let mut stored_block_bytes = 0u64;
     let mut raw_block_bytes = 0u64;
 
-    let mut buffer = Zeroizing::new(vec![0u8; BLOCK_PLAIN_SIZE]);
+    let mut buffer = ProtectedBuffer::zeroed(BLOCK_PLAIN_SIZE);
     loop {
         let filled = read_up_to(reader, &mut buffer[..]).map_err(VaultError::Io)?;
         if filled == 0 {

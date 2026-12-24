@@ -9,8 +9,8 @@ pub struct TextEditorState {
     pub metadata: Option<VaultMetadata>,
     /// Virtual path input (editable for new files).
     pub path_input: String,
-    /// Editor text buffer, wiped on drop.
-    pub text: Zeroizing<String>,
+    /// Page-locked UTF-8 editor buffer, wiped on drop.
+    pub text: ProtectedText,
     /// Whether the buffer changed since open/save.
     pub dirty: bool,
     /// Last editor error.
@@ -25,7 +25,7 @@ impl TextEditorState {
             disk_path: None,
             metadata: None,
             path_input: "note.txt".to_owned(),
-            text: Zeroizing::new(String::new()),
+            text: ProtectedText::new(),
             dirty: false,
             error: None,
             message: None,
@@ -77,8 +77,9 @@ impl CipherSneakerApp {
             );
             return;
         }
-        let text = match std::str::from_utf8(decrypted.plaintext()) {
-            Ok(text) => text.to_owned(),
+        let (_, plaintext) = decrypted.into_parts();
+        let text = match ProtectedText::from_buffer(plaintext) {
+            Ok(text) => text,
             Err(_) => {
                 self.status_message =
                     Some("File is not valid UTF-8 text; export it to edit externally.".to_owned());
@@ -90,7 +91,7 @@ impl CipherSneakerApp {
             disk_path: Some(entry.disk_path),
             metadata: Some(entry.metadata.clone()),
             path_input: entry.metadata.relative_path_str().to_owned(),
-            text: Zeroizing::new(text),
+            text,
             dirty: false,
             error: None,
             message: None,

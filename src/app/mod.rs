@@ -15,12 +15,13 @@ use crate::auth::{current_unix_time, AuthError, Keyfile, TotpEnrollment, VaultCo
 use crate::crypto::{self, KdfParams, MasterKey};
 use crate::integrity::{self, IntegrityStatus};
 use crate::mount::MountedVault;
+use crate::protected::ProtectedBuffer;
 use crate::vault_format::{
     decrypt_file, encrypt_bytes_with_options, encrypt_directory_marker,
     metadata_for_path_with_relative, read_metadata_from_file, unix_timestamp_now, CipherSuite,
     EncryptOptions, EncryptReport, RangeCache, VaultMetadata,
 };
-use crate::win_security::{self, SecurityEvent, SecurityState, ThreatMonitor};
+use crate::win_security::{self, SecurityEvent, SecurityState, SessionEvents, ThreatMonitor};
 
 mod backup;
 pub(crate) mod daily;
@@ -29,19 +30,24 @@ mod editor;
 mod export;
 mod import;
 mod jobs;
+mod preferences;
+mod protected_text;
 mod recovery;
 mod session;
 
 use crate::storage::verified::{self, Receipt, SourceSnapshot};
 pub use editor::TextEditorState;
+pub use protected_text::ProtectedText;
 use session::load_config_with_attempts;
 pub use session::{
-    has_outer_whitespace, is_disallowed_password_char, sanitize_password_field,
-    validate_new_password_input,
+    has_outer_whitespace, is_disallowed_password_char, recovery_confirmation_ready,
+    sanitize_password_field, validate_new_password_input,
 };
 
 /// Idle time after which an unlocked vault locks itself.
 pub const AUTO_LOCK_IDLE: Duration = Duration::from_secs(5 * 60);
+/// Minimum delay before a recovery code can be confirmed from its saved copy.
+pub const RECOVERY_COPY_CONFIRMATION_WAIT: Duration = Duration::from_secs(30);
 
 /// Text viewer page window. Files of any size are paged through this window
 /// using authenticated block range reads instead of being loaded at once.
@@ -86,14 +92,24 @@ pub enum ViewerContent {
         disk_path: PathBuf,
         /// Plaintext byte offset of the current page.
         offset: u64,
-        /// Zeroizing UTF-8 text of the current page.
-        page: Zeroizing<String>,
+        /// Current page with right-aligned IDE-style line numbers, pinned
+        /// against paging when Windows accepts `VirtualLock`.
+        display: ViewerText,
         /// Number of plaintext bytes in the current page.
         page_bytes: u64,
         /// Total plaintext size of the file.
         total_size: u64,
-        /// Offsets of previously visited pages for backward navigation.
-        history: Vec<u64>,
+        /// First logical line number shown on this page.
+        first_line: u64,
+        /// Number of newline bytes in the raw page, used for line numbering.
+        page_newlines: u64,
+        /// Number of display lines on this page.
+        line_count: usize,
+        /// Current vertical scroll position and maximum for keyboard scrolling.
+        scroll_y: f32,
+        scroll_max_y: f32,
+        /// Previously visited (byte offset, first line) pairs.
+        history: Vec<(u64, u64)>,
     },
     /// Lazily rendered PDF document; only the current page texture is kept.
     Pdf {
@@ -110,12 +126,81 @@ pub enum ViewerContent {
     },
 }
 
-/// Backing bytes for hayro that are wiped when the last reference drops.
-struct ZeroizingPdfBytes(Zeroizing<Vec<u8>>);
+/// Plaintext prepared for display. Tries to keep the page in a locked buffer
+/// and falls back to a zeroizing heap string if `VirtualLock` is refused.
+pub struct ViewerText {
+    text: ProtectedText,
+}
 
-impl AsRef<[u8]> for ZeroizingPdfBytes {
+impl ViewerText {
+    fn new(text: Zeroizing<String>) -> Self {
+        Self {
+            text: ProtectedText::from_text(&text),
+        }
+    }
+
+    /// Text to render in the viewer.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// Whether the displayed text is pinned against paging.
+    #[must_use]
+    pub fn is_memory_locked(&self) -> bool {
+        self.text.is_memory_locked()
+    }
+
+    /// Returns whether the displayed text is temporarily DPAPI-encrypted.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.text.is_sealed()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seal(&mut self) -> Result<(), win_security::SecurityError> {
+        self.text.seal()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn unseal(&mut self) -> Result<(), win_security::SecurityError> {
+        self.text.unseal()
+    }
+}
+
+/// Backing bytes for hayro that are wiped when the last reference drops.
+struct PinnedPdfBytes(ProtectedBuffer);
+
+impl AsRef<[u8]> for PinnedPdfBytes {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
+        &self.0
+    }
+}
+
+/// Decoded RGBA pixels kept in pinned memory until they are uploaded.
+pub(super) struct ProtectedImage {
+    size: [usize; 2],
+    pixels: ProtectedBuffer,
+    premultiplied: bool,
+}
+
+impl ProtectedImage {
+    /// Logical image dimensions in pixels.
+    pub(super) fn resolution(&self) -> [usize; 2] {
+        self.size
+    }
+
+    /// Creates the egui upload staging image.
+    ///
+    /// egui and the graphics backend own this short-lived copy. The application
+    /// keeps the authoritative decoded pixels only in `ProtectedBuffer`; the
+    /// GPU texture and driver caches are outside application memory control.
+    fn to_color_image(&self) -> egui::ColorImage {
+        if self.premultiplied {
+            egui::ColorImage::from_rgba_premultiplied(self.size, &self.pixels)
+        } else {
+            egui::ColorImage::from_rgba_unmultiplied(self.size, &self.pixels)
+        }
     }
 }
 
@@ -147,9 +232,9 @@ pub struct SetupUiState {
     /// Current wizard step.
     pub step: SetupStep,
     /// Master password.
-    pub password: String,
+    pub password: ProtectedText,
     /// Repeated master password.
-    pub confirm_password: String,
+    pub confirm_password: ProtectedText,
     /// Reveal the master password fields.
     pub show_password: bool,
     /// Reveal the repeated password field.
@@ -165,11 +250,15 @@ pub struct SetupUiState {
     /// Setup waiting for TOTP confirmation.
     pub pending_setup: Option<VaultSetup>,
     /// Code entered to confirm the first TOTP code.
-    pub totp_code: String,
+    pub totp_code: ProtectedText,
     /// Recovery code is temporarily revealed until this instant.
     pub recovery_reveal_until: Option<Instant>,
     /// User confirmed that the recovery code was saved.
     pub recovery_saved: bool,
+    /// Recovery code typed back from the saved copy.
+    pub recovery_input: ProtectedText,
+    /// When the user first revealed, copied or successfully saved the code.
+    pub recovery_started_at: Option<Instant>,
     /// Recovery code action notice (copied / saved / hidden).
     pub recovery_notice: Option<String>,
     /// Last setup error.
@@ -182,8 +271,8 @@ impl Default for SetupUiState {
     fn default() -> Self {
         Self {
             step: SetupStep::Password,
-            password: String::new(),
-            confirm_password: String::new(),
+            password: ProtectedText::new(),
+            confirm_password: ProtectedText::new(),
             show_password: false,
             show_confirm_password: false,
             use_keyfile: false,
@@ -191,9 +280,11 @@ impl Default for SetupUiState {
             keyfile: None,
             keyfile_path: None,
             pending_setup: None,
-            totp_code: String::new(),
+            totp_code: ProtectedText::new(),
             recovery_reveal_until: None,
             recovery_saved: false,
+            recovery_input: ProtectedText::new(),
+            recovery_started_at: None,
             recovery_notice: None,
             error: None,
             message: None,
@@ -207,6 +298,7 @@ impl SetupUiState {
         self.password.zeroize();
         self.confirm_password.zeroize();
         self.totp_code.zeroize();
+        self.recovery_input.zeroize();
         *self = Self::default();
     }
 }
@@ -214,13 +306,13 @@ impl SetupUiState {
 /// Lock screen UI state.
 pub struct LockUiState {
     /// Master password input.
-    pub password: String,
+    pub password: ProtectedText,
     /// Reveal the password field.
     pub show_password: bool,
     /// Hint about leading/trailing whitespace after a failed unlock.
     pub password_hint: Option<String>,
     /// TOTP input.
-    pub totp_code: String,
+    pub totp_code: ProtectedText,
     /// Selected key file.
     pub keyfile: Option<Keyfile>,
     /// Display name of the selected key file.
@@ -228,21 +320,25 @@ pub struct LockUiState {
     /// Recovery mode toggle.
     pub recovery_open: bool,
     /// Recovery code input.
-    pub recovery_code: String,
+    pub recovery_code: ProtectedText,
     /// New password for recovery reset.
-    pub new_password: String,
+    pub new_password: ProtectedText,
     /// Repeated new password for recovery reset.
-    pub confirm_new_password: String,
+    pub confirm_new_password: ProtectedText,
     /// Pending reset setup waiting for TOTP confirmation.
     pub pending_reset: Option<VaultSetup>,
     /// Whether TOTP should be enabled after the recovery reset.
     pub reset_totp_enabled: bool,
     /// New TOTP code for reset confirmation.
-    pub reset_totp_code: String,
+    pub reset_totp_code: ProtectedText,
     /// New recovery code is temporarily revealed until this instant.
     pub reset_recovery_reveal_until: Option<Instant>,
     /// User confirmed that the new recovery code was saved.
     pub reset_recovery_saved: bool,
+    /// New recovery code typed back from the saved copy.
+    pub reset_recovery_input: ProtectedText,
+    /// When the user first acted on the generated replacement code.
+    pub reset_recovery_started_at: Option<Instant>,
     /// Recovery action notice on the reset screen.
     pub reset_recovery_notice: Option<String>,
     /// Last error on the lock screen.
@@ -254,21 +350,23 @@ pub struct LockUiState {
 impl Default for LockUiState {
     fn default() -> Self {
         Self {
-            password: String::new(),
+            password: ProtectedText::new(),
             show_password: false,
             password_hint: None,
-            totp_code: String::new(),
+            totp_code: ProtectedText::new(),
             keyfile: None,
             keyfile_name: None,
             recovery_open: false,
-            recovery_code: String::new(),
-            new_password: String::new(),
-            confirm_new_password: String::new(),
+            recovery_code: ProtectedText::new(),
+            new_password: ProtectedText::new(),
+            confirm_new_password: ProtectedText::new(),
             pending_reset: None,
             reset_totp_enabled: true,
-            reset_totp_code: String::new(),
+            reset_totp_code: ProtectedText::new(),
             reset_recovery_reveal_until: None,
             reset_recovery_saved: false,
+            reset_recovery_input: ProtectedText::new(),
+            reset_recovery_started_at: None,
             reset_recovery_notice: None,
             error: None,
             notice: None,
@@ -284,6 +382,7 @@ impl LockUiState {
         self.new_password.zeroize();
         self.confirm_new_password.zeroize();
         self.reset_totp_code.zeroize();
+        self.reset_recovery_input.zeroize();
         self.show_password = false;
         self.password_hint = None;
         self.keyfile = None;
@@ -301,11 +400,11 @@ impl LockUiState {
 #[derive(Default)]
 pub struct TotpSettingsUiState {
     /// Code entered to confirm disabling TOTP.
-    pub code: String,
+    pub code: ProtectedText,
     /// Pending enrollment when enabling TOTP.
     pub enrollment: Option<TotpEnrollment>,
     /// Code entered to confirm a new TOTP enrollment.
-    pub confirm_code: String,
+    pub confirm_code: ProtectedText,
     /// Last TOTP settings error.
     pub error: Option<String>,
 }
@@ -342,6 +441,8 @@ pub struct CipherSneakerApp {
     /// Originals from the last successful import, waiting for the user to
     /// confirm whether they should be securely deleted.
     pub(crate) pending_source_delete: Option<Vec<(PathBuf, SourceSnapshot)>>,
+    /// Explorer index whose export awaits the plaintext warning confirmation.
+    pub(crate) pending_export: Option<usize>,
     /// Active Secure Viewer.
     pub viewer: Option<SecureViewer>,
     /// Active internal text editor.
@@ -353,6 +454,29 @@ pub struct CipherSneakerApp {
     session_lock: Option<Arc<crate::mount::VaultLock>>,
     /// Background threat monitor.
     pub monitor: Option<ThreatMonitor>,
+    /// Power, session and display lock requests consumed on the next UI tick.
+    session_events: SessionEvents,
+    /// Dedicated hidden window with registered notifications, kept alive for
+    /// the application lifetime.
+    _session_notifications: Option<win_security::SessionNotificationRegistration>,
+    /// Non-fatal failure while enabling power/session notifications.
+    pub(crate) session_notification_warning: Option<String>,
+    /// Persistent warning about memory images that Windows controls.
+    pub power_memory_warning: Option<String>,
+    /// Failure while checking whether hibernation can write memory images.
+    pub power_memory_status_warning: Option<String>,
+    /// Non-secret user preferences such as the auto-close delay.
+    pub preferences: preferences::Preferences,
+    /// Warning shown when the preferences file could not be loaded or saved.
+    pub preferences_warning: Option<String>,
+    /// Warning about plaintext export staging that could not be removed.
+    pub startup_cleanup_warning: Option<String>,
+    /// A clean auto-close has been prepared and the window should now exit.
+    pub(crate) exit_requested: bool,
+    /// Auto-close only applies after this process has unlocked a vault.
+    auto_close_armed: bool,
+    /// Avoid looping after a failed auto-close until the user becomes active.
+    auto_close_blocked: bool,
     /// Latest monitor state snapshot.
     pub security: SecurityState,
     /// Monitor startup error, if any.
@@ -365,7 +489,9 @@ pub struct CipherSneakerApp {
     pub import_ttl_days: String,
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
-    pub(crate) flush_pending: bool,
+    /// Warning about pending mounted files discarded during locking. Kept on
+    /// the lock screen across repeated lock requests until the next unlock.
+    pub(crate) mount_lock_warning: Option<String>,
     pub(crate) recovery: recovery::Panel,
     pub(crate) daily: daily::Daily,
     pub(crate) backups: backup::BackupUi,
@@ -378,6 +504,14 @@ pub struct CipherSneakerApp {
     pub capture_protection_ok: bool,
     /// Capture protection error text, if any.
     pub capture_warning: Option<String>,
+    /// Failure while registering the global privacy-curtain hotkey.
+    pub privacy_hotkey_warning: Option<String>,
+    /// Last observed active display arrangement.
+    pub display_topology: Option<win_security::DisplayTopology>,
+    /// Error from the periodic display-configuration check.
+    pub display_watch_warning: Option<String>,
+    /// Last time the display configuration was sampled.
+    last_display_check: Instant,
     /// Result of the executable self-integrity check at startup.
     pub integrity: IntegrityStatus,
     /// When a copied recovery code must be cleared from the clipboard.
@@ -392,8 +526,16 @@ pub struct CipherSneakerApp {
 
 impl CipherSneakerApp {
     /// Creates the application and loads the vault settings from `vault_dir`.
+    ///
+    /// Power and session notifications are registered for a hidden notification
+    /// window on the UI thread; any registration failure is exposed in the
+    /// security bar.
     #[must_use]
-    pub fn new(cc: &CreationContext<'_>, vault_dir: PathBuf) -> Self {
+    pub fn new(
+        cc: &CreationContext<'_>,
+        vault_dir: PathBuf,
+        session_events: SessionEvents,
+    ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let hwnd = match cc.window_handle() {
@@ -422,6 +564,61 @@ impl CipherSneakerApp {
             ),
         };
 
+        let (session_notifications, session_notification_warning) =
+            match win_security::SessionNotificationRegistration::new(&session_events, {
+                let context = cc.egui_ctx.clone();
+                move || context.request_repaint()
+            }) {
+                Ok(registration) => (Some(registration), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "Power and session notifications could not be enabled: {error}"
+                    )),
+                ),
+            };
+        let privacy_hotkey_warning = session_notifications
+            .as_ref()
+            .filter(|registration| !registration.privacy_hotkey_registered())
+            .map(|_| {
+                format!(
+                    "Privacy curtain hotkey {} is unavailable; another program may already own it. Power and session lock notifications are unaffected.",
+                    win_security::PRIVACY_CURTAIN_HOTKEY
+                )
+            });
+
+        let (preferences, preferences_warning) = preferences::load(&vault_dir);
+        let mut cleanup_warnings = Vec::new();
+        let pending_cleanup = crate::storage::pending_cleanup_directory();
+        if let Some(directory) = &pending_cleanup {
+            cleanup_warnings.extend(export::cleanup_stale_export_staging(directory));
+        }
+        if pending_cleanup.as_deref() != Some(vault_dir.as_path()) {
+            // Legacy journals from earlier builds were written in the vault
+            // folder; still clean them on launch with that vault.
+            cleanup_warnings.extend(export::cleanup_stale_export_staging(&vault_dir));
+        }
+        let startup_cleanup_warning = (!cleanup_warnings.is_empty()).then(|| {
+            format!(
+                "Leftover export staging cleanup: {}",
+                cleanup_warnings.join("; ")
+            )
+        });
+
+        let (power_memory_warning, power_memory_status_warning) =
+            match win_security::hibernation_file_present() {
+                Ok(present) => (
+                    win_security::hibernation_memory_warning(present).map(str::to_owned),
+                    None,
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "Power protection status unavailable: {error}. CipherSneaker cannot tell whether Windows may write unlocked memory to hiberfil.sys."
+                    )),
+                ),
+            };
+
         let repaint_context = cc.egui_ctx.clone();
         let (monitor, monitor_error) =
             match ThreatMonitor::start_with_wake(move || repaint_context.request_repaint()) {
@@ -443,19 +640,31 @@ impl CipherSneakerApp {
             selected_entry: None,
             pending_delete: None,
             pending_source_delete: None,
+            pending_export: None,
             viewer: None,
             editor: None,
             master_key: None,
             mount: None,
             session_lock: None,
             monitor,
+            session_events,
+            _session_notifications: session_notifications,
+            session_notification_warning,
+            power_memory_warning,
+            power_memory_status_warning,
+            preferences,
+            preferences_warning,
+            startup_cleanup_warning,
+            exit_requested: false,
+            auto_close_armed: false,
+            auto_close_blocked: false,
             security: SecurityState::default(),
             monitor_error,
             status_message: None,
             compress_imports: true,
             import_ttl_days: String::new(),
             lock_reason: None,
-            flush_pending: false,
+            mount_lock_warning: None,
             recovery: Default::default(),
             daily: Default::default(),
             backups: Default::default(),
@@ -466,6 +675,10 @@ impl CipherSneakerApp {
             read_errors: 0,
             capture_protection_ok,
             capture_warning,
+            privacy_hotkey_warning,
+            display_topology: None,
+            display_watch_warning: None,
+            last_display_check: Instant::now(),
             integrity: integrity::verify_own_executable(),
             copied_sequence: 0,
             copy_error: false,
@@ -545,7 +758,7 @@ impl CipherSneakerApp {
                 // when it looks like UTF-8 text (for example JSON with a
                 // non-standard extension).
                 let prefix = if metadata.original_size == 0 {
-                    Zeroizing::new(Vec::new())
+                    ProtectedBuffer::zeroed(0)
                 } else {
                     let length = metadata.original_size.min(TEXT_SNIFF_BYTES + 4);
                     match self.range_cache.read(key, &entry.disk_path, 0, length) {
@@ -598,8 +811,13 @@ impl CipherSneakerApp {
         let ViewerContent::Text {
             disk_path,
             offset,
-            page,
             page_bytes,
+            display,
+            first_line,
+            page_newlines,
+            line_count,
+            scroll_y,
+            scroll_max_y,
             total_size,
             history,
         } = &mut viewer.content
@@ -612,10 +830,18 @@ impl CipherSneakerApp {
         }
         match read_text_page(&mut self.range_cache, key, disk_path, *total_size, next) {
             Ok((new_page, new_len)) => {
-                history.push(*offset);
+                let next_first_line = first_line.saturating_add(*page_newlines);
+                let (next_display, next_newlines, next_lines) =
+                    number_text_page(&new_page, next_first_line);
+                history.push((*offset, *first_line));
                 *offset = next;
                 *page_bytes = new_len;
-                *page = new_page;
+                *display = ViewerText::new(next_display);
+                *first_line = next_first_line;
+                *page_newlines = next_newlines;
+                *line_count = next_lines;
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
             }
             Err(error) => {
                 self.status_message = Some(format!("Could not load text page: {error}"));
@@ -634,15 +860,20 @@ impl CipherSneakerApp {
         let ViewerContent::Text {
             disk_path,
             offset,
-            page,
             page_bytes,
+            display,
+            first_line,
+            page_newlines,
+            line_count,
+            scroll_y,
+            scroll_max_y,
             total_size,
             history,
         } = &mut viewer.content
         else {
             return;
         };
-        let Some(&previous) = history.last() else {
+        let Some(&(previous, previous_first_line)) = history.last() else {
             return;
         };
         match read_text_page(&mut self.range_cache, key, disk_path, *total_size, previous) {
@@ -650,7 +881,14 @@ impl CipherSneakerApp {
                 history.pop();
                 *offset = previous;
                 *page_bytes = new_len;
-                *page = new_page;
+                let (previous_display, previous_newlines, previous_lines) =
+                    number_text_page(&new_page, previous_first_line);
+                *display = ViewerText::new(previous_display);
+                *first_line = previous_first_line;
+                *page_newlines = previous_newlines;
+                *line_count = previous_lines;
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
             }
             Err(error) => {
                 self.status_message = Some(format!("Could not load text page: {error}"));
@@ -735,7 +973,9 @@ impl CipherSneakerApp {
 impl Drop for CipherSneakerApp {
     fn drop(&mut self) {
         self.save_daily();
-        self.clear_private();
+        if !self.clear_private_on_exit(20) {
+            eprintln!("A private clipboard copy could not be cleared before exit");
+        }
         self.job.take();
         if let Some(mounted) = self.mount.take() {
             if let Err(error) = mounted.normal_unmount() {
@@ -826,13 +1066,17 @@ pub fn viewer_kind(metadata: &VaultMetadata) -> Option<&'static str> {
     }
 }
 
-fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+fn decode_image(bytes: &[u8]) -> Result<ProtectedImage, String> {
     let rgba = image::load_from_memory(bytes)
         .map_err(|error| error.to_string())?
         .into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let pixels = Zeroizing::new(rgba.into_raw());
-    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+    Ok(ProtectedImage {
+        size,
+        pixels: ProtectedBuffer::from_slice(&pixels),
+        premultiplied: false,
+    })
 }
 
 /// Reads one zeroizing text page with an authenticated block range read.
@@ -875,20 +1119,59 @@ fn open_text_viewer(
     offset: u64,
 ) -> Result<ViewerContent, String> {
     let (page, page_bytes) = read_text_page(cache, key, disk_path, total_size, offset)?;
+    let first_line = 1;
+    let (display, page_newlines, line_count) = number_text_page(&page, first_line);
     Ok(ViewerContent::Text {
         disk_path: disk_path.to_path_buf(),
         offset,
-        page,
+        display: ViewerText::new(display),
         page_bytes,
+        first_line,
+        page_newlines,
+        line_count,
+        scroll_y: 0.0,
+        scroll_max_y: 0.0,
         total_size,
         history: Vec::new(),
     })
 }
 
+/// Adds IDE-style line numbers to a page. Line numbers continue from
+/// `first_line`; a page boundary in the middle of a line keeps the same number
+/// on both fragments.
+fn number_text_page(page: &str, first_line: u64) -> (Zeroizing<String>, u64, usize) {
+    if page.is_empty() {
+        return (Zeroizing::new(String::new()), 0, 0);
+    }
+    let newlines = page.bytes().filter(|byte| *byte == b'\n').count() as u64;
+    let lines: Vec<&str> = page.lines().collect();
+    let line_count = lines.len();
+    let last_line = first_line.saturating_add(line_count.saturating_sub(1) as u64);
+    let width = last_line.to_string().len().max(2);
+    let capacity = page
+        .len()
+        .saturating_add(line_count.saturating_mul(width + 2));
+    let mut display = Zeroizing::new(String::with_capacity(capacity));
+    use std::fmt::Write as _;
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            display.push('\n');
+        }
+        // Writing to a String is infallible.
+        let _ = write!(
+            &mut *display,
+            "{:>width$}  {line}",
+            first_line.saturating_add(index as u64),
+            width = width
+        );
+    }
+    (display, newlines, line_count)
+}
+
 fn render_pdf_page(
     pdf: &hayro::hayro_syntax::Pdf,
     page_index: usize,
-) -> Result<Option<egui::ColorImage>, String> {
+) -> Result<Option<ProtectedImage>, String> {
     use hayro::hayro_interpret::InterpreterSettings;
     use hayro::{render_pdf, RenderSettings};
 
@@ -900,7 +1183,7 @@ fn render_pdf_page(
         Some(page_index..=page_index),
     )
     .ok_or_else(|| "renderer returned no page".to_owned())?;
-    let Some(pixmap) = rendered.into_iter().next() else {
+    let Some(mut pixmap) = rendered.into_iter().next() else {
         return Ok(None);
     };
     let width = usize::from(pixmap.width());
@@ -908,9 +1191,13 @@ fn render_pdf_page(
     if width == 0 || height == 0 {
         return Ok(None);
     }
-    let color_image =
-        egui::ColorImage::from_rgba_premultiplied([width, height], pixmap.data_as_u8_slice());
-    Ok(Some(color_image))
+    let pixels = ProtectedBuffer::from_slice(pixmap.data_as_u8_slice());
+    pixmap.data_as_u8_slice_mut().zeroize();
+    Ok(Some(ProtectedImage {
+        size: [width, height],
+        pixels,
+        premultiplied: true,
+    }))
 }
 
 fn unique_vault_path(vault_dir: &Path) -> Result<PathBuf, crypto::CryptoError> {
@@ -1077,5 +1364,38 @@ mod tests {
         assert_eq!(offset, metadata.original_size);
         assert_eq!(collected, text);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn numbered_text_page_aligns_and_continues_across_page_boundaries() {
+        let (display, newlines, lines) = number_text_page("alpha\nbeta\n", 1);
+        assert_eq!(&*display, " 1  alpha\n 2  beta");
+        assert_eq!(newlines, 2);
+        assert_eq!(lines, 2);
+
+        let (display, newlines, lines) = number_text_page("beta tail\ngamma", 2);
+        assert_eq!(&*display, " 2  beta tail\n 3  gamma");
+        assert_eq!(newlines, 1);
+        assert_eq!(lines, 2);
+
+        let (display, _, lines) = number_text_page("line 98\nline 99\nline 100", 98);
+        assert_eq!(&*display, " 98  line 98\n 99  line 99\n100  line 100");
+        assert_eq!(lines, 3);
+
+        let (display, newlines, lines) = number_text_page("", 1);
+        assert!(display.is_empty());
+        assert_eq!(newlines, 0);
+        assert_eq!(lines, 0);
+    }
+
+    #[test]
+    fn viewer_text_roundtrips_and_uses_locked_storage_when_available() {
+        let source = Zeroizing::new(" 1  secret page text\n 2  second line".to_owned());
+        let displayed = ViewerText::new(source);
+        assert_eq!(displayed.as_str(), " 1  secret page text\n 2  second line");
+        assert!(displayed.is_memory_locked());
+
+        let empty = ViewerText::new(Zeroizing::new(String::new()));
+        assert_eq!(empty.as_str(), "");
     }
 }

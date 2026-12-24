@@ -7,8 +7,10 @@
 //! * XChaCha20-Poly1305 for authenticated encryption of headers and small
 //!   secrets.
 //!
-//! The module never stores key material in plain heap allocations: keys live
-//! inside [`zeroize::Zeroizing`] wrappers and are wiped on drop.
+//! Key buffers are wiped on drop. On Windows they are preferably pinned with
+//! `VirtualLock` so the key is not written to the pagefile; if Windows rejects
+//! the lock (for example because of the working-set quota), a zeroizing
+//! fallback is used.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +23,8 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use zeroize::Zeroizing;
+
+use crate::protected::ProtectedBuffer;
 
 /// Length of every symmetric key produced by this module, in bytes.
 pub const KEY_LEN: usize = 32;
@@ -180,9 +184,16 @@ impl Default for KdfParams {
     }
 }
 
+enum SecretStorage {
+    #[cfg(windows)]
+    Locked(crate::win_security::LockedBuffer),
+    Zeroizing(Zeroizing<[u8; KEY_LEN]>),
+}
+
 /// A 256-bit symmetric key whose memory is wiped on drop and whose `Debug`
-/// output is redacted.
-pub struct SecretKey(Zeroizing<[u8; KEY_LEN]>);
+/// output is redacted. On Windows the key is pinned with `VirtualLock` when
+/// the process working-set quota permits it.
+pub struct SecretKey(SecretStorage);
 
 impl SecretKey {
     /// Generates a fresh key from the operating system CSPRNG.
@@ -193,13 +204,18 @@ impl SecretKey {
     pub fn generate() -> Result<Self, CryptoError> {
         let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
         fill_random(&mut bytes[..])?;
-        Ok(Self(bytes))
+        Ok(Self::from_zeroizing(bytes))
     }
 
     /// Wraps an existing zeroizing key buffer without copying it.
     #[must_use]
     pub fn from_zeroizing(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
-        Self(bytes)
+        #[cfg(windows)]
+        if let Ok(mut locked) = crate::win_security::LockedBuffer::new(KEY_LEN) {
+            locked.as_mut_slice().copy_from_slice(&bytes[..]);
+            return Self(SecretStorage::Locked(locked));
+        }
+        Self(SecretStorage::Zeroizing(bytes))
     }
 
     /// Copies caller-provided bytes into a zeroizing key.
@@ -208,7 +224,7 @@ impl SecretKey {
     /// caller remains responsible for wiping the source array.
     #[must_use]
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self::from_zeroizing(Zeroizing::new(bytes))
     }
 
     /// Exposes the raw key bytes.
@@ -216,7 +232,30 @@ impl SecretKey {
     /// Callers must not copy, format or persist the returned slice.
     #[must_use]
     pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
-        &self.0
+        match &self.0 {
+            #[cfg(windows)]
+            SecretStorage::Locked(buffer) => buffer
+                .as_array()
+                .expect("SecretKey's locked buffer is always KEY_LEN bytes"),
+            SecretStorage::Zeroizing(bytes) => bytes,
+        }
+    }
+
+    /// Returns whether the key bytes are currently pinned against paging.
+    ///
+    /// This is always `false` on non-Windows targets and may be `false` on
+    /// Windows when the system refuses `VirtualLock`; the fallback is still
+    /// zeroized on drop.
+    #[must_use]
+    pub fn is_memory_locked(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(&self.0, SecretStorage::Locked(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 
@@ -264,6 +303,12 @@ impl MasterKey {
     #[must_use]
     pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
         self.0.expose_secret()
+    }
+
+    /// Returns whether the master key is currently pinned against paging.
+    #[must_use]
+    pub fn is_memory_locked(&self) -> bool {
+        self.0.is_memory_locked()
     }
 
     /// Derives a domain-separated subkey from the master key with HKDF-SHA256.
@@ -360,7 +405,7 @@ pub fn derive_password_key(
     argon2
         .hash_password_into(password, salt, &mut output[..])
         .map_err(|_| CryptoError::KdfFailed)?;
-    Ok(SecretKey(output))
+    Ok(SecretKey::from_zeroizing(output))
 }
 
 /// Derives a 256-bit subkey with HKDF-SHA256 (RFC 5869).
@@ -380,7 +425,7 @@ pub fn derive_subkey(
     let mut output = Zeroizing::new([0u8; KEY_LEN]);
     hkdf.expand(info, &mut output[..])
         .map_err(|_| CryptoError::HkdfExpandFailed)?;
-    Ok(SecretKey(output))
+    Ok(SecretKey::from_zeroizing(output))
 }
 
 /// Derives a per-file subkey whose HKDF `info` is bound to the cipher suite.
@@ -395,7 +440,7 @@ fn derive_suite_key(
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     hkdf.expand(&info, &mut key[..])
         .map_err(|_| CryptoError::HkdfExpandFailed)?;
-    Ok(SecretKey(key))
+    Ok(SecretKey::from_zeroizing(key))
 }
 
 /// Derives the independent header, block and footer keys of one `.vault` file
@@ -424,7 +469,7 @@ pub fn derive_file_keys(
 /// Encrypts and authenticates `plaintext` with XChaCha20-Poly1305.
 ///
 /// The returned vector is `ciphertext || 16-byte Poly1305 tag`. Plaintext
-/// staging memory is wrapped in [`Zeroizing`] and wiped before returning.
+/// staging memory uses [`ProtectedBuffer`] and is wiped before returning.
 ///
 /// # Errors
 ///
@@ -440,23 +485,25 @@ pub fn seal(
         .checked_add(AEAD_TAG_LEN)
         .ok_or(CryptoError::AllocationFailed)?;
 
-    let mut buffer = Zeroizing::new(Vec::new());
-    buffer
-        .try_reserve_exact(capacity)
-        .map_err(|_| CryptoError::AllocationFailed)?;
-    buffer.extend_from_slice(plaintext);
+    let mut buffer = ProtectedBuffer::zeroed(plaintext.len());
+    buffer.copy_from_slice(plaintext);
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
     cipher
-        .encrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut *buffer)
+        .encrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut buffer)
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
-    Ok(std::mem::take(&mut *buffer))
+    let mut ciphertext = Vec::new();
+    ciphertext
+        .try_reserve_exact(capacity)
+        .map_err(|_| CryptoError::AllocationFailed)?;
+    ciphertext.extend_from_slice(&buffer);
+    Ok(ciphertext)
 }
 
 /// Decrypts and authenticates an XChaCha20-Poly1305 ciphertext.
 ///
-/// On success the plaintext is returned inside [`Zeroizing`]. On failure the
+/// On success the plaintext is returned inside [`ProtectedBuffer`]. On failure the
 /// staging buffer is wiped while unwinding.
 ///
 /// # Errors
@@ -469,20 +516,17 @@ pub fn open(
     nonce: &[u8; AEAD_NONCE_LEN],
     ciphertext: &[u8],
     associated_data: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+) -> Result<ProtectedBuffer, CryptoError> {
     if ciphertext.len() < AEAD_TAG_LEN {
         return Err(CryptoError::AuthenticationFailed);
     }
 
-    let mut buffer = Zeroizing::new(Vec::new());
-    buffer
-        .try_reserve_exact(ciphertext.len())
-        .map_err(|_| CryptoError::AllocationFailed)?;
-    buffer.extend_from_slice(ciphertext);
+    let mut buffer = ProtectedBuffer::zeroed(ciphertext.len());
+    buffer.copy_from_slice(ciphertext);
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
     cipher
-        .decrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut *buffer)
+        .decrypt_in_place(XNonce::from_slice(nonce), associated_data, &mut buffer)
         .map_err(|_| CryptoError::AuthenticationFailed)?;
 
     Ok(buffer)

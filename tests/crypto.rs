@@ -101,6 +101,20 @@ fn random_keys_are_distinct_and_random_fill_works() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn generated_and_derived_keys_are_pinned_against_paging() {
+    let generated = SecretKey::generate().unwrap();
+    assert!(generated.is_memory_locked());
+    let master = MasterKey::generate().unwrap();
+    assert!(master.is_memory_locked());
+    let file_keys = derive_file_keys(&master, &[0x33; 16], 1).unwrap();
+    assert!(file_keys.header_key().is_memory_locked());
+    assert!(file_keys.body_key().is_memory_locked());
+    assert!(file_keys.footer_key().is_memory_locked());
+    assert_eq!(generated.expose_secret().len(), 32);
+}
+
 #[test]
 fn file_keys_are_deterministic_and_domain_separated() {
     let master = MasterKey::generate().unwrap();

@@ -37,14 +37,16 @@
 //!   is compressed only when it becomes smaller. Blocks hold up to 64 KiB of
 //!   plaintext; every block except the last is exactly 64 KiB.
 //! * Footer nonce: the 16-byte block nonce prefix followed by `u64::MAX`.
-//!   Footer plaintext: `[u64 block_count][u64 body_end][u64 offset]*`. Footer AAD: the
-//!   68-byte prefix, the encrypted header, the ASCII domain `CSFTR001` and the
-//!   `u32` footer length.
+//!   Footer plaintext:
+//!   `[u64 block_count][u64 body_end][u8 plaintext_sha256[32]][u64 options][u64 offset]*`.
+//!   Footer AAD: the 70-byte prefix, the encrypted header, the ASCII domain
+//!   `CSFTR001` and the `u32` footer length.
 //!
 //! The authenticated metadata stores the exact original size. The number of
-//! blocks and every block's plaintext length are derived from it, so
-//! truncation, reordering, appended data and cross-file splicing fail
-//! authentication or structural checks.
+//! blocks and every block's plaintext length are derived from it, so full
+//! decryption rejects truncation, reordering, appended data and cross-file
+//! splicing. Non-empty range reads authenticate the footer and overlapping
+//! blocks; zero-length range reads authenticate only the header.
 
 #![forbid(unsafe_code)]
 
@@ -63,7 +65,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+
+use crate::protected::ProtectedBuffer;
 
 use crate::crypto::{CryptoError, AEAD_NONCE_LEN, AEAD_TAG_LEN, SALT_LEN};
 
@@ -572,7 +576,7 @@ impl From<CryptoError> for VaultError {
 /// A vault decrypted into memory. The plaintext buffer is zeroized on drop.
 pub struct DecryptedVault {
     metadata: VaultMetadata,
-    plaintext: Zeroizing<Vec<u8>>,
+    plaintext: ProtectedBuffer,
 }
 
 impl DecryptedVault {
@@ -590,7 +594,7 @@ impl DecryptedVault {
 
     /// Consumes the value, returning metadata and the zeroizing plaintext.
     #[must_use]
-    pub fn into_parts(self) -> (VaultMetadata, Zeroizing<Vec<u8>>) {
+    pub fn into_parts(self) -> (VaultMetadata, ProtectedBuffer) {
         (self.metadata, self.plaintext)
     }
 }

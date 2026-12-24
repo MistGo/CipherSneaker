@@ -46,14 +46,24 @@ rfd = "0.18.0"
 [target.'cfg(windows)'.dependencies]
 # --- Windows security and threat monitoring (stage 3) ----------------------
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+# Direct dependency for the same winit already used by eframe: its Windows
+# message hook handles queued window messages in tests. Registered power
+# notifications may be sent directly to a window procedure and are handled by
+# the dedicated notification window in win_security.
+winit = { version = "0.30.13", default-features = false }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

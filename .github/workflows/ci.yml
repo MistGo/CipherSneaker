@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,6 +29,20 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Release build
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Seal executable
         run: python scripts/seal_exe.py target/release/CipherSneaker.exe
+      - name: Write SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/CipherSneaker.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  CipherSneaker.exe" | Set-Content target/release/SHA256SUMS.txt -Encoding ascii
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CipherSneaker-windows-x64-${{ github.run_number }}
+          path: |
+            target/release/CipherSneaker.exe
+            target/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

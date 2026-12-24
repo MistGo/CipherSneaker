@@ -2,6 +2,8 @@ use std::io::Read;
 
 use zeroize::Zeroizing;
 
+use crate::protected::ProtectedBuffer;
+
 use crate::crypto::{self, AEAD_TAG_LEN};
 
 use super::header::{copy_array, HeaderContext};
@@ -119,7 +121,7 @@ pub(super) fn read_block<R: Read + ?Sized>(
     context: &HeaderContext,
     expected_index: u64,
     original_size: u64,
-) -> Result<(Zeroizing<Vec<u8>>, u64), VaultError> {
+) -> Result<(ProtectedBuffer, u64), VaultError> {
     let mut record_header_bytes = [0u8; BLOCK_RECORD_HEADER_LEN];
     read_exact_or_truncated(reader, &mut record_header_bytes, "block header")?;
     let record_header = BlockRecordHeader::parse(&record_header_bytes)?;
@@ -139,7 +141,7 @@ pub(super) fn read_block<R: Read + ?Sized>(
         .map_err(map_open_crypto_error)?;
 
     let block = if record_header.flags == BLOCK_FLAG_COMPRESSED {
-        let mut decompressed = Zeroizing::new(vec![0u8; expected_len]);
+        let mut decompressed = ProtectedBuffer::zeroed(expected_len);
         let written = zstd::bulk::decompress_to_buffer(&plaintext, &mut decompressed)
             .map_err(|_| VaultError::DecompressionFailed)?;
         if written != expected_len {
