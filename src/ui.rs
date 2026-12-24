@@ -169,6 +169,16 @@ impl eframe::App for CipherSneakerApp {
                 self.access_bar(ui);
             });
 
+        let private_surface_open = self.viewer.is_some() || self.editor.is_some();
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| !job.should_show(private_surface_open))
+        {
+            // A short hidden periodic scan still needs to wake the UI so its
+            // result is applied and a longer scan can reveal its progress.
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -178,7 +188,11 @@ impl eframe::App for CipherSneakerApp {
             .show(ui, |ui| {
                 if let Some(index) = self.pending_export {
                     self.export_confirmation(ui, index);
-                } else if let Some(job) = &self.job {
+                } else if let Some(job) = self
+                    .job
+                    .as_ref()
+                    .filter(|job| job.should_show(private_surface_open))
+                {
                     job.panel(ui);
                 } else if self.audit.open {
                     self.audit_panel(ui);

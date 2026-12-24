@@ -125,13 +125,12 @@ impl CipherSneakerApp {
                     return;
                 }
             }
-            if self.last_refresh.elapsed() >= Duration::from_secs(3)
+            if self.last_refresh.elapsed() >= self.entry_load_interval
                 && self.mount.is_none()
                 && self.job.is_none()
                 && !self.backups.open
                 && !self.doctor.open
             {
-                self.last_refresh = Instant::now();
                 self.refresh_entries();
             }
         }
@@ -320,69 +319,11 @@ impl CipherSneakerApp {
         self.exit_requested
     }
 
-    /// Re-reads the list of valid `.vault` files using header-only reads.
+    /// Requests a background re-read of valid `.vault` files. The returned
+    /// progress is per container; the UI remains responsive while encrypted
+    /// headers are authenticated and expired entries are purged.
     pub fn refresh_entries(&mut self) {
-        if self.doctor.open || self.mount.is_some() {
-            return;
-        }
-        let Some(key) = &self.master_key else {
-            self.entries.clear();
-            return;
-        };
-
-        let mut entries = Vec::new();
-        self.read_errors = 0;
-        if let Ok(directory) = fs::read_dir(&self.vault_dir) {
-            for entry in directory {
-                let Ok(entry) = entry else {
-                    self.read_errors += 1;
-                    continue;
-                };
-                let path = entry.path();
-                if !crate::vault_format::has_vault_extension(&path) {
-                    continue;
-                }
-                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                    self.read_errors += 1;
-                    continue;
-                }
-                if let Ok(metadata) = read_metadata_from_file(key, &path) {
-                    entries.push(VaultEntry {
-                        disk_path: path,
-                        metadata,
-                    });
-                } else {
-                    self.read_errors += 1;
-                }
-            }
-        } else {
-            self.read_errors += 1;
-        }
-        entries.sort_by(|left, right| {
-            left.metadata
-                .relative_path_str()
-                .to_ascii_lowercase()
-                .cmp(&right.metadata.relative_path_str().to_ascii_lowercase())
-                .then_with(|| {
-                    left.metadata
-                        .relative_path_str()
-                        .cmp(right.metadata.relative_path_str())
-                })
-        });
-        let (removed, purge_errors) = purge_expired_entries(&mut entries, self.daily.read_only());
-        self.entries = entries;
-        if removed > 0 {
-            let mut message = format!("Removed {removed} expired container(s).");
-            if !purge_errors.is_empty() {
-                message.push_str(&format!(" Errors: {}", purge_errors.join("; ")));
-            }
-            self.status_message = Some(message);
-        }
-        if let Some(selected) = self.selected_entry {
-            if selected >= self.entries.len() {
-                self.selected_entry = None;
-            }
-        }
+        self.begin_entry_load(false);
     }
 
     /// Mounts or unmounts the Work Session drive through native WinFsp.
@@ -471,6 +412,8 @@ impl CipherSneakerApp {
         self.backups = Default::default();
         self.doctor = Default::default();
         self.scan_only = false;
+        self.entries_refresh_pending = false;
+        self.mount_after_entry_load = false;
         self.clear_private();
         // There is nothing to lock before the first vault has been created:
         // wipe the in-progress setup and stay on the setup screen.
@@ -701,7 +644,9 @@ impl CipherSneakerApp {
                         return;
                     }
                 };
-                self.refresh_entries();
+                self.entries_refresh_pending = false;
+                self.mount_after_entry_load = false;
+                let load_started = self.begin_entry_load(true);
                 if let Some(error) = persist_error {
                     status.push_str(&format!(
                         " Warning: the attempt counter could not be saved: {error}"
@@ -711,7 +656,11 @@ impl CipherSneakerApp {
                 self.load_daily();
                 self.scan_recovery(false);
                 if !self.recovery.open && self.daily.mode != daily::Mode::Internal {
-                    self.toggle_mount();
+                    if load_started {
+                        self.mount_after_entry_load = true;
+                    } else {
+                        self.toggle_mount();
+                    }
                 }
             }
             Err(error) => {
@@ -1232,6 +1181,9 @@ mod tests {
             clipboard_clear_deadline: None,
             hwnd: None,
             last_refresh: Instant::now(),
+            entry_load_interval: Duration::from_secs(3),
+            entries_refresh_pending: false,
+            mount_after_entry_load: false,
         }
     }
 

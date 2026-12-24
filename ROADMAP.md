@@ -154,6 +154,13 @@ Windows-1252 and UTF-16 LE/BE decoding. The original encrypted bytes are never
 rewritten by viewing; the editor remains UTF-8-only. Image-format expansion,
 archive-tree browsing and Kuznyechik remain unimplemented by user priority.
 
+**Explorer loading follow-up is complete in the working tree.** Post-unlock
+entry scanning no longer authenticates every container header on the UI
+thread. A background job reports per-file progress and a percentage, while the
+same worker performs the existing expired-entry purge. Periodic scans are
+delayed when fast, stay hidden over open viewers/editors, and adapt their
+interval after slow scans.
+
 **Stage D is open.** There is no standalone public threat model yet, and
 ordinary-user documentation, plain-language status and confirmations are not
 complete. The initial recovery-code confirmation UX is now two-phase and
@@ -169,11 +176,12 @@ format freeze remain open.
 ### Last verified code build
 
 On 2026-12-25, after Stage C, the post-C follow-up, the second UI feedback
-pass and the HEX/encoding viewer pass, the working tree passed:
+pass, the HEX/encoding viewer pass and the explorer-loading pass, the working
+tree passed:
 
 - `cargo fmt --all -- --check`;
 - `cargo clippy --all-targets --locked -- -D warnings`;
-- `cargo test --locked`: **177 passed** (130 library, 9 auth, 9 crypto,
+- `cargo test --locked`: **180 passed** (133 library, 9 auth, 9 crypto,
   1 power-notification, 6 Stage C format/data-metadata/background-deletion
   integration, 20 vault-format integration, 2 independent v2 vectors; no
   failures or ignored tests);
@@ -183,18 +191,19 @@ pass and the HEX/encoding viewer pass, the working tree passed:
 
 These are host automated checks. The historical Stage A/B manual evidence
 below was produced with earlier builds and is not re-labelled as Stage C
-evidence. A fresh local optimized build of the HEX/encoding pass was sealed at
-`target/followup/release/CipherSneaker.exe`: 13,941,800 bytes, SHA-256
-`100889c4215f819862a7a32e0f2cf91e1d0738b92ab96f08c6ea68aa9e32a9d9`.
-The older `target/release/CipherSneaker.exe` was still running during that
-build and was deliberately left untouched. The new artifact is unsigned, is
-not a signed release, and was not copied over `Documents\CipherSneaker.exe`.
+evidence. A fresh local optimized build of the explorer-loading pass was
+sealed at `target/progress-pass/release/CipherSneaker.exe`: 13,952,040 bytes,
+SHA-256
+`843c360d6788ec57271408f003c4724b3059f82875d6a429b11562ea729eb2e0`.
+The running `target/followup/release/CipherSneaker.exe` was deliberately left
+untouched during that build. The new artifact is unsigned, is not a signed
+release, and was not copied over `Documents\CipherSneaker.exe`.
 The editor gutter, TTL expression/per-file controls, guardian hover report,
 audit viewer, screenshot context, theme switching, verification-only recovery
-screen, HEX viewer and legacy text decoding passed host automated checks, but
-no fresh interactive GUI walkthrough was performed in this pass; those checks
-remain for the D/E manual matrix. The repository has no independent security
-review yet.
+screen, HEX viewer, legacy text decoding and background explorer loading
+passed host automated checks, but no fresh interactive GUI walkthrough was
+performed in this pass; those checks remain for the D/E manual matrix. The
+repository has no independent security review yet.
 
 ## 5. Stages before 1.0
 
@@ -537,6 +546,25 @@ external review, manual Windows 10/11 matrix or signed release is claimed.
   cross-page surrogate pairs, odd trailing UTF-16 bytes, invalid page
   boundaries and encrypted Windows-1251 text end to end. README documents
   heuristic and BOM-less limitations.
+
+### Explorer loading pass. Responsive unlock with progress
+
+- [x] **Off-thread entry scan.** Unlock enumerates regular `.vault` candidates
+  on the UI thread, then a single background loading job authenticates each
+  encrypted header using an `Arc<MasterKey>`. Sorting, error counting and the
+  existing expired-entry purge run off-thread too; only complete results are
+  published, and cancellation/panic publishes no partial list. The master key
+  is not copied into a new plaintext representation and damaged-file details
+  remain private counts. Job tests cover ordering, every candidate advancing
+  progress, damaged/unreadable counting, cancellation and the visibility rule.
+- [x] **Real progress and responsive UI.** The loading panel shows a spinner,
+  `done / total files`, percentage progress bar and a finalizing message while
+  the UI event loop remains responsive and repaints. Initial unlock shows it
+  immediately; ordinary refreshes delay visibility by 150 ms to avoid flashing
+  on small vaults and never overlay a private viewer/editor. Delayed jobs wake
+  the UI for polling. Periodic refresh waits from 3 to 120 seconds based on
+  the previous scan duration. Initial Work/Read mode auto-mount is deferred
+  until the loaded list is applied, preserving prior unlock behavior.
 
 ### Stage D. A clear product and documentation
 

@@ -77,6 +77,16 @@ or Chromium.
   shows logical line numbers (wrapped visual rows do not receive extra
   numbers); the editing surface uses the same fixed black code canvas and
   light text in both themes.
+- **Responsive entry loading.** The `.vault` directory is enumerated, then
+  encrypted headers are authenticated in a background job instead of blocking
+  the unlock frame. Immediately after unlock the explorer shows the **Loading
+  vault files** progress panel with the current file count, total candidates,
+  percentage bar and spinner; the window continues processing input and
+  repainting while large vaults load. Expired-entry purging also runs in that
+  worker, and unreadable or damaged `.vault` candidates are counted without
+  revealing paths. Fast periodic refreshes use a short visibility delay and
+  never replace an open viewer/editor; after a slow scan the automatic refresh
+  interval grows from 3 seconds up to 2 minutes, avoiding repeated stalls.
 - **Document history and Crash Recovery.** The newest 10 snapshots (up to
   32 MiB combined container bytes) per document, named checkpoints, encrypted
   `.csversions-*` archives and restore with confirmation. Encrypted

@@ -565,6 +565,14 @@ pub struct CipherSneakerApp {
     hwnd: Option<HWND>,
     /// Last time we refreshed the explorer automatically.
     last_refresh: Instant,
+    /// Minimum interval between automatic explorer refreshes. It grows when a
+    /// scan takes long, avoiding repeated work on very large vaults.
+    entry_load_interval: Duration,
+    /// A refresh was requested while another background job was running.
+    entries_refresh_pending: bool,
+    /// Initial unlock must mount the remembered Work/Read mode after the
+    /// background entry scan completes.
+    mount_after_entry_load: bool,
 }
 
 impl CipherSneakerApp {
@@ -728,6 +736,9 @@ impl CipherSneakerApp {
             clipboard_clear_deadline: None,
             hwnd,
             last_refresh: Instant::now(),
+            entry_load_interval: Duration::from_secs(3),
+            entries_refresh_pending: false,
+            mount_after_entry_load: false,
         };
 
         if VaultConfig::exists_in_dir(&app.vault_dir) {

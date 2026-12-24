@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 
 pub(super) enum Output {
     Preview(super::import::Preview),
+    Entries(EntryLoad),
     Message(String),
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
     Deleted(DeleteReport),
@@ -18,6 +19,15 @@ pub(super) enum Output {
         Option<ProtectedImage>,
     ),
     Page(usize, Option<ProtectedImage>),
+}
+
+/// Result of a background explorer scan. Only counts and decrypted metadata
+/// cross the worker boundary; individual read failures stay private.
+pub(super) struct EntryLoad {
+    pub(super) entries: Vec<VaultEntry>,
+    pub(super) read_errors: usize,
+    pub(super) removed: usize,
+    pub(super) purge_errors: Vec<String>,
 }
 
 /// Outcome of a cancellable deletion job.
@@ -40,6 +50,7 @@ pub(super) struct DeleteTarget {
 pub(crate) enum JobKind {
     Operation,
     Deletion,
+    Loading,
 }
 
 pub(crate) struct Job {
@@ -47,6 +58,8 @@ pub(crate) struct Job {
     kind: JobKind,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<Result<Output, String>>>,
+    created_at: Instant,
+    visible_after: Duration,
 }
 
 impl Job {
@@ -69,6 +82,7 @@ impl Job {
             JobKind::Deletion => {
                 "The background deletion did not confirm completion. Some vault containers may remain or a partially overwritten container may be unusable. Inspect the vault before retrying."
             }
+            JobKind::Loading => "Background vault loading did not complete.",
         }
     }
 
@@ -76,6 +90,26 @@ impl Job {
         ui.heading(self.label);
         let done = self.progress.done.load(Ordering::Relaxed);
         let total = self.progress.total;
+        if self.kind == JobKind::Loading {
+            let ratio = if total == 0 {
+                0.0
+            } else {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            };
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("{done} / {total} files"));
+            });
+            ui.add(egui::ProgressBar::new(ratio).show_percentage());
+            if total > 0 && done >= total {
+                ui.label("All file headers checked; finalizing the entry list...");
+            } else {
+                ui.label(
+                    "Reading and authenticating encrypted file headers. The window remains responsive while this runs.",
+                );
+            }
+            return;
+        }
         if total > 0 {
             ui.add(
                 egui::ProgressBar::new((done as f64 / total as f64).min(1.0) as f32)
@@ -95,6 +129,14 @@ impl Job {
         } else if ui.button("Cancel").clicked() {
             self.progress.cancel();
         }
+    }
+
+    /// Background refreshes stay hidden briefly so a fast periodic scan does
+    /// not flash over the explorer. They also never replace an open viewer or
+    /// editor; the applied result is still delivered to the normal UI state.
+    pub(crate) fn should_show(&self, private_surface_open: bool) -> bool {
+        self.kind != JobKind::Loading
+            || (!private_surface_open && self.created_at.elapsed() >= self.visible_after)
     }
 }
 
@@ -150,6 +192,8 @@ impl CipherSneakerApp {
                     kind,
                     progress,
                     worker: Some(worker),
+                    created_at: Instant::now(),
+                    visible_after: Duration::ZERO,
                 })
             }
             Err(error) if self.backups.open => self.backups.message = error.to_string(),
@@ -167,6 +211,43 @@ impl CipherSneakerApp {
             JobKind::Deletion,
             move |progress| Ok(Output::Deleted(delete_targets(&targets, progress))),
         );
+    }
+
+    /// Starts an asynchronous explorer scan. `eager` shows the progress panel
+    /// immediately for the initial post-unlock load; periodic refreshes use a
+    /// short delay so a fast scan does not flash over the explorer.
+    pub(super) fn begin_entry_load(&mut self, eager: bool) -> bool {
+        if self.doctor.open || self.mount.is_some() {
+            return false;
+        }
+        let Some(key) = self.master_key.clone() else {
+            self.entries.clear();
+            return false;
+        };
+        if self.job.is_some() {
+            self.entries_refresh_pending = true;
+            return false;
+        }
+        let (paths, initial_read_errors) = collect_entry_paths(&self.vault_dir);
+        let total = paths.len() as u64;
+        let read_only = self.daily.read_only();
+        self.last_refresh = Instant::now();
+        self.entries_refresh_pending = false;
+        self.begin_job_with_kind(
+            "Loading vault files",
+            total,
+            JobKind::Loading,
+            move |progress| load_entries(&key, &paths, initial_read_errors, read_only, progress),
+        );
+        let started = self.job.is_some();
+        if let Some(job) = self.job.as_mut() {
+            job.visible_after = if eager {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(150)
+            };
+        }
+        started
     }
 
     pub(crate) fn poll_job(&mut self, ctx: &egui::Context) {
@@ -206,6 +287,38 @@ impl CipherSneakerApp {
             Ok(Output::Preview(preview)) => {
                 self.daily.preview = Some(preview);
                 self.daily.import_error = None;
+            }
+            Ok(Output::Entries(load)) => {
+                self.entries = load.entries;
+                self.read_errors = load.read_errors;
+                if load.removed > 0 {
+                    let mut message = format!("Removed {} expired container(s).", load.removed);
+                    if !load.purge_errors.is_empty() {
+                        message.push_str(&format!(" Errors: {}", load.purge_errors.join("; ")));
+                    }
+                    self.status_message = Some(message);
+                }
+                if self
+                    .selected_entry
+                    .is_some_and(|selected| selected >= self.entries.len())
+                {
+                    self.selected_entry = None;
+                }
+                self.last_refresh = Instant::now();
+                self.entry_load_interval = job
+                    .created_at
+                    .elapsed()
+                    .saturating_mul(4)
+                    .max(Duration::from_secs(3))
+                    .min(Duration::from_secs(120));
+                if std::mem::take(&mut self.mount_after_entry_load)
+                    && self.mount.is_none()
+                    && self.master_key.is_some()
+                    && self.screen == Screen::Explorer
+                    && !self.recovery.open
+                {
+                    self.toggle_mount();
+                }
             }
             Ok(Output::Deleted(report)) => {
                 self.range_cache.clear();
@@ -324,7 +437,101 @@ impl CipherSneakerApp {
                 }
             }
         }
+        if self.entries_refresh_pending && self.job.is_none() {
+            self.entries_refresh_pending = false;
+            self.begin_entry_load(true);
+        }
     }
+}
+
+/// Enumerates regular `.vault` candidates without reading or decrypting any
+/// file contents. This is the only part of an entry scan on the UI thread.
+fn collect_entry_paths(vault_dir: &Path) -> (Vec<PathBuf>, usize) {
+    let mut paths = Vec::new();
+    let mut read_errors = 0usize;
+    if let Ok(directory) = fs::read_dir(vault_dir) {
+        for entry in directory {
+            let Ok(entry) = entry else {
+                read_errors = read_errors.saturating_add(1);
+                continue;
+            };
+            let path = entry.path();
+            if !crate::vault_format::has_vault_extension(&path) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                read_errors = read_errors.saturating_add(1);
+                continue;
+            }
+            paths.push(path);
+        }
+    } else {
+        read_errors = read_errors.saturating_add(1);
+    }
+    (paths, read_errors)
+}
+
+/// Off-thread metadata scan used by the explorer loader. Each iteration
+/// authenticates one encrypted header and advances one file of progress.
+fn load_entries(
+    key: &MasterKey,
+    paths: &[PathBuf],
+    initial_read_errors: usize,
+    read_only: bool,
+    progress: &Progress,
+) -> Result<Output, String> {
+    load_entries_with_hook(
+        key,
+        paths,
+        initial_read_errors,
+        read_only,
+        progress,
+        &mut |_| {},
+    )
+}
+
+fn load_entries_with_hook(
+    key: &MasterKey,
+    paths: &[PathBuf],
+    initial_read_errors: usize,
+    read_only: bool,
+    progress: &Progress,
+    after_file: &mut dyn FnMut(&Progress),
+) -> Result<Output, String> {
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut read_errors = initial_read_errors;
+    for path in paths {
+        progress.check()?;
+        if let Ok(metadata) = read_metadata_from_file(key, path) {
+            entries.push(VaultEntry {
+                disk_path: path.clone(),
+                metadata,
+            });
+        } else {
+            read_errors = read_errors.saturating_add(1);
+        }
+        progress.advance(1);
+        after_file(progress);
+    }
+    entries.sort_by(|left, right| {
+        left.metadata
+            .relative_path_str()
+            .to_ascii_lowercase()
+            .cmp(&right.metadata.relative_path_str().to_ascii_lowercase())
+            .then_with(|| {
+                left.metadata
+                    .relative_path_str()
+                    .cmp(right.metadata.relative_path_str())
+            })
+    });
+    let (removed, purge_errors) = super::session::purge_expired_entries(&mut entries, read_only);
+    progress.check()?;
+    Ok(Output::Entries(EntryLoad {
+        entries,
+        read_errors,
+        removed,
+        purge_errors,
+    }))
 }
 
 /// Deletes complete containers in order. Cancellation is observed only before
@@ -619,5 +826,86 @@ mod tests {
         assert_eq!(fs::read(&targets[0].path).unwrap(), vec![0x5a; 17]);
         assert_eq!(fs::read(&targets[1].path).unwrap(), vec![0x5a; 23]);
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn background_entry_load_counts_each_candidate_and_reports_private_read_errors() {
+        let f = Fixture::new();
+        for (name, data) in [("z.txt", b"zzz".as_slice()), ("a.txt", b"aa".as_slice())] {
+            let metadata = VaultMetadata::new(name, data.len() as u64, 1, "text/plain").unwrap();
+            f.entry(metadata, data);
+        }
+        fs::write(f.dir.join("broken.vault"), b"not a container").unwrap();
+        fs::write(f.dir.join("ignored.txt"), b"not a vault extension").unwrap();
+        fs::create_dir(f.dir.join("directory.vault")).unwrap();
+
+        let (paths, initial_errors) = collect_entry_paths(&f.dir);
+        assert_eq!(paths.len(), 3);
+        assert_eq!(initial_errors, 1);
+        let progress = Progress::new(paths.len() as u64);
+        let mut observed = Vec::new();
+        let loaded = load_entries_with_hook(
+            &f.key,
+            &paths,
+            initial_errors,
+            true,
+            &progress,
+            &mut |progress| observed.push(progress.done.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        assert_eq!(observed, [1, 2, 3]);
+        let Output::Entries(load) = loaded else {
+            panic!("expected loaded entries");
+        };
+        assert_eq!(
+            load.entries
+                .iter()
+                .map(|entry| entry.metadata.original_name.as_str())
+                .collect::<Vec<_>>(),
+            ["a.txt", "z.txt"]
+        );
+        assert_eq!(load.read_errors, 2, "directory entry and damaged file");
+        assert_eq!(load.removed, 0);
+        assert!(load.purge_errors.is_empty());
+        assert_eq!(progress.done.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.total, 3);
+    }
+
+    #[test]
+    fn cancelled_entry_load_publishes_no_partial_list() {
+        let f = Fixture::new();
+        let metadata = VaultMetadata::new("one.txt", 1, 1, "text/plain").unwrap();
+        f.entry(metadata, b"x");
+        let (paths, errors) = collect_entry_paths(&f.dir);
+        let progress = Progress::new(paths.len() as u64);
+        progress.cancel();
+        let result = load_entries(&f.key, &paths, errors, true, &progress);
+        assert!(result.is_err());
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn loading_job_is_eager_only_for_initial_unlock_and_hidden_over_private_surfaces() {
+        let progress = Arc::new(Progress::new(4));
+        let eager = Job {
+            label: "Loading vault files",
+            kind: JobKind::Loading,
+            progress: progress.clone(),
+            worker: None,
+            created_at: Instant::now(),
+            visible_after: Duration::ZERO,
+        };
+        assert!(eager.should_show(false));
+        assert!(!eager.should_show(true));
+        let periodic = Job {
+            label: "Loading vault files",
+            kind: JobKind::Loading,
+            progress,
+            worker: None,
+            created_at: Instant::now(),
+            visible_after: Duration::from_secs(60),
+        };
+        assert!(!periodic.should_show(false));
+        assert!(!periodic.should_show(true));
     }
 }
