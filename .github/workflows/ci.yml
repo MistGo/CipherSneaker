@@ -16,6 +16,9 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
+          # Keep CI on the compiler version validated by this project; do not
+          # silently pick up new clippy lints on an unattended runner update.
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Format
