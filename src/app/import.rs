@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::jobs;
 use super::*;
@@ -14,12 +14,232 @@ struct ImportTreeStats {
     files_without_compression_benefit: usize,
 }
 
+/// Instructions for the TTL expression field, shared by the explorer bar and
+/// the per-file overrides in the import preview.
+pub(crate) const TTL_HINT: &str = "2d 3h 15m 10s, or 2026-12-31 23:59";
+
+/// Resolved TTL policy for one import batch.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ImportExpiry {
+    pub(super) default: Option<u64>,
+    /// Canonical source paths with an explicit per-file override. A present
+    /// `None` means the file overrides the default to "never expires".
+    pub(super) by_file: BTreeMap<PathBuf, Option<u64>>,
+}
+
+impl ImportExpiry {
+    fn for_file(&self, path: &Path) -> Option<u64> {
+        fs::canonicalize(path)
+            .ok()
+            .and_then(|key| self.by_file.get(&key).copied())
+            .unwrap_or(self.default)
+    }
+}
+
+/// Parses either a compound duration (`2d 3h 15m 10s`, also full unit words)
+/// or a local-calendar expiry (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`,
+/// `DD.MM.YYYY HH:MM[:SS]`). Empty, `0` and `never` mean no expiry. A
+/// date-only value expires at the end of that local day.
+pub(crate) fn parse_ttl_expression(text: &str, now: u64) -> Result<Option<u64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("never") {
+        return Ok(None);
+    }
+    if trimmed.contains(['-', '.', ':', '/']) {
+        return parse_local_expiry(trimmed, now).map(Some);
+    }
+    match parse_duration_expression(trimmed)? {
+        None => Ok(None),
+        Some(seconds) => now
+            .checked_add(seconds)
+            .map(Some)
+            .ok_or_else(|| "The resulting expiry date is too far in the future.".to_owned()),
+    }
+}
+
+fn parse_duration_expression(text: &str) -> Result<Option<u64>, String> {
+    use std::str::from_utf8;
+
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut total = 0u64;
+    let mut saw_component = false;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b',') {
+            index += 1;
+        }
+        if index == bytes.len() {
+            break;
+        }
+        let number_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if number_start == index {
+            return Err(format!(
+                "Expected a number and a unit in the TTL. Example: {TTL_HINT}."
+            ));
+        }
+        let amount: u64 = text[number_start..index]
+            .parse()
+            .map_err(|_| "A duration number is too large.".to_owned())?;
+        while index < bytes.len() && bytes[index] == b' ' {
+            index += 1;
+        }
+        let unit_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        if unit_start == index {
+            return Err(format!(
+                "A duration number needs a unit (w, d, h, m or s). Example: {TTL_HINT}."
+            ));
+        }
+        let unit = from_utf8(&bytes[unit_start..index])
+            .map_err(|_| "TTL units must be ASCII.".to_owned())?
+            .to_ascii_lowercase();
+        let seconds = match unit.as_str() {
+            "w" | "week" | "weeks" => 604_800,
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hour" | "hours" => 3_600,
+            "m" | "min" | "minute" | "minutes" => 60,
+            "s" | "sec" | "second" | "seconds" => 1,
+            _ => {
+                return Err(format!(
+                    "Unknown TTL unit '{unit}'. Use w, d, h, m or s, or enter a date like 2026-12-31 23:59."
+                ));
+            }
+        };
+        let component = amount
+            .checked_mul(seconds)
+            .ok_or_else(|| "The duration is too large.".to_owned())?;
+        total = total
+            .checked_add(component)
+            .ok_or_else(|| "The duration is too large.".to_owned())?;
+        saw_component = true;
+    }
+    if !saw_component {
+        return Err(format!("Enter a duration or date, for example {TTL_HINT}."));
+    }
+    Ok((total > 0).then_some(total))
+}
+
+fn parse_local_expiry(text: &str, now: u64) -> Result<u64, String> {
+    let normalized = text.replace(['T', 't'], " ");
+    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(date_format_error());
+    }
+    let (year, month, day) = parse_date_parts(parts[0])?;
+    let (hour, minute, second) = if parts.len() == 2 {
+        parse_time_parts(parts[1])?
+    } else {
+        (23, 59, 59)
+    };
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(date_format_error());
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(date_format_error()),
+    };
+    if day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return Err(date_format_error());
+    }
+    let timestamp =
+        crate::win_security::local_datetime_to_unix(year, month, day, hour, minute, second)?;
+    if timestamp <= now {
+        return Err("The expiry date must be in the future (entered in local time).".to_owned());
+    }
+    Ok(timestamp)
+}
+
+fn date_format_error() -> String {
+    "Invalid TTL date. Use YYYY-MM-DD HH:MM[:SS], YYYY-MM-DD, or DD.MM.YYYY HH:MM (local time)."
+        .to_owned()
+}
+
+fn parse_date_parts(token: &str) -> Result<(u16, u16, u16), String> {
+    if token.contains('-') {
+        let mut parts = token.split('-');
+        let year = parts.next().ok_or_else(date_format_error)?;
+        let month = parts.next().ok_or_else(date_format_error)?;
+        let day = parts.next().ok_or_else(date_format_error)?;
+        if parts.next().is_some() || year.len() != 4 {
+            return Err(date_format_error());
+        }
+        Ok((
+            year.parse().map_err(|_| date_format_error())?,
+            month.parse().map_err(|_| date_format_error())?,
+            day.parse().map_err(|_| date_format_error())?,
+        ))
+    } else if token.contains('.') {
+        let mut parts = token.split('.');
+        let day = parts.next().ok_or_else(date_format_error)?;
+        let month = parts.next().ok_or_else(date_format_error)?;
+        let year = parts.next().ok_or_else(date_format_error)?;
+        if parts.next().is_some() || year.len() != 4 {
+            return Err(date_format_error());
+        }
+        Ok((
+            year.parse().map_err(|_| date_format_error())?,
+            month.parse().map_err(|_| date_format_error())?,
+            day.parse().map_err(|_| date_format_error())?,
+        ))
+    } else {
+        Err(date_format_error())
+    }
+}
+
+fn parse_time_parts(token: &str) -> Result<(u16, u16, u16), String> {
+    let mut parts = token.split(':');
+    let hour = parts.next().ok_or_else(date_format_error)?;
+    let minute = parts.next().ok_or_else(date_format_error)?;
+    let second = parts.next();
+    if parts.next().is_some() || hour.len() > 2 || minute.len() != 2 {
+        return Err(date_format_error());
+    }
+    let hour = hour.parse().map_err(|_| date_format_error())?;
+    let minute = minute.parse().map_err(|_| date_format_error())?;
+    let second = match second {
+        Some(value) if value.len() == 2 => value.parse().map_err(|_| date_format_error())?,
+        Some(_) => return Err(date_format_error()),
+        None => 0,
+    };
+    Ok((hour, minute, second))
+}
+/// Resolves the global default and all per-file overrides before a worker is
+/// started. A blank per-file field inherits the default; an explicit `0` or
+/// `never` overrides it to no expiry for that file.
+pub(super) fn build_import_expiry(
+    default_text: &str,
+    files: &[PreviewFile],
+    now: u64,
+) -> Result<ImportExpiry, String> {
+    let default =
+        parse_ttl_expression(default_text, now).map_err(|error| format!("Default TTL: {error}"))?;
+    let mut by_file = BTreeMap::new();
+    for file in files {
+        if file.expiry_text.trim().is_empty() {
+            continue;
+        }
+        let expires = parse_ttl_expression(&file.expiry_text, now)
+            .map_err(|error| format!("TTL for {}: {error}", file.label))?;
+        by_file.insert(file.key.clone(), expires);
+    }
+    Ok(ImportExpiry { default, by_file })
+}
+
 struct ImportWalk<'a> {
     progress: &'a Progress,
     key: &'a MasterKey,
     vault_dir: &'a Path,
     options: EncryptOptions,
-    expires_at: Option<u64>,
+    expiry: &'a ImportExpiry,
 }
 
 fn scan(
@@ -40,6 +260,7 @@ fn scan(
         files: 0,
         bytes: 0,
         conflicts: vec![],
+        file_list: Vec::new(),
     };
     while let Some((path, parent)) = stack.pop() {
         progress.check()?;
@@ -65,6 +286,12 @@ fn scan(
         if meta.is_file() {
             result.files += 1;
             result.bytes = result.bytes.saturating_add(meta.len());
+            result.file_list.push(PreviewFile {
+                key: fs::canonicalize(&path).map_err(|error| error.to_string())?,
+                label: relative.clone(),
+                bytes: meta.len(),
+                expiry_text: String::new(),
+            });
         } else if verified::plain_directory(&meta) {
             for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
                 stack.push((
@@ -79,11 +306,20 @@ fn scan(
     Ok(result)
 }
 
+/// One leaf file in the import preview with its optional per-file TTL input.
+pub(super) struct PreviewFile {
+    pub(super) key: PathBuf,
+    pub(super) label: String,
+    pub(super) bytes: u64,
+    pub(super) expiry_text: String,
+}
+
 pub(super) struct Preview {
     pub(super) paths: Vec<PathBuf>,
     pub(super) files: usize,
     pub(super) bytes: u64,
     pub(super) conflicts: Vec<String>,
+    pub(super) file_list: Vec<PreviewFile>,
 }
 
 impl CipherSneakerApp {
@@ -108,19 +344,12 @@ impl CipherSneakerApp {
     /// Imports dropped files and directories into the vault using atomic
     /// encryption. Directory trees keep their virtual relative paths and
     /// include directory marker entries, so empty folders survive too.
-    pub(super) fn import_files(&mut self, paths: &[PathBuf]) {
+    pub(super) fn import_files(&mut self, paths: &[PathBuf], expiry: ImportExpiry) {
         if self.daily.read_only() {
             return;
         }
         let Some(key) = self.master_key.clone() else {
             return;
-        };
-        let expires_at = match compute_import_expiry(&self.import_ttl_days) {
-            Ok(expires_at) => expires_at,
-            Err(message) => {
-                self.status_message = Some(format!("Import cancelled: {message}"));
-                return;
-            }
         };
         let options = EncryptOptions {
             suite: self.preferences.new_file_suite,
@@ -129,6 +358,10 @@ impl CipherSneakerApp {
         let paths = paths.to_vec();
         let vault_dir = self.vault_dir.clone();
         self.pending_source_delete = None;
+        self.audit_record(
+            audit::AuditCategory::Operation,
+            format!("Import started: {} source(s).", paths.len()),
+        );
         self.begin_job("Importing files", 0, move |progress| {
             let mut stats = ImportTreeStats::default();
             let mut errors = Vec::new();
@@ -164,7 +397,7 @@ impl CipherSneakerApp {
                         &vault_dir,
                         source,
                         options,
-                        expires_at,
+                        &expiry,
                         &mut errors,
                         progress,
                     );
@@ -180,7 +413,13 @@ impl CipherSneakerApp {
                     }
                 } else if file_type.is_file() {
                     match import_file_entry(
-                        &key, &vault_dir, source, None, options, expires_at, progress,
+                        &key,
+                        &vault_dir,
+                        source,
+                        None,
+                        options,
+                        expiry.for_file(source),
+                        progress,
                     ) {
                         Ok((report, receipt)) => {
                             stats.files += 1;
@@ -224,8 +463,19 @@ impl CipherSneakerApp {
                     summary.push_str(" Compression disabled for this import.");
                 }
             }
-            if let Some(expires_at) = expires_at {
-                summary.push_str(&format!(" New entries expire at Unix time {expires_at}."));
+            if let Some(expires_at) = expiry.default {
+                summary.push_str(&format!(
+                    " Default TTL expires at {} (Unix time {expires_at}).",
+                    format_timestamp(expires_at)
+                ));
+            } else if expiry.by_file.is_empty() {
+                summary.push_str(" New entries never expire.");
+            }
+            if !expiry.by_file.is_empty() {
+                summary.push_str(&format!(
+                    " Per-file TTL overrides applied to {} file(s).",
+                    expiry.by_file.len()
+                ));
             }
             summary.push_str(&format!(" New entries use {}.", options.suite.label()));
             if !delete_candidates.is_empty() {
@@ -337,27 +587,6 @@ fn record_import_report(stats: &mut ImportTreeStats, report: &EncryptReport) {
     }
 }
 
-fn compute_import_expiry(ttl_text: &str) -> Result<Option<u64>, String> {
-    let trimmed = ttl_text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let days: u64 = trimmed
-        .parse()
-        .map_err(|_| "TTL must be a whole number of days.".to_owned())?;
-    if days == 0 {
-        return Ok(None);
-    }
-    let seconds = days
-        .checked_mul(86_400)
-        .ok_or_else(|| "TTL is too large.".to_owned())?;
-    let now = unix_timestamp_now().map_err(|error| error.to_string())?;
-    let expires_at = now
-        .checked_add(seconds)
-        .ok_or_else(|| "TTL is too large.".to_owned())?;
-    Ok(Some(expires_at))
-}
-
 fn import_file_entry(
     key: &MasterKey,
     vault_dir: &Path,
@@ -414,7 +643,7 @@ fn import_directory_marker(
             return false;
         }
     };
-    let metadata = match walk.expires_at {
+    let metadata = match walk.expiry.default {
         Some(expires_at) => match metadata.with_expires_at(expires_at) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -564,7 +793,7 @@ fn import_directory_tree(
     vault_dir: &Path,
     source_dir: &Path,
     options: EncryptOptions,
-    expires_at: Option<u64>,
+    expiry: &ImportExpiry,
     errors: &mut Vec<String>,
     progress: &Progress,
 ) -> ImportTreeStats {
@@ -582,7 +811,7 @@ fn import_directory_tree(
         key,
         vault_dir,
         options,
-        expires_at,
+        expiry,
     };
     if import_directory_marker(source_dir, &walk, &relative_root, &mut stats, errors) {
         import_directory_contents(&walk, source_dir, &relative_root, &mut stats, errors);
@@ -661,7 +890,7 @@ fn import_directory_contents(
                 &path,
                 Some(&relative_path),
                 walk.options,
-                walk.expires_at,
+                walk.expiry.for_file(&path),
                 walk.progress,
             ) {
                 Ok((report, receipt)) => {
@@ -711,7 +940,7 @@ mod tests {
             &vault_dir,
             &source,
             EncryptOptions::default(),
-            None,
+            &ImportExpiry::default(),
             &mut errors,
             &Default::default(),
         );
@@ -791,6 +1020,89 @@ mod tests {
     }
 
     #[test]
+    fn ttl_expressions_support_compound_durations_and_local_dates() {
+        let now = 1_700_000_000;
+        assert_eq!(parse_ttl_expression("", now).unwrap(), None);
+        assert_eq!(parse_ttl_expression("0", now).unwrap(), None);
+        assert_eq!(parse_ttl_expression("never", now).unwrap(), None);
+        assert_eq!(parse_ttl_expression("0s", now).unwrap(), None);
+        assert_eq!(
+            parse_ttl_expression("2d 3h 15m 10s", now).unwrap(),
+            Some(now + 2 * 86_400 + 3 * 3_600 + 15 * 60 + 10)
+        );
+        assert_eq!(
+            parse_ttl_expression("1 day, 30 seconds", now).unwrap(),
+            Some(now + 86_430)
+        );
+        assert_eq!(
+            parse_ttl_expression("2W 1D", now).unwrap(),
+            Some(now + 15 * 86_400)
+        );
+        assert_eq!(
+            parse_ttl_expression("10m 5s", now).unwrap(),
+            Some(now + 605)
+        );
+        for invalid in [
+            "abc",
+            "-1",
+            "2x",
+            "d2",
+            "1d 2",
+            "18446744073709551615d",
+            "9999999999999999999999999999999999999999",
+        ] {
+            assert!(
+                parse_ttl_expression(invalid, now).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+
+        let date = crate::win_security::local_datetime_to_unix(2099, 1, 2, 23, 59, 59).unwrap();
+        assert_eq!(parse_ttl_expression("2099-01-02", 0).unwrap(), Some(date));
+        let precise = crate::win_security::local_datetime_to_unix(2099, 1, 2, 3, 4, 5).unwrap();
+        assert_eq!(
+            parse_ttl_expression("2099-01-02 03:04:05", 0).unwrap(),
+            Some(precise)
+        );
+        assert_eq!(
+            parse_ttl_expression("02.01.2099 03:04", 0).unwrap(),
+            Some(crate::win_security::local_datetime_to_unix(2099, 1, 2, 3, 4, 0).unwrap())
+        );
+        assert!(parse_ttl_expression("2000-01-01", now).is_err());
+        assert!(parse_ttl_expression("2099-13-40 25:61", 0).is_err());
+    }
+
+    #[test]
+    fn per_file_ttl_plan_inherits_overrides_and_can_disable_default_expiry() {
+        let file = |name: &str, expiry_text: &str| PreviewFile {
+            key: PathBuf::from(name),
+            label: name.to_owned(),
+            bytes: 1,
+            expiry_text: expiry_text.to_owned(),
+        };
+        let files = [
+            file("inherits.txt", "   "),
+            file("custom.txt", "2d 3h 10s"),
+            file("never.txt", "never"),
+            file("date.txt", "2099-01-02"),
+        ];
+        let now = 1_700_000_000;
+        let plan = build_import_expiry("1d 2h", &files, now).unwrap();
+        assert_eq!(plan.default, Some(now + 93_600));
+        assert_eq!(plan.by_file.len(), 3);
+        assert_eq!(plan.by_file.get(Path::new("inherits.txt")), None);
+        assert_eq!(
+            plan.by_file.get(Path::new("custom.txt")),
+            Some(&Some(now + 2 * 86_400 + 3 * 3_600 + 10))
+        );
+        assert_eq!(plan.by_file.get(Path::new("never.txt")), Some(&None));
+        assert!(plan.by_file[Path::new("date.txt")].is_some());
+        assert!(build_import_expiry("bad", &files, now).is_err());
+        let invalid = [file("bad.txt", "soon")];
+        assert!(build_import_expiry("", &invalid, now).is_err());
+    }
+
+    #[test]
     fn import_options_ttl_expiry_and_purge_work() {
         let unique = format!(
             "ciphersneaker-options-test-{}-{}",
@@ -806,12 +1118,13 @@ mod tests {
         fs::create_dir_all(&vault_dir).unwrap();
         fs::write(source.join("repeat.txt"), vec![b'A'; 100_000]).unwrap();
 
-        assert_eq!(compute_import_expiry("").unwrap(), None);
-        assert_eq!(compute_import_expiry("0").unwrap(), None);
-        assert!(compute_import_expiry("abc").is_err());
         let now = unix_timestamp_now().unwrap();
-        let expires_at = now + 3_600;
-        assert!(compute_import_expiry("1").unwrap().unwrap() > now);
+        let expires_at = parse_ttl_expression("1h", now).unwrap().unwrap();
+        assert_eq!(expires_at, now + 3_600);
+        let expiry = ImportExpiry {
+            default: Some(expires_at),
+            by_file: BTreeMap::new(),
+        };
 
         let key = MasterKey::from_bytes([0x6b; 32]);
         let options = EncryptOptions {
@@ -824,7 +1137,7 @@ mod tests {
             &vault_dir,
             &source,
             options,
-            Some(expires_at),
+            &expiry,
             &mut errors,
             &Default::default(),
         );
@@ -994,7 +1307,7 @@ mod tests {
             &vault,
             &source,
             EncryptOptions::default(),
-            None,
+            &ImportExpiry::default(),
             &mut errors,
             &Default::default(),
         )

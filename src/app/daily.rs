@@ -1,3 +1,4 @@
+use super::audit;
 use super::{
     format_size, format_timestamp, import::Preview, protected_text::ProtectedText,
     unix_timestamp_now, validate_new_password_input, win_security, CipherSneakerApp,
@@ -68,6 +69,7 @@ pub(crate) struct Daily {
     pub(super) book: Book,
     unavailable: bool,
     pub(super) preview: Option<Preview>,
+    pub(super) import_error: Option<String>,
     password: Option<Password>,
     notes: bool,
     selected: usize,
@@ -265,6 +267,10 @@ impl CipherSneakerApp {
                         ));
                     }
                 }
+                self.audit_record(
+                    audit::AuditCategory::Setting,
+                    format!("Auto-close preference changed to {}.", auto_close.label()),
+                );
             }
             let mut new_file_suite = self.preferences.new_file_suite;
             ui.menu_button(
@@ -291,6 +297,43 @@ impl CipherSneakerApp {
                         ));
                     }
                 }
+                self.audit_record(
+                    audit::AuditCategory::Setting,
+                    format!("New-file cipher preference changed to {}.", new_file_suite.label()),
+                );
+            }
+            if self.master_key.is_some() {
+                let audit_label = if self.audit.warning.is_some() {
+                    format!("Audit log ({} entries) ⚠", self.audit.entries().len())
+                } else {
+                    format!("Audit log ({} entries)", self.audit.entries().len())
+                };
+                if ui.button(audit_label).clicked() {
+                    self.audit.open = !self.audit.open;
+                }
+            }
+            let mut theme = self.preferences.theme;
+            ui.menu_button(format!("Theme: {}", theme.label()), |ui| {
+                ui.label("App theme. System follows the Windows app theme and updates live.");
+                for choice in super::preferences::ThemeChoice::ALL {
+                    ui.radio_value(&mut theme, choice, choice.label());
+                }
+            });
+            if theme != self.preferences.theme {
+                self.preferences.theme = theme;
+                crate::ui::apply_theme(ui.ctx(), theme);
+                match super::preferences::save(&self.vault_dir, &self.preferences) {
+                    Ok(()) => self.preferences_warning = None,
+                    Err(error) => {
+                        self.preferences_warning = Some(format!(
+                            "Could not save app preferences: {error}. This choice applies until exit only."
+                        ));
+                    }
+                }
+                self.audit_record(
+                    audit::AuditCategory::Setting,
+                    format!("Theme preference changed to {}.", theme.label()),
+                );
             }
             ui.menu_button("Accessibility", |ui| {
                 let mut zoom = ui.ctx().zoom_factor();
@@ -299,26 +342,6 @@ impl CipherSneakerApp {
                     .changed()
                 {
                     ui.ctx().set_zoom_factor(zoom);
-                }
-                for (title, bg, fg) in [
-                    ("High contrast", egui::Color32::BLACK, egui::Color32::WHITE),
-                    ("Amber", egui::Color32::BLACK, egui::Color32::YELLOW),
-                    (
-                        "Standard",
-                        egui::Color32::from_gray(27),
-                        egui::Color32::WHITE,
-                    ),
-                ] {
-                    if ui.button(title).clicked() {
-                        let mut v = egui::Visuals::dark();
-                        if title != "Standard" {
-                            v.panel_fill = bg;
-                            v.window_fill = bg;
-                            v.override_text_color = Some(fg);
-                            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, fg);
-                        }
-                        ui.ctx().set_visuals(v);
-                    }
                 }
                 ui.label(
                     "Tab / Shift+Tab to move, Enter to activate, Ctrl+F to search, Ctrl+S to save.",
@@ -390,26 +413,114 @@ impl CipherSneakerApp {
         if self.mount.is_some() {
             return false;
         }
-        if let Some(preview) = &self.daily.preview {
+        if self.daily.preview.is_some() {
+            let mut start_import = false;
+            let mut cancel_import = false;
+            let now_for_ttl = unix_timestamp_now().unwrap_or(0);
             ui.heading("Import preview");
-            ui.label(format!(
-                "{} files • {} • {} path conflicts",
-                preview.files,
-                format_size(preview.bytes),
-                preview.conflicts.len()
-            ));
-            for name in preview.conflicts.iter().take(8) {
-                ui.label(name);
+            if let Some(preview) = self.daily.preview.as_mut() {
+                ui.label(format!(
+                    "{} files • {} • {} path conflicts",
+                    preview.files,
+                    format_size(preview.bytes),
+                    preview.conflicts.len()
+                ));
+                for name in preview.conflicts.iter().take(8) {
+                    ui.label(name);
+                }
+                if !preview.conflicts.is_empty() {
+                    ui.label("Rename conflicting paths and drop again.");
+                } else {
+                    ui.separator();
+                    ui.label(egui::RichText::new("TTL for new files").strong());
+                    ui.label("Enter a compound duration such as 2d 3h 15m 10s, or a local date such as 2026-12-31 23:59. Days, hours, minutes and seconds can be combined. Empty, 0 or never = no expiry.");
+                    ui.horizontal(|ui| {
+                        ui.label("Default TTL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.import_ttl)
+                                .hint_text("never — or 2d 3h 15m 10s — or 2026-12-31 23:59")
+                                .desired_width(430.0),
+                        );
+                    });
+                    match super::import::parse_ttl_expression(&self.import_ttl, now_for_ttl) {
+                        Ok(Some(at)) => {
+                            ui.label(format!(
+                                "Default expiry: {} (UTC). Times entered as calendar dates use your local time zone.",
+                                format_timestamp(at)
+                            ));
+                        }
+                        Ok(None) => {
+                            ui.label("Default: files do not expire unless a per-file TTL is entered below.");
+                        }
+                        Err(error) => {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("Default TTL: {error}"),
+                            );
+                        }
+                    }
+                    if !preview.file_list.is_empty() {
+                        ui.label("Per-file TTL overrides (blank inherits default; 0 or never removes expiry for that file):");
+                        egui::ScrollArea::vertical()
+                            .id_salt("import-ttl-files")
+                            .max_height(230.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for file in &mut preview.file_list {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [260.0, 20.0],
+                                            egui::Label::new(file.label.as_str()).truncate(),
+                                        );
+                                        ui.label(format_size(file.bytes));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut file.expiry_text)
+                                                .hint_text("Use default")
+                                                .desired_width(220.0),
+                                        );
+                                        if !file.expiry_text.trim().is_empty() {
+                                            if let Err(error) = super::import::parse_ttl_expression(
+                                                &file.expiry_text,
+                                                now_for_ttl,
+                                            ) {
+                                                ui.colored_label(ui.visuals().error_fg_color, "!")
+                                                    .on_hover_text(error);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    if let Some(error) = &self.daily.import_error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    if ui.button("Import and verify").clicked() {
+                        start_import = true;
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel_import = true;
+                }
             }
-            if !preview.conflicts.is_empty() {
-                ui.label("Rename conflicting paths and drop again.");
-            } else if ui.button("Import and verify").clicked() {
-                let paths = self.daily.preview.take().unwrap().paths;
-                self.import_files(&paths);
-                return true;
+            if start_import {
+                let now = unix_timestamp_now().unwrap_or(0);
+                let resolved = self.daily.preview.as_ref().map(|preview| {
+                    super::import::build_import_expiry(&self.import_ttl, &preview.file_list, now)
+                });
+                match resolved {
+                    Some(Ok(expiry)) => {
+                        let preview = self.daily.preview.take().unwrap();
+                        self.daily.import_error = None;
+                        self.import_files(&preview.paths, expiry);
+                        return true;
+                    }
+                    Some(Err(error)) => self.daily.import_error = Some(error),
+                    None => {}
+                }
             }
-            if ui.button("Cancel").clicked() {
+            if cancel_import {
                 self.daily.preview = None;
+                self.daily.import_error = None;
             }
             return true;
         }

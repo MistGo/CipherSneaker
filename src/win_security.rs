@@ -29,7 +29,7 @@
 //! is not exhaustive. The monitor is a warning system; the primary screen
 //! protection is `WDA_EXCLUDEFROMCAPTURE` on the CipherSneaker window itself.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -88,14 +88,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_L, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetWindowDisplayAffinity,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RegisterClassW,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, CREATESTRUCTW, DEVICE_NOTIFY_WINDOW_HANDLE,
-    GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESTANDBY,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WDA_EXCLUDEFROMCAPTURE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_NCCREATE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
-    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetForegroundWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW, CREATESTRUCTW,
+    DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+    PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+    WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_NCCREATE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
+    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -940,6 +940,50 @@ fn key_state_pressed(state: i16) -> bool {
     (state as u16 & 0x8001) != 0
 }
 
+/// Returns `true` when both Windows keys, either Shift key and `S` were
+/// pressed since this function was last polled. `Win+Shift+S` is reserved by
+/// Windows for the snipping overlay, so it cannot be registered as an ordinary
+/// hotkey; polling its three components distinguishes it from plain
+/// `PrintScreen`. The low "pressed since last call" bits let a quick chord be
+/// noticed even if it was released between two 100 ms monitor ticks.
+#[must_use]
+pub fn win_shift_s_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_S,
+    };
+
+    let pressed = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
+        // SAFETY: GetAsyncKeyState reads global key state for the given
+        // virtual-key code and takes no pointers.
+        key_state_pressed(unsafe { GetAsyncKeyState(i32::from(key.0)) })
+    };
+    // Query every key on every tick so a low "pressed since last call" bit
+    // cannot remain stale because an earlier `||` short-circuited it.
+    let left_win = pressed(VK_LWIN);
+    let right_win = pressed(VK_RWIN);
+    let left_shift = pressed(VK_LSHIFT);
+    let right_shift = pressed(VK_RSHIFT);
+    let s_pressed = pressed(VK_S);
+    (left_win || right_win) && (left_shift || right_shift) && s_pressed
+}
+
+/// Returns `true` when the foreground top-level window belongs to the current
+/// process. Screenshot alarms and clipboard-image clearing use this context so
+/// screenshots taken while CipherSneaker is in the background are left alone.
+#[must_use]
+pub fn foreground_window_is_current_process() -> bool {
+    // SAFETY: GetForegroundWindow takes no pointers and may return a null
+    // handle when no window is foreground.
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null() {
+        return false;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: window is a valid handle returned above and process_id is a
+    // writable output for the duration of the call.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    process_id == std::process::id()
+}
 /// Returns `true` when Caps Lock is currently toggled on.
 #[must_use]
 pub fn caps_lock_on() -> bool {
@@ -1567,18 +1611,33 @@ pub fn detect_capture_processes(
     system: &mut System,
     visible_pids: &HashSet<u32>,
 ) -> Vec<DetectedCaptureApp> {
+    scan_processes(system, visible_pids).capture
+}
+
+/// Process inventory used by the guardian status. `capture` keeps the risk-
+/// sorted subset; `running` is the sorted unique set of all process names.
+pub(crate) struct ProcessScan {
+    pub(crate) running: Vec<String>,
+    pub(crate) capture: Vec<DetectedCaptureApp>,
+}
+
+fn scan_processes(system: &mut System, visible_pids: &HashSet<u32>) -> ProcessScan {
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
-    let mut found: Vec<DetectedCaptureApp> = system
-        .processes()
-        .values()
-        .filter_map(|process| {
-            let name = process.name().to_string_lossy().into_owned();
-            let visible = visible_pids.contains(&process.pid().as_u32());
-            let risk = classify_process_name(&name, visible);
-            (risk != ProcessRisk::Harmless).then_some(DetectedCaptureApp { name, risk })
-        })
-        .collect();
+    let mut running = BTreeSet::new();
+    let mut found = Vec::new();
+    for process in system.processes().values() {
+        let name = process.name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        running.insert(name.clone());
+        let visible = visible_pids.contains(&process.pid().as_u32());
+        let risk = classify_process_name(&name, visible);
+        if risk != ProcessRisk::Harmless {
+            found.push(DetectedCaptureApp { name, risk });
+        }
+    }
 
     found.sort_by(|left, right| {
         right.risk.cmp(&left.risk).then_with(|| {
@@ -1590,7 +1649,10 @@ pub fn detect_capture_processes(
     found.dedup_by(|left, right| {
         left.risk == right.risk && left.name.eq_ignore_ascii_case(&right.name)
     });
-    found
+    ProcessScan {
+        running: running.into_iter().collect(),
+        capture: found,
+    }
 }
 
 /// What triggered a screenshot alarm.
@@ -1598,8 +1660,83 @@ pub fn detect_capture_processes(
 pub enum ScreenshotSource {
     /// `PrintScreen` (`VK_SNAPSHOT`) was pressed.
     PrintScreenKey,
+    /// The Windows `Win+Shift+S` screen-snipping shortcut was pressed while
+    /// CipherSneaker (or its just-opened capture flow) had foreground context.
+    WinShiftSKey,
     /// A bitmap-like image appeared in the clipboard.
     ClipboardImage(ClipboardImageKind),
+}
+
+/// What the guardian did about a screenshot-like observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureDisposition {
+    /// CipherSneaker was foreground: private UI was hidden and a clipboard
+    /// image was cleared when present.
+    Alerted {
+        /// Whether the clipboard image that triggered the alarm was cleared.
+        clipboard_cleared: bool,
+    },
+    /// CipherSneaker was not foreground: the observation was only recorded,
+    /// and the clipboard was left untouched.
+    IgnoredOutside,
+}
+
+/// Most recent screenshot-like observation made by the guardian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureObservation {
+    /// Observation time as Unix seconds when the system clock was available.
+    pub at_unix: Option<u64>,
+    /// What looked like a screenshot.
+    pub source: ScreenshotSource,
+    /// Whether the guardian reacted or deliberately left it alone.
+    pub disposition: CaptureDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureResponse {
+    Alert(ScreenshotSource),
+    IgnoredOutside(ScreenshotSource),
+}
+
+/// Decides whether a newly observed capture event belongs to CipherSneaker.
+/// Clipboard images are only new events on a clipboard sequence change; an
+/// image that merely already exists when the user returns to the app is not a
+/// new alarm.
+fn capture_response(
+    print_screen: bool,
+    win_shift_s: bool,
+    new_clipboard_image: Option<ClipboardImageKind>,
+    foreground_is_app: bool,
+    clipboard_belongs_to_app: bool,
+) -> Option<CaptureResponse> {
+    if !print_screen && !win_shift_s && new_clipboard_image.is_none() {
+        return None;
+    }
+    let (source, belongs) = if win_shift_s {
+        (
+            ScreenshotSource::WinShiftSKey,
+            foreground_is_app || clipboard_belongs_to_app,
+        )
+    } else if let Some(kind) = new_clipboard_image {
+        (
+            ScreenshotSource::ClipboardImage(kind),
+            foreground_is_app || clipboard_belongs_to_app,
+        )
+    } else {
+        (ScreenshotSource::PrintScreenKey, foreground_is_app)
+    };
+    Some(if belongs {
+        CaptureResponse::Alert(source)
+    } else {
+        CaptureResponse::IgnoredOutside(source)
+    })
+}
+
+fn unix_seconds_now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
 }
 
 /// Events sent from the background threat monitor to the UI.
@@ -1607,13 +1744,19 @@ pub enum ScreenshotSource {
 pub enum SecurityEvent {
     /// The set of detected capture programs changed.
     CaptureAppsChanged(Vec<DetectedCaptureApp>),
-    /// A screenshot attempt was detected and an attempt was made to clear the
-    /// clipboard.
+    /// A screenshot attempt involving foreground CipherSneaker was detected
+    /// and an attempt was made to clear a clipboard image.
     ScreenshotDetected {
         /// What triggered the alarm.
         source: ScreenshotSource,
         /// `true` if the clipboard was successfully emptied.
         clipboard_cleared: bool,
+    },
+    /// A screenshot-like action happened while another window was foreground.
+    /// No clipboard content was cleared and no private UI was hidden.
+    CaptureIgnoredOutside {
+        /// What looked like a screenshot.
+        source: ScreenshotSource,
     },
     /// A non-fatal monitor error (for example, the clipboard stayed busy).
     MonitorError(String),
@@ -1623,7 +1766,10 @@ pub enum SecurityEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityState {
     capture_apps: Vec<DetectedCaptureApp>,
+    running_processes: Vec<String>,
+    last_process_scan_at: Option<u64>,
     screenshot_alert: Option<ScreenshotSource>,
+    last_capture: Option<CaptureObservation>,
     last_error: Option<String>,
 }
 
@@ -1641,6 +1787,26 @@ impl SecurityState {
     #[must_use]
     pub fn screenshot_alert(&self) -> Option<ScreenshotSource> {
         self.screenshot_alert
+    }
+
+    /// Every unique process name from the last inventory, sorted for stable
+    /// display. This is local session state and is never written to disk.
+    #[must_use]
+    pub fn running_processes(&self) -> &[String] {
+        &self.running_processes
+    }
+
+    /// Unix time of the most recent process inventory.
+    #[must_use]
+    pub fn last_process_scan_at(&self) -> Option<u64> {
+        self.last_process_scan_at
+    }
+
+    /// Most recent screenshot-like event, including deliberately ignored
+    /// background screenshots, or `None` before any observation this session.
+    #[must_use]
+    pub fn last_capture_observation(&self) -> Option<CaptureObservation> {
+        self.last_capture
     }
 
     /// Most recent non-fatal monitor error, if any.
@@ -1775,7 +1941,11 @@ fn monitor_loop(
         }
     };
     let mut known_apps: Vec<DetectedCaptureApp> = Vec::new();
+    let mut known_running: Vec<String> = Vec::new();
+    let mut last_clipboard_sequence = clipboard_sequence();
     let mut last_process_scan: Option<Instant> = None;
+    let mut last_app_foreground_at: Option<Instant> = None;
+    let mut pending_capture_for_app: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -1784,44 +1954,103 @@ fn monitor_loop(
         {
             last_process_scan = Some(now);
             let visible_pids = visible_window_process_ids();
-            let apps = detect_capture_processes(&mut system, &visible_pids);
-            if apps != known_apps {
-                known_apps = apps.clone();
-                lock_state(state).capture_apps = apps.clone();
-                let _ = sender.send(SecurityEvent::CaptureAppsChanged(apps));
+            let scan = scan_processes(&mut system, &visible_pids);
+            let apps_changed = scan.capture != known_apps;
+            let running_changed = scan.running != known_running;
+            if apps_changed || running_changed {
+                known_apps = scan.capture.clone();
+                known_running = scan.running.clone();
+                let mut current = lock_state(state);
+                current.capture_apps = scan.capture;
+                current.running_processes = scan.running;
+                current.last_process_scan_at = unix_seconds_now();
+                drop(current);
+                if apps_changed {
+                    let _ = sender.send(SecurityEvent::CaptureAppsChanged(known_apps.clone()));
+                }
                 wake();
+            } else {
+                lock_state(state).last_process_scan_at = unix_seconds_now();
             }
         }
 
+        let foreground_is_app = foreground_window_is_current_process();
+        if foreground_is_app {
+            last_app_foreground_at = Some(now);
+        }
         let print_screen = print_screen_pressed();
+        let win_shift_s = win_shift_s_pressed();
+        let hotkey_has_app_context = win_shift_s
+            && (foreground_is_app
+                || last_app_foreground_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) <= Duration::from_millis(300)
+                }));
+        if hotkey_has_app_context {
+            pending_capture_for_app = Some(now);
+        }
+        if pending_capture_for_app
+            .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(60))
+        {
+            pending_capture_for_app = None;
+        }
         let sequence = clipboard_sequence();
         let clipboard_kind = clipboard_image_kind();
+        let new_clipboard_image = (sequence != last_clipboard_sequence)
+            .then_some(clipboard_kind)
+            .flatten();
+        last_clipboard_sequence = sequence;
+        let clipboard_belongs_to_app =
+            new_clipboard_image.is_some() && pending_capture_for_app.is_some();
+        if new_clipboard_image.is_some() {
+            pending_capture_for_app = None;
+        }
 
-        if print_screen || clipboard_kind.is_some() {
-            let source = match clipboard_kind {
-                Some(kind) => ScreenshotSource::ClipboardImage(kind),
-                None => ScreenshotSource::PrintScreenKey,
-            };
+        if let Some(response) = capture_response(
+            print_screen,
+            win_shift_s,
+            new_clipboard_image,
+            foreground_is_app,
+            clipboard_belongs_to_app,
+        ) {
+            let at_unix = unix_seconds_now();
+            match response {
+                CaptureResponse::Alert(source) => {
+                    let clear_result = if new_clipboard_image.is_some() {
+                        clear_matching(sequence)
+                    } else {
+                        Ok(false)
+                    };
+                    let clipboard_cleared = matches!(clear_result, Ok(true));
+                    if let Err(error) = clear_result {
+                        let message = format!("clipboard could not be cleared: {error}");
+                        lock_state(state).last_error = Some(message.clone());
+                        let _ = sender.send(SecurityEvent::MonitorError(message));
+                    }
 
-            let clear_result = if clipboard_kind.is_some() {
-                clear_matching(sequence)
-            } else {
-                Ok(false)
-            };
-            let clipboard_cleared = matches!(clear_result, Ok(true));
-            if let Err(error) = clear_result {
-                let message = format!("clipboard could not be cleared: {error}");
-                lock_state(state).last_error = Some(message.clone());
-                let _ = sender.send(SecurityEvent::MonitorError(message));
-                wake();
+                    let mut current = lock_state(state);
+                    current.screenshot_alert = Some(source);
+                    current.last_capture = Some(CaptureObservation {
+                        at_unix,
+                        source,
+                        disposition: CaptureDisposition::Alerted { clipboard_cleared },
+                    });
+                    drop(current);
+                    let _ = sender.send(SecurityEvent::ScreenshotDetected {
+                        source,
+                        clipboard_cleared,
+                    });
+                    wake();
+                }
+                CaptureResponse::IgnoredOutside(source) => {
+                    lock_state(state).last_capture = Some(CaptureObservation {
+                        at_unix,
+                        source,
+                        disposition: CaptureDisposition::IgnoredOutside,
+                    });
+                    let _ = sender.send(SecurityEvent::CaptureIgnoredOutside { source });
+                    wake();
+                }
             }
-
-            lock_state(state).screenshot_alert = Some(source);
-            let _ = sender.send(SecurityEvent::ScreenshotDetected {
-                source,
-                clipboard_cleared,
-            });
-            wake();
         }
 
         sleep_interruptible(stop, MONITOR_POLL_INTERVAL);
@@ -1888,6 +2117,52 @@ pub(crate) fn normalize_file_timestamps(
     // `time` is a valid FILETIME for the entire call. Windows accepts an
     // attribute-only handle for SetFileTime.
     unsafe { SetFileTime(handle, Some(&time), Some(&time), Some(&time)) }.map_err(io::Error::other)
+}
+
+/// Converts validated local wall-clock components to Unix seconds using the
+/// current Windows time-zone rules (including daylight-saving transitions).
+///
+/// # Errors
+///
+/// Returns a message if Windows rejects the local time or it predates the Unix
+/// epoch.
+pub(crate) fn local_datetime_to_unix(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+) -> Result<u64, String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+
+    let local = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDayOfWeek: 0,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        wMilliseconds: 0,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut file_time = FILETIME::default();
+    // SAFETY: both times are valid initialized SYSTEMTIME values and the
+    // output pointers refer to live local variables. Passing None uses the
+    // current system time-zone information.
+    unsafe { TzSpecificLocalTimeToSystemTime(None, &local, &mut utc) }
+        .map_err(|error| format!("Windows rejected this local date/time: {error}"))?;
+    // SAFETY: utc is a valid SYSTEMTIME returned above and file_time is a
+    // writable FILETIME output.
+    unsafe { SystemTimeToFileTime(&utc, &mut file_time) }
+        .map_err(|error| format!("Could not convert the local date/time: {error}"))?;
+    let ticks = (u64::from(file_time.dwHighDateTime) << 32) | u64::from(file_time.dwLowDateTime);
+    let unix_ticks = ticks
+        .checked_sub(116_444_736_000_000_000)
+        .ok_or_else(|| "The date must be on or after 1970-01-01.".to_owned())?;
+    Ok(unix_ticks / 10_000_000)
 }
 
 pub(crate) fn file_version(file: &std::fs::File) -> Option<FileVersion> {
@@ -2198,6 +2473,73 @@ mod tests {
         assert!(!key_state_pressed(0));
         assert!(!key_state_pressed(0x0002));
         assert!(!key_state_pressed(!0x8001u16 as i16));
+    }
+
+    #[test]
+    fn screenshot_events_require_foreground_context_for_an_alarm() {
+        assert_eq!(capture_response(false, false, None, true, false), None);
+        assert_eq!(capture_response(false, false, None, false, false), None);
+        assert_eq!(
+            capture_response(true, false, None, true, false),
+            Some(CaptureResponse::Alert(ScreenshotSource::PrintScreenKey))
+        );
+        assert_eq!(
+            capture_response(true, false, None, false, false),
+            Some(CaptureResponse::IgnoredOutside(
+                ScreenshotSource::PrintScreenKey
+            ))
+        );
+        assert_eq!(
+            capture_response(false, false, Some(ClipboardImageKind::Png), true, false),
+            Some(CaptureResponse::Alert(ScreenshotSource::ClipboardImage(
+                ClipboardImageKind::Png
+            )))
+        );
+        assert_eq!(
+            capture_response(false, false, Some(ClipboardImageKind::Dib), false, false),
+            Some(CaptureResponse::IgnoredOutside(
+                ScreenshotSource::ClipboardImage(ClipboardImageKind::Dib)
+            ))
+        );
+        assert_eq!(
+            capture_response(false, false, Some(ClipboardImageKind::Png), false, true),
+            Some(CaptureResponse::Alert(ScreenshotSource::ClipboardImage(
+                ClipboardImageKind::Png
+            )))
+        );
+        assert_eq!(
+            capture_response(false, true, None, true, false),
+            Some(CaptureResponse::Alert(ScreenshotSource::WinShiftSKey))
+        );
+        assert_eq!(
+            capture_response(false, true, None, false, false),
+            Some(CaptureResponse::IgnoredOutside(
+                ScreenshotSource::WinShiftSKey
+            ))
+        );
+        assert_eq!(
+            capture_response(false, true, None, false, true),
+            Some(CaptureResponse::Alert(ScreenshotSource::WinShiftSKey))
+        );
+        let _ = foreground_window_is_current_process();
+        let _ = win_shift_s_pressed();
+    }
+
+    #[test]
+    fn process_inventory_contains_all_unique_names_and_capture_subset() {
+        let mut system = System::new().unwrap();
+        let scan = scan_processes(&mut system, &HashSet::new());
+        assert!(
+            !scan.running.is_empty(),
+            "the current process must be present"
+        );
+        let mut sorted = scan.running.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, scan.running);
+        for app in &scan.capture {
+            assert!(scan.running.contains(&app.name));
+        }
     }
 
     #[test]

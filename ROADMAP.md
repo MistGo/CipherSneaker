@@ -5,11 +5,11 @@ before 1.0 and in what order. [IDEAS.md](IDEAS.md) is an archive of deferred
 ideas; [RESEARCH.md](RESEARCH.md) contains research notes. Neither is a release
 commitment.
 
-**Status (2026-12-24, Stage C implemented):** Stages A and B are complete for
-the practical baseline described below. Stage C is complete in the working
-tree with the four selected capabilities and their host-side automated checks.
-Stages D and E are open. There is no tagged stable release and the format is
-not frozen yet.
+**Status (2026-12-24, Stage C and follow-up implemented):** Stages A and B are
+complete for the practical baseline described below. Stage C and the post-C
+usability/guardian/audit follow-up are complete in the working tree with
+host-side automated checks. Stages D and E are open. There is no tagged stable
+release and the format is not frozen yet.
 
 ## 1. What we are building
 
@@ -131,10 +131,34 @@ migration layer before 1.0. Large-folder deletion runs in the background with
 progress and between-file cancellation; lock/close join it. Suite 2 is the
 only new cipher; no speed claim is made. D and E remain open.
 
+**Post-C follow-up and its second UI feedback pass are complete in the working
+tree.** The Text Editor paints visible logical line numbers in a non-selected
+gutter and shares a black code canvas with Secure Viewer text. Import TTL
+accepts compound durations (`2d 3h 10s`) or local calendar dates and supports
+per-file overrides in the preview. `Win+Shift+S` from CipherSneaker's
+foreground context is detected immediately via the chord as well as its later
+clipboard image; unrelated background screenshots remain untouched. The
+coloured guardian bar exposes protection health, processes, last observation
+and advice. The bounded encrypted Audit Log remains viewable from the toolbar.
+The app follows the Windows light/dark app theme live and stores an explicit
+System/Light/Dark choice; semantic colours, alert fills and panel backgrounds
+adapt. Initial recovery-code setup is two-phase: show/save once, then a
+verification-only screen with no code and no reveal/copy/save buttons. D and E
+still remain open.
+
+**Follow-up viewer pass is complete in the working tree.** Unknown binary
+entries now open in a read-only, authenticated range-read **HEX viewer**, and
+the explorer offers **HEX** explicitly for any file. Text/source previews add
+Auto-detect plus manual UTF-8, Windows-1251, CP866, KOI8-R, KOI8-U,
+Windows-1252 and UTF-16 LE/BE decoding. The original encrypted bytes are never
+rewritten by viewing; the editor remains UTF-8-only. Image-format expansion,
+archive-tree browsing and Kuznyechik remain unimplemented by user priority.
+
 **Stage D is open.** There is no standalone public threat model yet, and
 ordinary-user documentation, plain-language status and confirmations are not
-complete. Recovery-copy confirmation UX is implemented and manually exercised,
-but the broader stage is not done and must cover the Stage C capabilities.
+complete. The initial recovery-code confirmation UX is now two-phase and
+covered by host checks, but the broader stage is not done and must cover the
+Stage C capabilities.
 
 **Stage E is open.** CI runs formatting, clippy, tests, rustdoc, a sealed
 Windows release build and uploads that build as a GitHub Actions artifact for
@@ -144,11 +168,12 @@ format freeze remain open.
 
 ### Last verified code build
 
-On 2026-12-24, after the Stage C implementation, the working tree passed:
+On 2026-12-25, after Stage C, the post-C follow-up, the second UI feedback
+pass and the HEX/encoding viewer pass, the working tree passed:
 
 - `cargo fmt --all -- --check`;
 - `cargo clippy --all-targets --locked -- -D warnings`;
-- `cargo test --locked`: **161 passed** (114 library, 9 auth, 9 crypto,
+- `cargo test --locked`: **177 passed** (130 library, 9 auth, 9 crypto,
   1 power-notification, 6 Stage C format/data-metadata/background-deletion
   integration, 20 vault-format integration, 2 independent v2 vectors; no
   failures or ignored tests);
@@ -158,13 +183,16 @@ On 2026-12-24, after the Stage C implementation, the working tree passed:
 
 These are host automated checks. The historical Stage A/B manual evidence
 below was produced with earlier builds and is not re-labelled as Stage C
-evidence. A fresh local optimized build was sealed at
-`target/release/CipherSneaker.exe`: 13,509,160 bytes, SHA-256
-`d44d9de17c2019b21d900deb50452697fe704d9e59e444098a3384dcd99a4736`.
-It is an unsigned local artifact, not a signed release, and it was not copied
-over the older `Documents\CipherSneaker.exe`. Stage C did not change the
-declared keyboard/UI flows, but no fresh interactive walkthrough of the New
-files menu or a large-folder UI deletion was performed in this pass; those
+evidence. A fresh local optimized build of the HEX/encoding pass was sealed at
+`target/followup/release/CipherSneaker.exe`: 13,941,800 bytes, SHA-256
+`100889c4215f819862a7a32e0f2cf91e1d0738b92ab96f08c6ea68aa9e32a9d9`.
+The older `target/release/CipherSneaker.exe` was still running during that
+build and was deliberately left untouched. The new artifact is unsigned, is
+not a signed release, and was not copied over `Documents\CipherSneaker.exe`.
+The editor gutter, TTL expression/per-file controls, guardian hover report,
+audit viewer, screenshot context, theme switching, verification-only recovery
+screen, HEX viewer and legacy text decoding passed host automated checks, but
+no fresh interactive GUI walkthrough was performed in this pass; those checks
 remain for the D/E manual matrix. The repository has no independent security
 review yet.
 
@@ -425,20 +453,104 @@ and user-facing documentation states the new behaviour and remaining limits. —
 Met in the working tree by automated host checks listed below; no independent
 external review, manual Windows 10/11 matrix or signed release is claimed.
 
+### Post-C follow-up. Usability, contextual guardian and audit history
+
+- [x] **Text editor line numbers.** Logical line numbers are painted from the
+  actual egui galley rows into the left gutter, so wrapped visual rows do not
+  become new logical lines and trailing/empty lines are counted. The first
+  implementation clipped the numbers to the inner text rect (which excludes
+  the gutter); they are now clipped to the full widget rect, use fixed light
+  gutter text on the shared black code canvas, and are visible in both themes.
+- [x] **Flexible TTL and per-file overrides.** The default and each preview file
+  accept compound whole-number durations (`2d 3h 15m 10s`, also full unit
+  words) or local-calendar dates (`YYYY-MM-DD HH:MM[:SS]`, date-only end of
+  day, dotted day-first form). Blank inherits, `0`/`never` disables expiry for
+  that file. Days/hours/minutes/seconds combine; invalid dates/times, past
+  dates and overflow are rejected. Directory markers follow the batch default.
+  Tests cover every unit, mixed expressions, date parsing and per-file
+  inheritance/overrides.
+- [x] **Contextual screenshot alarms, including `Win+Shift+S`.** The monitor
+  records a clipboard image only when the clipboard sequence changes. It alarms
+  and clears in CipherSneaker's foreground context, and also when the
+  `Win+Shift+S` chord is observed there; the pending capture context survives
+  the snipping overlay taking foreground long enough to associate its new
+  clipboard image (60 s bound). Background screenshots from other apps remain
+  ignored and their clipboard content untouched. Pure tests cover PrintScreen,
+  the Win+Shift+S chord, clipboard ownership and background classification.
+- [x] **Useful guardian status.** Hovering the coloured bar shows capture
+  protection health, monitor health, alarm state, last observation and its
+  disposition, capture-tool risk, sorted unique running process names, last
+  process scan time, private clipboard state and targeted advice. Process
+  inventory stays in session memory only. The monitor records the complete
+  process inventory in addition to its risk-filtered capture subset.
+- [x] **Encrypted local Audit Log.** `.ciphersneaker-audit-log` is a bounded
+  (500-entry) encrypted archive under an HKDF-derived subkey. It records
+  successful unlock/lock, selected background operation starts and results,
+  deletion scheduling/results, document saves, export starts, screenshot
+  alarms, preference changes and user clears. The toolbar opens a newest-first
+  viewer with confirmed clear and explicit damaged-log reset. It excludes
+  keystrokes, credential/password/recovery material, file and clipboard
+  contents, previews, failed unlock attempts and ignored background captures.
+  It is not tamper-proof, is not a backup, and is not included in backups.
+  Unit tests cover encrypted roundtrip, wrong-key rejection, bounded retention
+  and reload. README explains its useful purpose and limits.
+- [x] **Secure Viewer and editor code canvas.** Secure Viewer text now sits on
+  the same fixed black padded surface with light monospace text as the editor,
+  independent of the surrounding window theme.
+- [x] **Theme adaptation.** The forced dark visuals were removed. Preferences
+  store System (default), Light or Dark; **Theme** applies it immediately.
+  System follows Windows and live theme changes through egui. All semantic
+  warning/error/success/info text, panel backgrounds and alert panel fills are
+  theme-aware; only the guardian's coloured status strip and fixed code
+  canvases keep intentional fixed colours. Unit tests cover theme preference
+  roundtrip and explicit Light/Dark switching.
+- [x] **Verification-only recovery confirmation.** Initial setup now shows a
+  one-time **Save recovery code** screen with Copy / Save as TXT and an
+  explicit continue button. The following screen contains only the
+  verification input (and TOTP confirmation when enabled), no recovery code
+  text and no reveal/copy/save buttons. Returning to the password step discards
+  that code and generates a new one. The separate recovery-reset flow retains
+  its existing timed-reveal protection.
+
+### Viewer pass. HEX fallback and legacy text encodings
+
+- [x] **Read-only HEX viewer.** Any explorer file has an explicit **HEX**
+  action; unknown binary previews automatically fall back to it, while a
+  UTF-8/BOM-labelled UTF-16 unknown extension still opens as text. The viewer
+  uses authenticated 4096-byte range-read pages, zero-padded offsets, grouped
+  hex bytes, and an ASCII column with `.` for non-printable bytes and spaces
+  for unused trailing columns. Previous/Next page, byte-range labels and
+  decimal or `0x`-hex offset jumps are available. Text is non-wrapping,
+  read-only and non-selectable. The page is stored in `ViewerText` protected
+  storage and joins text in screenshot-alarm hiding/DPAPI sealing and
+  **Show again** unsealing. Unit tests cover exact formatting, offsets,
+  invalid/out-of-range input, and encrypted multi-page binary reads.
+- [x] **Legacy and Unicode text decoding.** Text viewer pages can be decoded as
+  UTF-8/ASCII, UTF-16 LE/BE, Windows-1251, CP866/IBM866, KOI8-R, KOI8-U or
+  Windows-1252, selected by Auto-detect or manually in the viewer. Detection
+  uses BOM/valid-UTF-8 checks first and the maintained `chardetng` statistical
+  detector for text-declared legacy files; decoding uses `encoding_rs`.
+  Legacy auto-detection is intentionally not applied to unknown binary
+  extensions. Page boundaries do not split UTF-8 sequences or UTF-16 surrogate
+  pairs, UTF-8/UTF-16 BOMs are consumed on the first page, and original bytes
+  stay unchanged. Tests cover each listed Cyrillic encoding, UTF-8/UTF-16 BOMs,
+  cross-page surrogate pairs, odd trailing UTF-16 bytes, invalid page
+  boundaries and encrypted Windows-1251 text end to end. README documents
+  heuristic and BOM-less limitations.
+
 ### Stage D. A clear product and documentation
 
 - [ ] **Public threat model and security notes (`SECURITY.md`).** README and
   ROADMAP contain the current technical model and limits, but no standalone
   plain-language public threat model has been published.
 - [ ] **First-time vault creation and recovery understandable without technical
-  articles; warn where to keep keyfile/recovery code.** Progress: the saved-copy
-  confirmation replaced the old self-attestation. Reveal, Copy or successful
-  TXT save starts a 30-second timer; Copy waits until the private clipboard has
-  cleared. The code hides, and the canonicalized input (case/space/hyphen
-  insensitive) must match before Create/Save enables for setup and reset. Unit
-  tests cover gating, wrong and correct input, and refusal before confirmation.
-  A manual sealed-build UI walkthrough exercised this flow. Broader onboarding
-  and explanatory wording remain.
+  articles; warn where to keep keyfile/recovery code.** Progress: initial setup
+  uses a one-time save screen followed by a verification-only screen with no
+  recovery code and no reveal/copy/save buttons; going back discards the code.
+  The canonicalized input (case/space/hyphen insensitive) must match before
+  Save enables. The separate recovery-reset flow keeps the timed reveal and
+  wait. Unit tests cover wrong/correct input and refusal before confirmation.
+  Broader onboarding and explanatory wording remain.
 - [ ] **Plain-language protection status and confirmations.** The security bar
   already reports integrity, capture state/warnings, hibernation/pagefile,
   clipboard, display watch, policy fallback and session/notification failures;
@@ -455,7 +567,7 @@ understand the protection boundaries without a developer.
 ### Stage E. Readiness for the 1.0 release
 
 - [ ] **Automated primary-scenario tests and manual matrix on supported Windows
-  10/11; separate optional WinFsp check.** Progress: 145 automated tests pass,
+  10/11; separate optional WinFsp check.** Progress: 165 automated tests pass,
   including native WinFsp on the host and WinFsp 2.2.26323 in a clean Windows 11
   Sandbox; Windows 10 and the full final manual matrix remain.
 - [ ] **Dependency audit in CI.** CI runs fmt/clippy/tests/rustdoc/release build

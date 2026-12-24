@@ -27,7 +27,10 @@ or Chromium.
 - **Vault Explorer.** Collapsible directory tree built from encrypted virtual
   paths (folders first, directories start collapsed). Drag-and-drop files and
   folders for recursive import with empty-directory markers, import preview,
-  compression toggle with saved-bytes statistics and optional TTL in days.
+  compression toggle with saved-bytes statistics and an optional TTL. The
+  import preview accepts compound durations such as `2d 3h 15m 10s` or a local
+  calendar date such as `2026-12-31 23:59`, and lets every file override the
+  batch default (including `never`/`0`).
   Export files or directory trees with AEAD/SHA-256 verification, edit text in
   the internal editor, open **History**, and best-effort zero-overwrite delete.
   Large deletions run in the background with byte progress and cancel only
@@ -43,20 +46,37 @@ or Chromium.
 - **Read-only and Work sessions.** Choose Built-in explorer (default),
   Read-only drive or Work session before unlocking. Read-only mode blocks
   mutations and hides expired entries without purging them.
-- **Secure Viewer.** PNG, JPEG, WebP, UTF-8 text/source files and PDF. Text of
-  any size is paged through authenticated 1 MiB range reads; unknown
-  extensions are detected from content. Text pages show IDE-style line numbers
-  that continue correctly across page boundaries (including a line split between
-  pages), and the header shows the visible line range. The text area is a
-  bounded vertical scroll area: mouse wheel, Arrow Up/Down, Page Up/Down, Home
-  and End work, and changing pages returns to the top. PDF pages render on
-  demand. Images and PDFs are decrypted into memory as a whole. Text selection
-  in the viewer is disabled.
+- **Secure Viewer.** Built-in previews cover PNG, JPEG, WebP, PDF, text/source
+  files and a read-only **HEX viewer** for everything else. Opening an unknown
+  binary file now shows its bytes instead of refusing the preview; the **HEX**
+  action in the explorer opens any file in that view. Each 4096-byte page has
+  zero-padded offsets, grouped hexadecimal bytes and a printable-ASCII column;
+  Previous/Next page and decimal or `0x`-hex offset jumps work for files of any
+  size. Pages are loaded with authenticated range reads and no wrapping or
+  selection; **Show again** restores a page sealed by a screenshot alarm.
+  Text pages show IDE-style line numbers that continue across page boundaries,
+  and the header shows the visible line range. Text uses authenticated 1 MiB
+  pages with Auto-detect or a manual **Character encoding** selection: UTF-8
+  (including ASCII), Windows-1251, CP866/IBM866, KOI8-R, KOI8-U, Windows-1252,
+  UTF-16 LE and UTF-16 BE. Auto-detect handles valid UTF-8, UTF-16 BOMs and
+  legacy guesses from a leading sample; the selection can be changed without
+  altering the stored file and the active decoded encoding is shown. Legacy
+  detection is a heuristic, not proof, and BOM-less UTF-16 may need a manual
+  choice. Unknown extensions are sniffed as UTF-8 text or a UTF-16 BOM; other
+  binary-looking unknown extensions open as HEX. Text and HEX areas are bounded
+  vertical scroll areas with mouse wheel, Arrow Up/Down, Page Up/Down, Home and
+  End; changing pages returns to the top. PDF pages render on demand. Images
+  and PDFs are decrypted into memory as a whole. Text selection in the viewer
+  is disabled. Text and HEX are drawn on the same fixed black code canvas with
+  light monospace text as the editor, in both themes.
 - **Internal Text Editor.** Creates and edits UTF-8 text files in memory by
   content, regardless of extension/MIME type. Saves encrypt atomically into
   `.vault`; the editable buffer lives directly in page-locked protected memory,
   is zeroized on close/lock, and is temporarily encrypted in place with Windows
-  DPAPI while hidden by a screenshot alarm.
+  DPAPI while hidden by a screenshot alarm. A visible non-selectable gutter
+  shows logical line numbers (wrapped visual rows do not receive extra
+  numbers); the editing surface uses the same fixed black code canvas and
+  light text in both themes.
 - **Document history and Crash Recovery.** The newest 10 snapshots (up to
   32 MiB combined container bytes) per document, named checkpoints, encrypted
   `.csversions-*` archives and restore with confirmation. Encrypted
@@ -89,7 +109,24 @@ or Chromium.
 - **Windows protection.** `WDA_EXCLUDEFROMCAPTURE`, background threat/screenshot
   monitor, locking on sleep, hibernation, session lock and display-off events,
   idle auto-lock, Panic Lock, secure clipboard and executable SHA-256 integrity
-  check.
+  check. The screenshot alarm reacts to `PrintScreen`, `Win+Shift+S` initiated
+  in CipherSneaker and new clipboard images in that app's context; unrelated
+  background screenshots are observed but left untouched. Hover over the
+  coloured guardian bar for a full report with
+  running programs, capture tools, last scan and screenshot-like activity,
+  plus context-specific advice.
+- **Adaptive theme.** CipherSneaker follows the Windows light/dark app theme
+  live by default. The **Theme** menu can instead lock it to Light or Dark; the
+  choice is saved in app preferences. Panels, warnings, error/success colours
+  and alert boxes are selected from the active theme instead of assuming a dark
+  background. Code canvases (editor and Secure Viewer) remain deliberately
+  black with light text in both themes.
+- **Audit Log.** An encrypted local journal of selected actions: successful
+  vault unlocks and locks, background operations, document saves, export
+  starts, screenshot alarms, preference changes and explicit audit clears.
+  Open **Audit log** in the toolbar to read newest-first entries or clear the
+  history. It is bounded to 500 recent entries and is not a tamper-proof
+  security control; its precise coverage and limits are documented below.
 
 ## Security model
 
@@ -163,16 +200,18 @@ salt and cost, key-file flag, password/recovery wraps, TOTP flag and (when
 enabled) the sealed TOTP secret. It never stores the password, key file, master
 key, recovery code or failed-attempt state.
 
-- **Recovery code** is always generated at setup. The code stays hidden until
-  the user chooses Reveal, Copy, or Save as TXT. Any of those actions starts a
-  30-second waiting period; for Copy the private clipboard must also have been
-  cleared first. CipherSneaker then hides the code and requires the user to
-  type it from the saved copy. Only a matching normalized code enables vault
-  creation (case, spaces and hyphens are ignored by the parser).
-  The same confirmed-saved-copy flow protects a replacement code during
-  recovery reset. Wrong confirmation input is a local retry, not an unlock
-  attempt. A plaintext TXT remains the weakest storage option and keeps its
-  warning.
+- **Recovery code** is always generated at setup. Initial setup has a
+  **Save recovery code** screen that shows the code once with Copy and Save as
+  TXT actions, and an explicit **I saved it — continue to verification**
+  button. After that button the code is hidden and cannot be reopened: the
+  verification-only screen contains the recovery-code input and confirmation
+  controls, but no code text, reveal button, copy button or save button. Only
+  a matching normalized code enables vault creation (case, spaces and hyphens
+  are ignored by the parser). Going back to the password step discards that
+  code and generates a new one next time.
+  The replacement code during recovery reset retains its separate timed-reveal
+  flow. Wrong confirmation input is a local retry, not an unlock attempt. A
+  plaintext TXT remains the weakest storage option and keeps its warning.
 - **TOTP toggle.** Disabling requires a current code and removes the sealed
   secret. Enabling generates a new secret, shows a QR code and requires
   confirming the first code.
@@ -244,18 +283,44 @@ key, recovery code or failed-attempt state.
   erase memory Windows writes to those files. Disabling hibernation and fully
   powering off reduce that exposure but do not erase images already written.
   The warning is informational and does not claim to prevent the write.
-- The background monitor checks `PrintScreen` and clipboard image formats
-  (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, `PNG`) every **100 ms**, and scans
+- The background monitor checks `PrintScreen`, the `Win+Shift+S` chord and
+  clipboard image formats (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, `PNG`) every
+  **100 ms**, and scans
   processes every **1.5 s** (dangerous capture tools; medium built-in Windows
   components only with a visible non-cloaked window). Events wake the UI
-  immediately instead of waiting for the next repaint.
-- On detection the monitor tries to clear the clipboard image if unchanged and
-  hides Secure Viewer, internal editor text, Secure Notes, setup/TOTP secrets
-  and recovery previews. Viewer text, editor text, Secure Notes drafts/history
-  and the password-change form are also DPAPI-sealed in memory until **Show
-  again** restores them. Other credential inputs remain pinned but are not
-  DPAPI-sealed on this alarm. The crash-recovery preview is discarded and must
-  be requested again.
+  immediately instead of waiting for the next repaint. Each scan also records
+  the sorted unique process names for the guardian hover report; that list is
+  local session state and is never written to the audit log or other disk file.
+- **Context matters.** `PrintScreen`, or a new clipboard image when the
+  clipboard sequence changes, raises the alarm and clears that clipboard image
+  only while a CipherSneaker window is foreground. `Win+Shift+S` is reserved by
+  Windows and cannot be registered as a normal hotkey, so the monitor polls its
+  Windows/Shift/S components; when the chord is observed while CipherSneaker
+  is foreground (or just became covered by the snipping overlay), it raises the
+  alarm immediately and remembers for 60 seconds that the resulting new
+  clipboard image belongs to that capture flow. Other hotkeys and new clipboard
+  images from another foreground app are recorded as ignored observations
+  without clearing the clipboard or hiding anything. A clipboard image that
+  already existed before focus returns is not treated as a new capture.
+  Capture exclusion still protects CipherSneaker's own window pixels when it
+  is behind another window.
+- On a foreground alarm the monitor tries to clear the triggering clipboard
+  image if unchanged and hides Secure Viewer, internal editor text, Secure
+  Notes, setup/TOTP secrets and recovery previews. Viewer text, HEX pages,
+  editor text, Secure Notes drafts/history and the password-change form are also
+  DPAPI-sealed in memory until **Show again** restores them. Other credential
+  inputs remain pinned but are not DPAPI-sealed on this alarm. The
+  crash-recovery preview is discarded and must be requested again.
+- The coloured top bar is a guardian status with hover details. Its report
+  shows capture-exclusion state, monitor health, active alarm, the latest
+  screenshot-like observation and whether it was acted on or ignored as
+  background activity, capture-capable programs, all unique running process
+  names from the latest inventory, the scan time, clipboard state and
+  protection warnings. It gives short advice based on those conditions (for
+  example lock now, restart after a monitor failure, avoid hibernation, or
+  update memory/display settings), and explicitly states that camera/hardware
+  capture and a compromised account are outside its boundary. The process
+  names and advice are visible only while the app window is displayed.
 - Independent of the event-driven locks above, auto-lock triggers after 5
   minutes idle or on window minimize. Normal window close stops a running job,
   saves notes, clears private state and clipboard through the shutdown path,
@@ -274,6 +339,37 @@ key, recovery code or failed-attempt state.
   shutdown retries a still-pending private-clipboard clear. The choice is stored without
   secrets in `.ciphersneaker-preferences.json`; invalid or oversized contents
   fall back to the 30-minute default and show a warning.
+
+### Audit log
+
+The local **Audit log** (`.ciphersneaker-audit-log`) is a bounded, encrypted
+journal for the user: it helps reconstruct what happened in a session, review
+when the vault was unlocked or locked, see what actions were started or
+completed, and check whether the foreground screenshot alarm was raised.
+It is not an authorization mechanism and does not attribute actions to a
+specific person: anyone who can use the unlocked vault can perform the same
+actions. Failed unlock attempts are not written to it because the encrypted log
+cannot be opened without the master key; existing failed-attempt throttling
+state remains separate.
+
+- Entries are selected at explicit call sites: successful unlock/lock,
+  background-operation start, completion/failure/cancel messages, deletion
+  scheduling and results, document saves, export starts, screenshot alarms
+  and preference changes. Preview rendering, keystrokes, file contents,
+  clipboard content, passwords, recovery codes, key material and ignored
+  background screenshots are not logged.
+- The archive is encrypted and authenticated with a subkey derived from the
+  vault master key. It uses the current vault container format, so its size is
+  padded and its external timestamp normalised. The number of entries is
+  capped at 500; older entries are discarded. Plaintext entries exist in
+  memory only while the vault is unlocked and are wiped on lock/close.
+- **Audit log** opens a newest-first viewer. You can clear previous entries
+  after confirmation (one "cleared" marker remains), or explicitly reset a
+  damaged/unreadable log. A corrupt log is never overwritten automatically.
+- It is deliberately **not a tamper-evident or external audit trail**. Any
+  process that can obtain the unlocked key can read, rewrite or delete it, and
+  the log file is not included in backups. For reliable external investigation
+  use an append-only destination outside the vault and Windows account.
 
 ### Integrity and recovery
 
@@ -329,6 +425,7 @@ key, recovery code or failed-attempt state.
 | `.ciphersneaker-move` | Encrypted move transaction journal |
 | `.ciphersneaker-notes` | Encrypted Secure Notes and favorites |
 | `.ciphersneaker-inventory` | Encrypted Vault Doctor baseline |
+| `.ciphersneaker-audit-log` | Encrypted local activity history (up to 500 selected actions; not included in backups) |
 | `.ciphersneaker-preferences.json` | Non-secret app preferences: auto-close delay and selected cipher for new files |
 | `%LOCALAPPDATA%\CipherSneaker\pending-cleanup\` | Per-user DPAPI-encrypted export cleanup journals (outside the vault; legacy vault-local journals are also scanned) |
 | `.ciphersneaker-mount.lock` | Active session lock |
@@ -347,7 +444,7 @@ src/
 ├── storage/           # mod (Progress/Space), transactions, backup, health, verified
 ├── versions.rs        # document history and crash-recovery journal
 ├── app/               # mod, session, import, export, editor, recovery, backup,
-│                      # daily, doctor_ui, jobs, preferences, protected_text
+│                      # audit, daily, doctor_ui, jobs, preferences, protected_text
 ├── mount/             # mod (VFS), winfsp.rs (adapter), tests.rs
 ├── win_security.rs    # capture exclusion, power/session/logoff notifications,
 │                      # DPAPI/VirtualLock helpers, process mitigations, idle detection
@@ -433,11 +530,33 @@ key, detached signature or checksum set is present in the repository.
   preferences, keyfiles and recovery text are not normalised. The timestamp
   policy is tested on NTFS. This is not plausible deniability or a promise to
   hide that the vault exists.
+- **Text-encoding detection is best effort.** The read-only viewer can decode
+  the listed legacy tables, with UTF-8 and BOM-labelled UTF-16 detected first
+  and Windows-1251/CP866/KOI8 guesses made by a statistical detector from a
+  leading sample. Short, mixed or unusual text can be guessed incorrectly;
+  choose the encoding manually when that happens. BOM-less UTF-16 and encodings
+  outside the menu are not auto-detected. Legacy auto-detection applies only
+  when the authenticated metadata already identifies text; an unknown-extension
+  legacy-encoded file opens as HEX instead. The internal editor remains
+  UTF-8-only. Viewing never rewrites the original encrypted content.
+- **HEX is a byte view, not a format parser.** It shows raw decrypted bytes for
+  any file, including binary and encrypted-archive data; it does not decode
+  media, decompress archives or recover damaged containers. Only the displayed
+  4096-byte page exists in the protected viewer text at a time, making it
+  suitable for large files. The screen is read-only and non-selectable.
 - **Screen protection is not absolute.** It does not stop a camera pointed at
   the screen. Threat-monitor warnings are best effort: process names can be
   spoofed, tool lists are incomplete, some tools consume `PrintScreen` before
-  polling sees it, and copying an ordinary image also triggers the clipboard
-  alarm.
+  polling sees it, and a background program copying an image while
+  CipherSneaker is foreground can still look like a new screenshot. The
+  foreground rule intentionally trades some alarm coverage for not deleting
+  unrelated screenshots: a screenshot tool that takes foreground before the
+  clipboard event is observed is ignored unless the observed `Win+Shift+S`
+  chord carried CipherSneaker's foreground context; capture of its pixels
+  remains blocked by `WDA_EXCLUDEFROMCAPTURE`. Key polling, shortcut hooks and
+  clipboard formats vary by Windows build, so detection is best effort. The
+  guardian reports only what it observed; it cannot know about every screenshot
+  taken outside the app.
 - **Self-hash is tamper evidence, not a signature.** Anyone who patches the
   executable can recompute the trailer; authenticity relies on the detached
   Ed25519 release signature.
@@ -503,6 +622,22 @@ key, detached signature or checksum set is present in the repository.
 - **TTL is best effort.** Expired files are rejected by decrypt/export and
   deleted during unlock/refresh/access; nothing runs while the app is closed,
   old backups retain ciphertext, and moving the clock backwards bypasses expiry.
+  TTL accepts compound whole-number durations (`w`, `d`, `h`, `m`, `s`, e.g.
+  `2d 3h 15m 10s`) or a local-calendar date/time (`YYYY-MM-DD HH:MM`,
+  `DD.MM.YYYY HH:MM`; date-only expires at local end of day). Durations are
+  counted from the import time. Per-file fields override the batch default;
+  blank inherits it and `0`/`never` disables expiry for that file. Directory
+  marker TTL follows the batch default. TTL inputs are not persisted as part of
+  app preferences between launches. Calendar-to-UTC conversion uses the
+  system's local time zone; an invalid or nonexistent local time is rejected.
+- **Audit log is a self-review aid, not tamper-proof evidence.** It covers only
+  the explicitly instrumented actions while the vault is unlocked; it omits
+  failed unlocks, previews, keystrokes, file/clipboard contents and ignored
+  background captures. The encrypted archive is bounded to 500 entries, old
+  entries are dropped, and backups do not include it. Anyone who can use the
+  unlocked vault or obtain its key can change or erase the history. For
+  reliable external accountability, export or mirror events to a separate
+  append-only system.
 - **Import/export.** Import rejects overlapping vault/source trees, reparse
   points and multiply-linked files, reporting invalid sources as errors. After
   encryption succeeds the app offers optional

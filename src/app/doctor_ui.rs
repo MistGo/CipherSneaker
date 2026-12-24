@@ -69,7 +69,7 @@ impl Doctor {
         match self.space {
             Some(space) if space.low() => {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    crate::ui::error_color(ui),
                     format!(
                         "Low disk space. {} available on the vault drive. Warning threshold {}.",
                         format_size(space.available),

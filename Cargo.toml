@@ -41,6 +41,8 @@ libloading = "0.9.1"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
 raw-window-handle = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
+chardetng = "1.0.0"
 hayro = "0.10.0"
 rfd = "0.18.0"
 
@@ -67,6 +69,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Time",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

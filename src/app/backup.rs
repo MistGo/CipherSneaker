@@ -28,6 +28,10 @@ impl super::CipherSneakerApp {
                 if let Some(parent) = FileDialog::new().pick_folder() {
                     let key = key.clone();
                     let config = config.clone();
+                    self.audit_record(
+                        super::audit::AuditCategory::Operation,
+                        "Backup creation started.",
+                    );
                     self.begin_job("Creating and checking backup", 0, move |p| {
                         create(&live, &parent, &key, &config, p).map(Output::Message)
                     });
@@ -103,6 +107,10 @@ impl super::CipherSneakerApp {
                     std::env::temp_dir()
                 };
                 let credentials = std::mem::take(auth);
+                self.audit_record(
+                    super::audit::AuditCategory::Operation,
+                    "Backup verification or recovery started.",
+                );
                 self.begin_job("Checking backup and recovery", 0, move |p| {
                     recover(&root, &live, &parent, action, &credentials, p).map(Output::Message)
                 });

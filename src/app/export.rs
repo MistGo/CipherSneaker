@@ -85,6 +85,14 @@ impl CipherSneakerApp {
             let total = entries
                 .iter()
                 .fold(0u64, |sum, e| sum.saturating_add(e.metadata.original_size));
+            self.audit_record(
+                audit::AuditCategory::Operation,
+                format!(
+                    "Export started: folder {} ({} entries).",
+                    entry.metadata.relative_path_str(),
+                    entries.len()
+                ),
+            );
             self.begin_job("Exporting folder", total, move |progress| {
                 let stats = export_directory_entries(&key, &entries, &root, &parent, progress)?;
                 Ok(jobs::Output::Message(format!(
@@ -99,6 +107,13 @@ impl CipherSneakerApp {
             else {
                 return;
             };
+            self.audit_record(
+                audit::AuditCategory::Operation,
+                format!(
+                    "Export started: file {}.",
+                    entry.metadata.relative_path_str()
+                ),
+            );
             self.begin_job(
                 "Exporting file",
                 entry.metadata.original_size,

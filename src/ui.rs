@@ -11,7 +11,7 @@ use zeroize::Zeroize;
 use crate::app::daily::{Daily, Mode};
 use crate::app::{
     format_size, has_outer_whitespace, sanitize_password_field, CipherSneakerApp, Screen,
-    SetupStep, VaultEntry, ViewerContent,
+    SetupStep, TextEncoding, VaultEntry, ViewerContent, HEX_PAGE_BYTES,
 };
 use crate::integrity::IntegrityStatus;
 use crate::win_security::{self, ProcessRisk};
@@ -20,7 +20,78 @@ const GREEN: Color32 = Color32::from_rgb(22, 101, 52);
 const YELLOW: Color32 = Color32::from_rgb(133, 77, 14);
 const RED: Color32 = Color32::from_rgb(185, 28, 28);
 const GREY: Color32 = Color32::from_rgb(63, 63, 70);
-const DARK_BG: Color32 = Color32::from_rgb(24, 24, 28);
+/// Dark code canvas shared by the editor and Secure Viewer, independent of
+/// window chrome. Code surfaces stay black for contrast in both themes.
+pub(crate) const CODE_BG: Color32 = Color32::from_rgb(16, 16, 20);
+pub(crate) const CODE_FG: Color32 = Color32::from_rgb(230, 230, 235);
+const CODE_GUTTER_FG: Color32 = Color32::from_rgb(150, 158, 174);
+
+pub(crate) fn success_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(134, 239, 172)
+    } else {
+        Color32::from_rgb(22, 101, 52)
+    }
+}
+
+pub(crate) fn warning_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(251, 191, 36)
+    } else {
+        Color32::from_rgb(146, 64, 14)
+    }
+}
+
+pub(crate) fn error_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(252, 165, 165)
+    } else {
+        Color32::from_rgb(153, 27, 27)
+    }
+}
+
+pub(crate) fn info_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(147, 197, 253)
+    } else {
+        Color32::from_rgb(30, 64, 175)
+    }
+}
+
+pub(crate) fn danger_fill(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(127, 29, 29)
+    } else {
+        Color32::from_rgb(254, 226, 226)
+    }
+}
+
+pub(crate) fn caution_fill(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(66, 32, 6)
+    } else {
+        Color32::from_rgb(254, 243, 199)
+    }
+}
+
+pub(crate) fn info_fill(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(30, 58, 138)
+    } else {
+        Color32::from_rgb(219, 234, 254)
+    }
+}
+
+/// Applies the saved theme choice. `System` keeps egui's live link to the
+/// Windows app theme, so a Windows light/dark switch is reflected without
+/// restarting CipherSneaker.
+pub(crate) fn apply_theme(ctx: &egui::Context, choice: crate::app::preferences::ThemeChoice) {
+    ctx.set_theme(match choice {
+        crate::app::preferences::ThemeChoice::System => egui::ThemePreference::System,
+        crate::app::preferences::ThemeChoice::Light => egui::ThemePreference::Light,
+        crate::app::preferences::ThemeChoice::Dark => egui::ThemePreference::Dark,
+    });
+}
 
 #[derive(Clone, Copy)]
 enum ViewerScroll {
@@ -30,6 +101,13 @@ enum ViewerScroll {
     PageUp,
     Home,
     End,
+}
+
+#[derive(Clone, Copy)]
+enum HexAction {
+    Previous,
+    Next,
+    GoTo(u64),
 }
 
 impl eframe::App for CipherSneakerApp {
@@ -71,25 +149,39 @@ impl eframe::App for CipherSneakerApp {
 
         if self.integrity.is_tampered() {
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(DARK_BG).inner_margin(16.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(ui.visuals().panel_fill)
+                        .inner_margin(16.0),
+                )
                 .show(ui, |ui| self.integrity_tampered_panel(ui));
             return;
         }
 
         egui::Panel::top("CipherSneaker_security_bar")
-            .frame(egui::Frame::new().fill(DARK_BG).inner_margin(8.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(8.0),
+            )
             .show(ui, |ui| {
                 self.security_bar(ui);
                 self.access_bar(ui);
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(DARK_BG).inner_margin(16.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(16.0),
+            )
             .show(ui, |ui| {
                 if let Some(index) = self.pending_export {
                     self.export_confirmation(ui, index);
                 } else if let Some(job) = &self.job {
                     job.panel(ui);
+                } else if self.audit.open {
+                    self.audit_panel(ui);
                 } else if self.recovery.open {
                     egui::ScrollArea::vertical().show(ui, |ui| self.crash_panel(ui));
                 } else if self.backups.open {
@@ -130,7 +222,9 @@ impl eframe::App for CipherSneakerApp {
 impl CipherSneakerApp {
     pub(crate) fn show_again(&mut self) {
         if let Some(viewer) = &mut self.viewer {
-            if let ViewerContent::Text { display, .. } = &mut viewer.content {
+            if let ViewerContent::Text { display, .. } | ViewerContent::Hex { display, .. } =
+                &mut viewer.content
+            {
                 if let Err(error) = display.unseal() {
                     self.status_message = Some(format!(
                         "Cannot reveal hidden text because it could not be restored from memory protection: {error}"
@@ -221,7 +315,7 @@ impl CipherSneakerApp {
         } else if capture_ok {
             (
                 GREEN,
-                "[Shield active] Capture protection is on. No capture tools or screenshots detected."
+                "🛡 Guard active: capture protection is on and no capture tools were found. Hover for full status and advice."
                     .to_owned(),
             )
         } else {
@@ -240,7 +334,8 @@ impl CipherSneakerApp {
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(text).color(Color32::WHITE).strong());
+                    ui.label(RichText::new(text).color(Color32::WHITE).strong())
+                        .on_hover_ui(|ui| self.guardian_hover(ui));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if can_panic_lock
                             && ui
@@ -261,10 +356,10 @@ impl CipherSneakerApp {
             });
 
         let integrity_color = match &integrity {
-            IntegrityStatus::Verified { .. } => Color32::from_rgb(134, 239, 172),
+            IntegrityStatus::Verified { .. } => success_color(ui),
             IntegrityStatus::Unsealed
             | IntegrityStatus::Mismatch { .. }
-            | IntegrityStatus::Io(_) => Color32::from_rgb(251, 191, 36),
+            | IntegrityStatus::Io(_) => warning_color(ui),
         };
         ui.label(
             RichText::new(format!("Executable integrity: {integrity}"))
@@ -272,62 +367,46 @@ impl CipherSneakerApp {
                 .small(),
         );
         if let Some(message) = warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
         if let Some(message) = monitor_error {
             ui.label(
                 RichText::new(format!("Monitor: {message}"))
-                    .color(Color32::from_rgb(251, 191, 36))
+                    .color(warning_color(ui))
                     .small(),
             );
         }
         if let Some(message) = session_warning {
             ui.label(
                 RichText::new(format!("Power/session protection: {message}"))
-                    .color(Color32::from_rgb(251, 191, 36))
+                    .color(warning_color(ui))
                     .small(),
             );
         }
         if let Some(message) = power_memory_warning {
             ui.label(
                 RichText::new(format!("Memory warning: {message}"))
-                    .color(Color32::from_rgb(251, 191, 36))
+                    .color(warning_color(ui))
                     .strong(),
             );
         }
         if let Some(message) = power_memory_status_warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
         if crate::protected::pinned_memory_fallback_used() {
             ui.label(
                 RichText::new(
                     "Memory warning: Windows refused to pin one or more plaintext buffers. They remain zeroized on release, but part of active memory may be pageable while open.",
                 )
-                .color(Color32::from_rgb(251, 191, 36))
+                .color(warning_color(ui))
                 .small(),
             );
         }
         if let Some(message) = preferences_warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
         if let Some(message) = startup_cleanup_warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
         if let Some(topology) = display_topology {
             ui.label(
@@ -339,18 +418,10 @@ impl CipherSneakerApp {
             );
         }
         if let Some(message) = display_watch_warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
         if let Some(message) = privacy_hotkey_warning {
-            ui.label(
-                RichText::new(message)
-                    .color(Color32::from_rgb(251, 191, 36))
-                    .small(),
-            );
+            ui.label(RichText::new(message).color(warning_color(ui)).small());
         }
 
         if show_again {
@@ -363,9 +434,192 @@ impl CipherSneakerApp {
         }
     }
 
+    /// Rich hover report for the top guardian bar. It combines the monitor
+    /// snapshot with the current protection state and gives short, actionable
+    /// advice instead of only a colour code.
+    fn guardian_hover(&self, ui: &mut egui::Ui) {
+        use crate::win_security::{
+            CaptureDisposition, ClipboardImageKind, ProcessRisk, ScreenshotSource,
+        };
+
+        ui.set_max_width(560.0);
+        ui.heading("🛡 Guardian — full status");
+        ui.label(
+            "Hover report only: no process list or screenshot observation is written to the audit log.",
+        );
+        ui.separator();
+        ui.strong("Protection right now");
+        ui.label(if self.capture_protection_ok {
+            "• Screen-capture exclusion: ACTIVE on the CipherSneaker window."
+        } else {
+            "• Screen-capture exclusion: NOT VERIFIED. Keep the vault locked."
+        });
+        if let Some(warning) = &self.capture_warning {
+            ui.colored_label(warning_color(ui), warning);
+        }
+        if let Some(error) = self.security.last_error() {
+            ui.colored_label(warning_color(ui), format!("• Guardian error: {error}"));
+        } else if let Some(error) = &self.monitor_error {
+            ui.colored_label(warning_color(ui), format!("• Monitor unavailable: {error}"));
+        } else {
+            ui.label("• Guardian monitor: running.");
+        }
+
+        let source_label = |source: ScreenshotSource| match source {
+            ScreenshotSource::PrintScreenKey => "PrintScreen key".to_owned(),
+            ScreenshotSource::WinShiftSKey => "Win+Shift+S snipping shortcut".to_owned(),
+            ScreenshotSource::ClipboardImage(kind) => {
+                let kind = match kind {
+                    ClipboardImageKind::Bitmap => "CF_BITMAP",
+                    ClipboardImageKind::Dib => "CF_DIB",
+                    ClipboardImageKind::DibV5 => "CF_DIBV5",
+                    ClipboardImageKind::Png => "PNG",
+                };
+                format!("clipboard image ({kind})")
+            }
+        };
+        ui.label(match self.security.screenshot_alert() {
+            Some(source) => format!(
+                "• Active screenshot alarm: {} — private UI hidden.",
+                source_label(source)
+            ),
+            None => "• Active screenshot alarm: none.".to_owned(),
+        });
+        match self.security.last_capture_observation() {
+            Some(observation) => {
+                let when = observation
+                    .at_unix
+                    .map_or_else(|| "unknown time".to_owned(), crate::app::format_timestamp);
+                let result = match observation.disposition {
+                    CaptureDisposition::Alerted { clipboard_cleared } => {
+                        if clipboard_cleared {
+                            "alarm raised; clipboard image cleared"
+                        } else {
+                            "alarm raised; no clipboard image needed clearing"
+                        }
+                    }
+                    CaptureDisposition::IgnoredOutside => {
+                        "CipherSneaker was in the background — ignored, clipboard left untouched"
+                    }
+                };
+                ui.label(format!(
+                    "• Last screenshot-like observation: {when} — {} — {result}.",
+                    source_label(observation.source)
+                ));
+            }
+            None => {
+                ui.label("• No screenshot-like activity observed this session.");
+            }
+        }
+        ui.label(
+            "• Screenshot alarm scope: only while CipherSneaker is foreground. Background screenshots are not deleted or hidden.",
+        );
+        ui.label(if self.clipboard_clear_deadline.is_some() {
+            "• Private clipboard copy: pending automatic clear."
+        } else {
+            "• Private clipboard copy: none pending."
+        });
+
+        let threats = self.security.capture_threats();
+        let dangerous: Vec<&str> = threats
+            .iter()
+            .filter(|threat| threat.risk == ProcessRisk::Dangerous)
+            .map(|threat| threat.name.as_str())
+            .collect();
+        let medium: Vec<&str> = threats
+            .iter()
+            .filter(|threat| threat.risk == ProcessRisk::Medium)
+            .map(|threat| threat.name.as_str())
+            .collect();
+        ui.separator();
+        ui.strong("Capture-capable programs");
+        if dangerous.is_empty() && medium.is_empty() {
+            ui.label("None found in the last scan.");
+        } else {
+            if !dangerous.is_empty() {
+                ui.label(format!("Dangerous: {}", dangerous.join(", ")));
+            }
+            if !medium.is_empty() {
+                ui.label(format!("Built-in capture UI open: {}", medium.join(", ")));
+            }
+        }
+
+        ui.separator();
+        let running = self.security.running_processes();
+        ui.strong(format!("Running programs ({})", running.len()));
+        let updated = self.security.last_process_scan_at();
+        ui.label(
+            match (updated, crate::vault_format::unix_timestamp_now().ok()) {
+                (Some(at), Some(now)) => format!(
+                "Last inventory: {} ({} s ago). Names are collected locally for this session only.",
+                crate::app::format_timestamp(at),
+                now.saturating_sub(at)
+            ),
+                (Some(at), None) => {
+                    format!("Last inventory: {}.", crate::app::format_timestamp(at))
+                }
+                _ => "Inventory has not completed yet.".to_owned(),
+            },
+        );
+        if running.is_empty() {
+            ui.label("No process names available yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("guardian-running-processes")
+                .max_height(145.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(running.join(" · "));
+                });
+        }
+
+        ui.separator();
+        ui.strong("Advice");
+        let mut advice: Vec<&str> = Vec::new();
+        if !self.capture_protection_ok {
+            advice.push("Keep the vault locked until capture exclusion is restored and verified.");
+        }
+        if self.security.screenshot_alert().is_some() {
+            advice.push("Private editor/viewer/notes are hidden and DPAPI-sealed. Check your surroundings before pressing Show again.");
+        }
+        if !dangerous.is_empty() {
+            advice.push("A dedicated capture/recording program is running. Windows excludes CipherSneaker from capture, but close unexpected tools and check camera or external capture devices yourself.");
+        } else if !medium.is_empty() {
+            advice.push("A built-in capture UI is open. Capture exclusion still applies to this window; close the tool if you did not open it.");
+        }
+        if self.monitor_error.is_some() || self.security.last_error().is_some() {
+            advice.push("The guardian is not fully healthy. Restart CipherSneaker before treating this status as complete.");
+        }
+        if self.session_notification_warning.is_some() || self.display_watch_warning.is_some() {
+            advice.push("A power/session/display safeguard failed to register. Restart the app and check the yellow warnings below the bar.");
+        }
+        if self.power_memory_warning.is_some() {
+            advice.push("Hibernation is available and Windows may write unlocked memory to hiberfil.sys. Lock first and consider disabling hibernation for stronger protection.");
+        }
+        if crate::protected::pinned_memory_fallback_used() {
+            advice.push("Windows refused to pin some plaintext buffers. Close unused large files and other memory-hungry programs before reopening them.");
+        }
+        if let Some(warning) = &self.preferences_warning {
+            advice.push(if warning.contains("until exit only") {
+                "The last preference change could not be saved and lasts only for this run. Fix vault-folder write access before relying on it."
+            } else {
+                "App preferences could not be loaded; defaults are in use. Check the preferences file permissions."
+            });
+        }
+        if self.audit.warning.is_some() {
+            advice.push("The local audit log reported a problem. Open Audit log in the toolbar to read or reset it; the guardian and vault encryption do not depend on that file.");
+        }
+        if advice.is_empty() {
+            advice.push("No action needed right now. Lock the vault when you step away; camera, hardware capture and a compromised account remain outside this guardian's boundary.");
+        }
+        for line in advice {
+            ui.label(format!("• {line}"));
+        }
+    }
+
     fn integrity_tampered_panel(&self, ui: &mut egui::Ui) {
         egui::Frame::new()
-            .fill(Color32::from_rgb(127, 29, 29))
+            .fill(danger_fill(ui))
             .corner_radius(8.0)
             .inner_margin(24.0)
             .show(ui, |ui| {
@@ -407,6 +661,9 @@ impl CipherSneakerApp {
         let mut show_again = false;
         // `Some(true)` = next page, `Some(false)` = previous page.
         let mut text_action: Option<bool> = None;
+        let mut hex_action: Option<HexAction> = None;
+        let mut encoding_target: Option<TextEncoding> = None;
+        let mut hex_input_error: Option<String> = None;
         let mut pdf_target: Option<usize> = None;
 
         ui.horizontal(|ui| {
@@ -421,7 +678,7 @@ impl CipherSneakerApp {
 
         if viewer.hidden {
             egui::Frame::new()
-                .fill(Color32::from_rgb(127, 29, 29))
+                .fill(danger_fill(ui))
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
@@ -458,6 +715,8 @@ impl CipherSneakerApp {
                     scroll_max_y,
                     total_size,
                     history,
+                    encoding,
+                    encoding_selection,
                     ..
                 } => {
                     ui.horizontal(|ui| {
@@ -490,6 +749,25 @@ impl CipherSneakerApp {
                             ui.label(format!("Lines {first_line}-{last_line}"));
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Character encoding:");
+                        let mut selected = *encoding_selection;
+                        egui::ComboBox::from_id_salt("viewer-text-encoding")
+                            .selected_text(selected.label())
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for choice in TextEncoding::ALL {
+                                    ui.selectable_value(&mut selected, choice, choice.label());
+                                }
+                            });
+                        if selected != *encoding_selection {
+                            encoding_target = Some(selected);
+                        }
+                        ui.label(format!(
+                            "Decoded as {}. Auto-detection is a guess; choose the encoding manually if the text is wrong.",
+                            encoding.label()
+                        ));
+                    });
                     ui.label("Text selection and copying are disabled in the Secure Viewer. Mouse wheel, arrow keys, Page Up/Down, Home and End scroll this page.");
                     ui.separator();
                     let viewport_height = ui.available_height().max(80.0);
@@ -509,13 +787,116 @@ impl CipherSneakerApp {
                         scroll_area = scroll_area.vertical_scroll_offset(target.max(0.0));
                     }
                     let output = scroll_area.show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(display.as_str()).monospace().size(14.0),
+                        egui::Frame::new()
+                            .fill(CODE_BG)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(display.as_str())
+                                            .monospace()
+                                            .size(14.0)
+                                            .color(CODE_FG),
+                                    )
+                                    .selectable(false)
+                                    .wrap(),
+                                );
+                            });
+                    });
+                    *scroll_y = output.state.clamped_offset().y;
+                    *scroll_max_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
+                }
+                ViewerContent::Hex {
+                    offset,
+                    display,
+                    page_bytes,
+                    total_size,
+                    history,
+                    scroll_y,
+                    scroll_max_y,
+                    goto_input,
+                    ..
+                } => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!history.is_empty(), egui::Button::new("Previous page"))
+                            .clicked()
+                        {
+                            hex_action = Some(HexAction::Previous);
+                        }
+                        if ui
+                            .add_enabled(
+                                *page_bytes > 0 && *offset + *page_bytes < *total_size,
+                                egui::Button::new("Next page"),
                             )
-                            .selectable(false)
-                            .wrap(),
+                            .clicked()
+                        {
+                            hex_action = Some(HexAction::Next);
+                        }
+                        let first = if *total_size == 0 { 0 } else { *offset + 1 };
+                        let last = offset.saturating_add(*page_bytes);
+                        ui.label(format!(
+                            "Bytes {first}-{last} of {total_size} ({HEX_PAGE_BYTES}-byte pages)"
+                        ));
+                        ui.label(format!("Page starts at offset {:#X}", *offset));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Go to byte offset (decimal or 0x-hex):");
+                        ui.add(
+                            egui::TextEdit::singleline(goto_input)
+                                .hint_text("0x1000 or 4096")
+                                .desired_width(160.0),
                         );
+                        if ui.button("Go").clicked() {
+                            match crate::app::parse_hex_offset(goto_input, *total_size) {
+                                Ok(target) => hex_action = Some(HexAction::GoTo(target)),
+                                Err(error) => hex_input_error = Some(error),
+                            }
+                        }
+                    });
+                    ui.label("Read-only hexadecimal dump: offset, bytes, printable ASCII. Text selection and copying are disabled; the screen-capture alarm hides and seals this page.");
+                    ui.separator();
+                    let viewport_height = ui.available_height().max(80.0);
+                    let mut scroll_area = egui::ScrollArea::both()
+                        .id_salt(("secure-hex-viewer", *offset))
+                        .auto_shrink([false, false])
+                        .max_height(viewport_height);
+                    if let Some(command) = scroll_command {
+                        let target = match command {
+                            ViewerScroll::LineDown => *scroll_y + 24.0,
+                            ViewerScroll::LineUp => *scroll_y - 24.0,
+                            ViewerScroll::PageDown => *scroll_y + viewport_height * 0.9,
+                            ViewerScroll::PageUp => *scroll_y - viewport_height * 0.9,
+                            ViewerScroll::Home => 0.0,
+                            ViewerScroll::End => *scroll_max_y,
+                        };
+                        scroll_area = scroll_area.vertical_scroll_offset(target.max(0.0));
+                    }
+                    let output = scroll_area.show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(CODE_BG)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                if *total_size == 0 {
+                                    ui.label(
+                                        RichText::new("(empty file — no bytes to display)")
+                                            .monospace()
+                                            .color(CODE_FG),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display.as_str())
+                                                .monospace()
+                                                .size(14.0)
+                                                .color(CODE_FG),
+                                        )
+                                        .selectable(false)
+                                        .extend(),
+                                    );
+                                }
+                            });
                     });
                     *scroll_y = output.state.clamped_offset().y;
                     *scroll_max_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
@@ -550,7 +931,7 @@ impl CipherSneakerApp {
                     if let Some(render_error) = error {
                         ui.label(
                             RichText::new(format!("Could not render this page: {render_error}"))
-                                .color(Color32::from_rgb(251, 191, 36)),
+                                .color(warning_color(ui)),
                         );
                     } else if let Some(texture) = texture {
                         let available = ui.available_size();
@@ -586,6 +967,19 @@ impl CipherSneakerApp {
                 self.viewer_text_previous();
             }
         }
+        if let Some(selection) = encoding_target {
+            self.viewer_text_set_encoding(selection);
+        }
+        if let Some(action) = hex_action {
+            match action {
+                HexAction::Previous => self.viewer_hex_previous(),
+                HexAction::Next => self.viewer_hex_next(),
+                HexAction::GoTo(target) => self.viewer_hex_go_to(target),
+            }
+        }
+        if let Some(error) = hex_input_error {
+            self.status_message = Some(error);
+        }
         if let Some(target) = pdf_target {
             self.viewer_pdf_go_to(target, &ctx);
         }
@@ -620,7 +1014,7 @@ impl CipherSneakerApp {
             });
             if alert {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(127, 29, 29))
+                    .fill(danger_fill(ui))
                     .corner_radius(8.0)
                     .inner_margin(24.0)
                     .show(ui, |ui| {
@@ -648,26 +1042,62 @@ impl CipherSneakerApp {
                     "Plaintext stays in memory. Saving encrypts directly into a .vault container; no plaintext file is created. Copy/paste uses the Windows clipboard.",
                 );
                 ui.separator();
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut editor.text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(24)
-                        .hint_text("Write text here..."),
-                );
-                if response.changed() {
+                let line_count = editor_line_count(editor.text.as_str());
+                let digits = line_count.to_string().len().max(2);
+                let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                let digit_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
+                let gutter_width = (digits as f32 * digit_width + 18.0).ceil();
+                let output = egui::TextEdit::multiline(&mut editor.text)
+                    .code_editor()
+                    .text_color(CODE_FG)
+                    .background_color(CODE_BG)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24)
+                    .margin(egui::Margin {
+                        left: gutter_width.clamp(0.0, 120.0) as i8,
+                        right: 8,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .hint_text("Write text here...")
+                    .show(ui);
+                if output.response.changed() {
                     editor.dirty = true;
                 }
+                // Paint numbers in the reserved left margin. A logical line gets
+                // one number even when egui wraps it across several visual rows.
+                // `text_clip_rect` is the inner text rectangle and excludes the
+                // reserved left margin. Clip to the full widget rect so the
+                // gutter numbers are actually painted.
+                let painter = ui.painter().with_clip_rect(output.response.response.rect);
+                let right = output.galley_pos.x - 7.0;
+                let mut number = 1u64;
+                for (index, row) in output.galley.rows.iter().enumerate() {
+                    let starts_logical_line =
+                        index == 0 || output.galley.rows[index - 1].ends_with_newline;
+                    if !starts_logical_line {
+                        continue;
+                    }
+                    let y = output.galley_pos.y + row.pos.y + row.size.y * 0.5;
+                    painter.text(
+                        egui::Pos2::new(right, y),
+                        egui::Align2::RIGHT_CENTER,
+                        number.to_string(),
+                        font_id.clone(),
+                        CODE_GUTTER_FG,
+                    );
+                    number += 1;
+                }
                 if let Some(error) = &editor.error {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+                    ui.label(RichText::new(error).color(error_color(ui)));
                 }
                 if let Some(message) = &editor.message {
-                    ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
+                    ui.label(RichText::new(message).color(success_color(ui)));
                 }
                 if editor.dirty {
                     ui.label(
                         RichText::new("Unsaved changes (closing or locking discards them).")
-                            .color(Color32::from_rgb(251, 191, 36)),
+                            .color(warning_color(ui)),
                     );
                 }
             }
@@ -712,7 +1142,7 @@ impl CipherSneakerApp {
                 let is_current = self.setup.step == step;
                 let rich = RichText::new(label);
                 if is_current {
-                    ui.label(rich.strong().color(Color32::from_rgb(147, 197, 253)));
+                    ui.label(rich.strong().color(info_color(ui)));
                 } else {
                     ui.label(rich.weak());
                 }
@@ -762,7 +1192,7 @@ impl CipherSneakerApp {
                 RichText::new(
                     "The password starts or ends with whitespace. Remove outer spaces before continuing.",
                 )
-                .color(Color32::from_rgb(251, 191, 36)),
+                .color(warning_color(ui)),
             );
         }
         draw_keyboard_warnings(ui);
@@ -805,10 +1235,10 @@ impl CipherSneakerApp {
             "If disabled, unlocking needs only the password and optional key file. The recovery code is still generated, and TOTP can be enabled later.",
         );
         if let Some(message) = &self.setup.message {
-            ui.label(RichText::new(message).color(Color32::from_rgb(134, 239, 172)));
+            ui.label(RichText::new(message).color(success_color(ui)));
         }
         if let Some(error) = &self.setup.error {
-            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+            ui.label(RichText::new(error).color(error_color(ui)));
         }
         ui.add_space(8.0);
         let mut next = false;
@@ -821,23 +1251,11 @@ impl CipherSneakerApp {
     }
 
     fn setup_totp_panel(&mut self, ui: &mut egui::Ui) {
-        let totp_enabled = self
-            .setup
-            .pending_setup
-            .as_ref()
-            .is_none_or(|pending| pending.provisioning().is_some());
-        ui.label(
-            RichText::new(if totp_enabled {
-                "Step 2 - Authenticator and recovery code"
-            } else {
-                "Step 2 - Recovery code"
-            })
-            .strong(),
-        );
+        ui.label(RichText::new("Step 2 - Save recovery code").strong());
         if self.security.screenshot_alert().is_some() {
             let mut show_again = false;
             egui::Frame::new()
-                .fill(Color32::from_rgb(127, 29, 29))
+                .fill(danger_fill(ui))
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
@@ -852,18 +1270,15 @@ impl CipherSneakerApp {
             }
             return;
         }
+        if self.setup.recovery_verify_only {
+            self.setup_recovery_verification(ui);
+            return;
+        }
 
-        let mut recovery_action: Option<RecoveryAction> = None;
-        let mut confirm = false;
+        let mut copy = false;
+        let mut save = false;
         let mut back = false;
-        let mut verify_recovery = false;
-        let clipboard_pending = self.clipboard_clear_deadline.is_some();
-        let now = Instant::now();
-        let setup_wait_ready = crate::app::recovery_confirmation_ready(
-            self.setup.recovery_started_at,
-            clipboard_pending,
-            now,
-        );
+        let mut continue_verify = false;
         {
             let setup = &mut self.setup;
             if let Some(pending) = setup.pending_setup.as_ref() {
@@ -882,179 +1297,66 @@ impl CipherSneakerApp {
                 }
 
                 let recovery = pending.recovery_code().grouped();
-                let revealed = setup
-                    .recovery_reveal_until
-                    .is_some_and(|until| Instant::now() < until)
-                    && !setup_wait_ready;
-                let display = if revealed {
-                    recovery.clone()
-                } else {
-                    "****-****-****-****-****-****".to_owned()
-                };
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(66, 32, 6))
+                    .fill(caution_fill(ui))
                     .corner_radius(6.0)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Recovery code (hidden by default, shown only here)")
-                                .strong(),
-                        );
-                        ui.label(RichText::new(display).monospace().size(22.0).strong());
+                        ui.label(RichText::new("Recovery code — save it now").strong());
+                        ui.label(RichText::new(recovery).monospace().size(22.0).strong());
                         ui.horizontal(|ui| {
-                            if revealed {
-                                if ui.button("Hide").clicked() {
-                                    recovery_action = Some(RecoveryAction::Hide);
-                                }
-                            } else if ui.button("Reveal for 30 s").clicked() {
-                                recovery_action = Some(RecoveryAction::Reveal);
-                            }
                             if ui.button("Copy").clicked() {
-                                recovery_action = Some(RecoveryAction::Copy);
+                                copy = true;
                             }
                             if ui.button("Save as TXT...").clicked() {
-                                recovery_action = Some(RecoveryAction::Save);
+                                save = true;
                             }
                         });
-                        if revealed {
-                            ui.label("Auto-hides after 30 seconds.");
-                        }
                         if let Some(notice) = &setup.recovery_notice {
-                            ui.label(RichText::new(notice).color(Color32::from_rgb(134, 239, 172)));
+                            ui.label(RichText::new(notice).color(success_color(ui)));
                         }
-                        if setup.recovery_saved {
-                            ui.label(
-                                RichText::new("Saved copy verified. The vault can now be created.")
-                                    .color(Color32::from_rgb(134, 239, 172))
-                                    .strong(),
-                            );
-                        } else if let Some(started) = setup.recovery_started_at {
-                            let remaining = crate::app::RECOVERY_COPY_CONFIRMATION_WAIT
-                                .saturating_sub(now.saturating_duration_since(started));
-                            if remaining.is_zero() && !clipboard_pending {
-                                ui.label(
-                                    RichText::new(
-                                        "The code is hidden now. Type the recovery code from your saved copy (paper, password manager or file) to prove it is usable.",
-                                    )
-                                    .strong(),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut setup.recovery_input)
-                                        .password(true)
-                                        .hint_text("Recovery code from your saved copy")
-                                        .desired_width(360.0),
-                                );
-                                if ui.button("Verify saved recovery code").clicked() {
-                                    verify_recovery = true;
-                                }
-                            } else {
-                                let copy_wait = if clipboard_pending {
-                                    " The private clipboard must clear first."
-                                } else {
-                                    ""
-                                };
-                                let visibility = if revealed {
-                                    "The code is visible now; write down or store this copy."
-                                } else {
-                                    "The code is hidden; keep the saved copy safe."
-                                };
-                                ui.label(format!(
-                                    "{visibility} Confirmation opens in {} s.{copy_wait}",
-                                    remaining.as_secs().max(1)
-                                ));
-                            }
-                        } else {
-                            ui.label(
-                                "Reveal, Copy or Save as TXT first. The vault cannot be created until you verify the recovery code from its saved copy.",
-                            );
+                        ui.label("This code is shown once during setup. After you continue, it will be hidden and cannot be reopened; the next screen contains only the field where you type the code from your saved copy.");
+                        if ui.button(RichText::new("I saved it — continue to verification ->").strong()).clicked() {
+                            continue_verify = true;
                         }
                     });
                 ui.add_space(8.0);
-
-                let totp_enabled = pending.provisioning().is_some();
-                if totp_enabled {
-                    ui.label("Confirm the first 6-digit code from your authenticator:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut setup.totp_code)
-                            .hint_text("000000")
-                            .desired_width(180.0),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("<- Back").clicked() {
-                        back = true;
-                    }
-                    let button_text = if totp_enabled {
-                        "Confirm code and save vault"
-                    } else {
-                        "Save vault"
-                    };
-                    if ui
-                        .add_enabled(
-                            setup.recovery_saved,
-                            egui::Button::new(RichText::new(button_text).strong()),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                });
+            }
+            if ui.button("<- Back").clicked() {
+                back = true;
             }
         }
         if let Some(error) = &self.setup.error {
-            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+            ui.label(RichText::new(error).color(error_color(ui)));
         }
-
-        if let Some(action) = recovery_action {
+        if copy || save {
             if let Some(code) = self
                 .setup
                 .pending_setup
                 .as_ref()
                 .map(|pending| pending.recovery_code().grouped())
             {
-                match action {
-                    RecoveryAction::Reveal => {
-                        self.setup.recovery_reveal_until =
-                            Some(Instant::now() + Duration::from_secs(30));
-                        self.setup
-                            .recovery_started_at
-                            .get_or_insert_with(Instant::now);
-                        self.setup.recovery_notice =
-                            Some("Recovery code revealed for 30 seconds.".to_owned());
-                    }
-                    RecoveryAction::Hide => {
-                        self.setup.recovery_reveal_until = None;
-                        self.setup.recovery_notice = Some("Recovery code hidden.".to_owned());
-                    }
-                    RecoveryAction::Copy => {
-                        ui.ctx().copy_text(code);
-                        self.setup
-                            .recovery_started_at
-                            .get_or_insert_with(Instant::now);
-
-                        self.setup.recovery_notice =
-                            Some("Check the clipboard timer above.".to_owned());
-                    }
-                    RecoveryAction::Save => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("CipherSneaker-recovery.txt")
-                            .save_file()
-                        {
-                            match write_recovery_file(&path, &code) {
-                                Ok(()) => {
-                                    self.setup
-                                        .recovery_started_at
-                                        .get_or_insert_with(Instant::now);
-                                    self.setup.recovery_notice = Some(format!(
-                                        "Recovery code saved to {} (plaintext file!).",
-                                        path.display()
-                                    ));
-                                }
-                                Err(error) => {
-                                    self.setup.error =
-                                        Some(format!("Could not save recovery file: {error}"));
-                                }
+                if copy {
+                    ui.ctx().copy_text(code.clone());
+                    self.setup.recovery_notice = Some(
+                        "Copied to the private clipboard; it will clear automatically.".to_owned(),
+                    );
+                }
+                if save {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("CipherSneaker-recovery.txt")
+                        .save_file()
+                    {
+                        match write_recovery_file(&path, &code) {
+                            Ok(()) => {
+                                self.setup.recovery_notice = Some(format!(
+                                    "Recovery code saved to {} (plaintext file!).",
+                                    path.display()
+                                ));
+                            }
+                            Err(error) => {
+                                self.setup.error =
+                                    Some(format!("Could not save recovery file: {error}"));
                             }
                         }
                     }
@@ -1066,20 +1368,108 @@ impl CipherSneakerApp {
             self.setup.totp_code.zeroize();
             self.setup.recovery_reveal_until = None;
             self.setup.recovery_saved = false;
+            self.setup.recovery_verify_only = false;
             self.setup.recovery_input.zeroize();
             self.setup.recovery_started_at = None;
             self.setup.recovery_notice = None;
             self.setup.error = None;
             self.setup.step = SetupStep::Password;
         }
-        if verify_recovery {
+        if continue_verify {
+            self.setup.recovery_verify_only = true;
+            self.setup.recovery_saved = false;
+            self.setup.recovery_input.zeroize();
+            self.setup.recovery_reveal_until = None;
+            self.setup.recovery_started_at = Some(Instant::now());
+            self.setup.recovery_notice = None;
+            self.setup.error = None;
+        }
+    }
+
+    fn setup_recovery_verification(&mut self, ui: &mut egui::Ui) {
+        let totp_enabled = self
+            .setup
+            .pending_setup
+            .as_ref()
+            .is_some_and(|pending| pending.provisioning().is_some());
+        ui.label(RichText::new("Step 2 - Verify recovery code").strong());
+        let mut verify = false;
+        let mut confirm = false;
+        let mut back = false;
+        {
+            let setup = &mut self.setup;
+            ui.label("The recovery code is hidden and cannot be reopened in this setup. Type it from your saved copy to prove that the copy is usable.");
+            ui.add(
+                egui::TextEdit::singleline(&mut setup.recovery_input)
+                    .password(true)
+                    .hint_text("Recovery code from your saved copy")
+                    .desired_width(360.0),
+            );
+            if ui.button("Verify saved recovery code").clicked() {
+                verify = true;
+            }
+            if setup.recovery_saved {
+                ui.label(
+                    RichText::new("Recovery code verified. The vault can now be created.")
+                        .color(success_color(ui))
+                        .strong(),
+                );
+            }
+            if totp_enabled {
+                ui.add_space(8.0);
+                ui.label("Confirm the first 6-digit code from your authenticator:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut setup.totp_code)
+                        .hint_text("000000")
+                        .desired_width(180.0),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("<- Back to password").clicked() {
+                    back = true;
+                }
+                let button_text = if totp_enabled {
+                    "Confirm code and save vault"
+                } else {
+                    "Save vault"
+                };
+                if ui
+                    .add_enabled(
+                        setup.recovery_saved,
+                        egui::Button::new(RichText::new(button_text).strong()),
+                    )
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+            ui.label(
+                "Going back to the password step discards this recovery code; continuing again generates a new one.",
+            );
+        }
+        if let Some(error) = &self.setup.error {
+            ui.label(RichText::new(error).color(error_color(ui)));
+        }
+        if verify {
             self.verify_setup_recovery_copy();
+        }
+        if back {
+            self.setup.pending_setup = None;
+            self.setup.totp_code.zeroize();
+            self.setup.recovery_input.zeroize();
+            self.setup.recovery_reveal_until = None;
+            self.setup.recovery_saved = false;
+            self.setup.recovery_verify_only = false;
+            self.setup.recovery_started_at = None;
+            self.setup.recovery_notice = None;
+            self.setup.error = None;
+            self.setup.step = SetupStep::Password;
         }
         if confirm {
             self.setup_confirm();
         }
     }
-
     fn lock_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.lock.pending_reset.is_some() {
@@ -1096,13 +1486,13 @@ impl CipherSneakerApp {
             });
             ui.label(format!("Vault folder: {}", self.vault_dir.display()));
             if let Some(reason) = &self.lock_reason {
-                ui.label(RichText::new(reason).color(Color32::from_rgb(251, 191, 36)));
+                ui.label(RichText::new(reason).color(warning_color(ui)));
             }
             if let Some(warning) = &self.mount_lock_warning {
-                ui.label(RichText::new(warning).color(Color32::LIGHT_RED));
+                ui.label(RichText::new(warning).color(error_color(ui)));
             }
             if let Some(notice) = &self.lock.notice {
-                ui.label(RichText::new(notice).color(Color32::from_rgb(134, 239, 172)));
+                ui.label(RichText::new(notice).color(success_color(ui)));
             }
             ui.add_space(10.0);
 
@@ -1119,7 +1509,7 @@ impl CipherSneakerApp {
                             .clone()
                             .unwrap_or_else(|| "Vault settings are not loaded.".to_owned()),
                     )
-                    .color(Color32::from_rgb(252, 165, 165)),
+                    .color(error_color(ui)),
                 );
                 return;
             };
@@ -1146,12 +1536,12 @@ impl CipherSneakerApp {
                     RichText::new(
                         "The password starts or ends with whitespace. Whitespace is not stripped and the password is tried exactly as typed.",
                     )
-                    .color(Color32::from_rgb(251, 191, 36)),
+                    .color(warning_color(ui)),
                 );
             }
             draw_keyboard_warnings(ui);
             if let Some(hint) = &self.lock.password_hint {
-                ui.label(RichText::new(hint).color(Color32::from_rgb(251, 191, 36)));
+                ui.label(RichText::new(hint).color(warning_color(ui)));
             }
 
             if keyfile_enabled {
@@ -1203,7 +1593,7 @@ impl CipherSneakerApp {
                     RichText::new(format!(
                         "Too many failed attempts. Try again in {retry_after} seconds."
                     ))
-                    .color(Color32::from_rgb(251, 191, 36))
+                    .color(warning_color(ui))
                     .strong(),
                 );
             }
@@ -1226,7 +1616,7 @@ impl CipherSneakerApp {
                 }
             });
             if let Some(error) = &self.lock.error {
-                ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+                ui.label(RichText::new(error).color(error_color(ui)));
             }
 
             if open_recovery {
@@ -1279,7 +1669,7 @@ impl CipherSneakerApp {
         if has_outer_whitespace(&self.lock.new_password) {
             ui.label(
                 RichText::new("The new password must not start or end with whitespace.")
-                    .color(Color32::from_rgb(251, 191, 36)),
+                    .color(warning_color(ui)),
             );
         }
         draw_keyboard_warnings(ui);
@@ -1293,7 +1683,7 @@ impl CipherSneakerApp {
                 RichText::new(format!(
                     "Too many failed attempts. Try again in {retry_after} seconds."
                 ))
-                .color(Color32::from_rgb(251, 191, 36))
+                .color(warning_color(ui))
                 .strong(),
             );
         }
@@ -1320,7 +1710,7 @@ impl CipherSneakerApp {
             }
         });
         if let Some(error) = &self.lock.error {
-            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+            ui.label(RichText::new(error).color(error_color(ui)));
         }
         if back {
             self.lock.recovery_open = false;
@@ -1348,7 +1738,7 @@ impl CipherSneakerApp {
         if self.security.screenshot_alert().is_some() {
             let mut show_again = false;
             egui::Frame::new()
-                .fill(Color32::from_rgb(127, 29, 29))
+                .fill(danger_fill(ui))
                 .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
@@ -1409,7 +1799,7 @@ impl CipherSneakerApp {
                     "****-****-****-****-****-****".to_owned()
                 };
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(66, 32, 6))
+                    .fill(caution_fill(ui))
                     .corner_radius(6.0)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
@@ -1434,12 +1824,12 @@ impl CipherSneakerApp {
                             ui.label("Auto-hides after 30 seconds.");
                         }
                         if let Some(notice) = &lock.reset_recovery_notice {
-                            ui.label(RichText::new(notice).color(Color32::from_rgb(134, 239, 172)));
+                            ui.label(RichText::new(notice).color(success_color(ui)));
                         }
                         if lock.reset_recovery_saved {
                             ui.label(
                                 RichText::new("Saved copy verified. The new settings can now be saved.")
-                                    .color(Color32::from_rgb(134, 239, 172))
+                                    .color(success_color(ui))
                                     .strong(),
                             );
                         } else if let Some(started) = lock.reset_recovery_started_at {
@@ -1514,7 +1904,7 @@ impl CipherSneakerApp {
             }
         }
         if let Some(error) = &self.lock.error {
-            ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+            ui.label(RichText::new(error).color(error_color(ui)));
         }
 
         if let Some(action) = recovery_action {
@@ -1607,7 +1997,7 @@ impl CipherSneakerApp {
         }
         if self.read_errors > 0 {
             ui.colored_label(
-                Color32::LIGHT_RED,
+                error_color(ui),
                 format!(
                     "{} entries could not be read. Run Vault Doctor.",
                     self.read_errors
@@ -1671,7 +2061,7 @@ impl CipherSneakerApp {
                         RichText::new(
                             "TOTP enrollment secrets are hidden because of a screenshot alarm.",
                         )
-                        .color(Color32::from_rgb(252, 165, 165)),
+                        .color(error_color(ui)),
                     );
                     if ui.button("Show again").clicked() {
                         show_again = true;
@@ -1716,7 +2106,7 @@ impl CipherSneakerApp {
                 });
             }
             if let Some(error) = &self.totp_settings.error {
-                ui.label(RichText::new(error).color(Color32::from_rgb(252, 165, 165)));
+                ui.label(RichText::new(error).color(error_color(ui)));
             }
             if show_again {
                 self.show_again();
@@ -1736,18 +2126,19 @@ impl CipherSneakerApp {
                     &mut self.compress_imports,
                     "Compress new files when it saves space",
                 );
-                ui.label("TTL for new imports (days, empty = never):");
+                ui.label("Default TTL for new imports:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.import_ttl_days)
-                        .hint_text("never")
-                        .desired_width(70.0),
-                );
+                    egui::TextEdit::singleline(&mut self.import_ttl)
+                        .hint_text("never — or 2d 3h 10s — or 2026-12-31 23:59")
+                        .desired_width(330.0),
+                )
+                .on_hover_text(crate::app::import::TTL_HINT);
             });
         }
         if let Some(mounted) = &self.mount {
             let info = mounted.info();
             egui::Frame::new()
-                .fill(Color32::from_rgb(30, 58, 138))
+                .fill(info_fill(ui))
                 .corner_radius(6.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
@@ -1759,13 +2150,13 @@ impl CipherSneakerApp {
                         .strong(),
                     );
                     ui.label(format!("Pending files: {}",mounted.fs().dirty_count()));
-                    if let Some(error)=mounted.fs().last_error(){ui.colored_label(Color32::LIGHT_RED,error);}
+                    if let Some(error)=mounted.fs().last_error(){ui.colored_label(error_color(ui),error);}
                     ui.label("Native WinFsp drive. Dirty files are persisted after ~300 ms; unmounting flushes pending writes.");
                     ui.label("Remember: external editors on this drive are NOT hidden from screenshots, screen recording or their own local caches.");
                 });
         }
         if let Some(status) = &self.status_message {
-            ui.label(RichText::new(status).color(Color32::from_rgb(147, 197, 253)));
+            ui.label(RichText::new(status).color(info_color(ui)));
         }
         if self.mount.is_some() {
             ui.label("Use the mounted drive for file operations. Unmount to refresh the explorer or run Vault Doctor.");
@@ -1777,7 +2168,7 @@ impl CipherSneakerApp {
         }
         if let Some(sources) = &self.pending_source_delete {
             egui::Frame::new()
-                .fill(Color32::from_rgb(127, 29, 29))
+                .fill(danger_fill(ui))
                 .corner_radius(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
@@ -1809,7 +2200,7 @@ impl CipherSneakerApp {
         }
         if let Some(pending) = self.pending_delete.clone() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(127, 29, 29))
+                .fill(danger_fill(ui))
                 .corner_radius(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
@@ -1857,6 +2248,7 @@ impl CipherSneakerApp {
                 ExplorerAction::History(index) => self.history_for(index),
                 ExplorerAction::Favorite(path) => self.toggle_favorite(path),
                 ExplorerAction::Open(index) => self.open_entry(index, ui.ctx()),
+                ExplorerAction::Hex(index) => self.open_hex_entry(index),
                 ExplorerAction::Export(index) => self.export_entry(index),
                 ExplorerAction::RequestDelete(index) => {
                     if let Some(entry) = self.entries.get(index) {
@@ -1889,7 +2281,7 @@ fn draw_keyboard_warnings(ui: &mut egui::Ui) {
     if win_security::caps_lock_on() {
         ui.label(
             RichText::new("⚠ Caps Lock is ON. Password letters may be entered in the wrong case.")
-                .color(Color32::from_rgb(251, 191, 36)),
+                .color(warning_color(ui)),
         );
     }
     if let Some(layout) = win_security::keyboard_layout_code() {
@@ -1897,7 +2289,7 @@ fn draw_keyboard_warnings(ui: &mut egui::Ui) {
             RichText::new(format!(
                 "Keyboard layout: {layout}. Make sure it matches the layout used for the password."
             ))
-            .color(Color32::from_rgb(147, 197, 253)),
+            .color(info_color(ui)),
         );
     }
 }
@@ -1925,6 +2317,7 @@ enum ExplorerAction {
     History(usize),
     Favorite(String),
     Open(usize),
+    Hex(usize),
     Export(usize),
     RequestDelete(usize),
     ConfirmDelete(PathBuf),
@@ -2050,6 +2443,9 @@ fn draw_file_tree(
                     if ui.button("Open").clicked() {
                         *action = Some(ExplorerAction::Open(index));
                     }
+                    if ui.button("HEX").clicked() {
+                        *action = Some(ExplorerAction::Hex(index));
+                    }
                     if ui.button("Export").clicked() {
                         *action = Some(ExplorerAction::Export(index));
                     }
@@ -2090,6 +2486,12 @@ fn draw_qr(ui: &mut egui::Ui, qr: &crate::auth::QrMatrix, size: f32, id: &str) {
     });
 }
 
+/// Number of editor lines, including the empty final line after a trailing
+/// newline and the first line of an empty buffer.
+fn editor_line_count(text: &str) -> usize {
+    text.split('\n').count().max(1)
+}
+
 #[cfg(test)]
 mod tree_tests {
     use super::*;
@@ -2110,6 +2512,39 @@ mod tree_tests {
             tree.ordered().map(|n| n.name.as_str()).collect::<Vec<_>>(),
             ["b", "z", "a", "c"]
         );
+    }
+}
+
+#[cfg(test)]
+mod editor_number_tests {
+    use super::editor_line_count;
+
+    #[test]
+    fn line_count_includes_empty_and_trailing_lines() {
+        assert_eq!(editor_line_count(""), 1);
+        assert_eq!(editor_line_count("one line"), 1);
+        assert_eq!(editor_line_count("one\ntwo"), 2);
+        assert_eq!(editor_line_count("one\ntwo\n"), 3);
+        assert_eq!(editor_line_count("\n\n"), 3);
+        assert_eq!(editor_line_count("one\r\ntwo"), 2);
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::apply_theme;
+
+    #[test]
+    fn explicit_theme_choices_switch_egui_visuals() {
+        let ctx = eframe::egui::Context::default();
+        apply_theme(&ctx, crate::app::preferences::ThemeChoice::Light);
+        ctx.run_ui(eframe::egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert_eq!(ctx.theme(), eframe::egui::Theme::Light);
+        apply_theme(&ctx, crate::app::preferences::ThemeChoice::Dark);
+        ctx.run_ui(eframe::egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert_eq!(ctx.theme(), eframe::egui::Theme::Dark);
     }
 }
 

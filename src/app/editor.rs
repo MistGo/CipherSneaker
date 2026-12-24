@@ -156,6 +156,7 @@ impl CipherSneakerApp {
         };
         match outcome {
             Ok((disk_path, metadata)) => {
+                let saved_path = metadata.relative_path_str().to_owned();
                 editor.disk_path = Some(disk_path);
                 editor.path_input = metadata.relative_path_str().to_owned();
                 editor.metadata = Some(metadata);
@@ -167,6 +168,10 @@ impl CipherSneakerApp {
                 );
                 let message = editor.message.clone();
                 self.status_message = message;
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("Document saved: {saved_path}"),
+                );
                 self.refresh_entries();
             }
             Err(error) => editor.error = Some(error),

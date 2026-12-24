@@ -25,17 +25,19 @@ use crate::vault_format::{
 };
 use crate::win_security::{self, SecurityEvent, SecurityState, SessionEvents, ThreatMonitor};
 
+mod audit;
 mod backup;
 pub(crate) mod daily;
 mod doctor_ui;
 mod editor;
 mod export;
-mod import;
+pub(crate) mod import;
 mod jobs;
-mod preferences;
+pub(crate) mod preferences;
 mod protected_text;
 mod recovery;
 mod session;
+mod text_encoding;
 
 use crate::storage::verified::{self, Receipt, SourceSnapshot};
 pub use editor::TextEditorState;
@@ -45,6 +47,7 @@ pub use session::{
     has_outer_whitespace, is_disallowed_password_char, recovery_confirmation_ready,
     sanitize_password_field, validate_new_password_input,
 };
+pub use text_encoding::TextEncoding;
 
 /// Idle time after which an unlocked vault locks itself.
 pub const AUTO_LOCK_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -54,6 +57,10 @@ pub const RECOVERY_COPY_CONFIRMATION_WAIT: Duration = Duration::from_secs(30);
 /// Text viewer page window. Files of any size are paged through this window
 /// using authenticated block range reads instead of being loaded at once.
 const TEXT_PAGE_BYTES: usize = 1024 * 1024;
+/// Raw bytes represented by one hexadecimal viewer page.
+pub(crate) const HEX_PAGE_BYTES: usize = 4096;
+/// Bytes per hexadecimal dump row.
+const HEX_ROW_BYTES: usize = 16;
 
 /// Number of leading plaintext bytes inspected to detect text files whose
 /// extension/MIME type does not advertise text.
@@ -97,6 +104,11 @@ pub enum ViewerContent {
         /// Current page with right-aligned IDE-style line numbers, pinned
         /// against paging when Windows accepts `VirtualLock`.
         display: ViewerText,
+        /// Concrete encoding used to decode this page.
+        encoding: TextEncoding,
+        /// Menu selection that produced the concrete `encoding`; may be
+        /// [`TextEncoding::Auto`].
+        encoding_selection: TextEncoding,
         /// Number of plaintext bytes in the current page.
         page_bytes: u64,
         /// Total plaintext size of the file.
@@ -112,6 +124,28 @@ pub enum ViewerContent {
         scroll_max_y: f32,
         /// Previously visited (byte offset, first line) pairs.
         history: Vec<(u64, u64)>,
+    },
+    /// Read-only hexadecimal and printable-ASCII dump, loaded one page at a
+    /// time through authenticated range reads. Used for arbitrary binary
+    /// files and available explicitly for any file.
+    Hex {
+        /// Physical `.vault` file path.
+        disk_path: PathBuf,
+        /// Plaintext byte offset of the first byte shown on this page.
+        offset: u64,
+        /// Formatted offset / hexadecimal / ASCII rows for this page.
+        display: ViewerText,
+        /// Number of plaintext bytes represented on this page.
+        page_bytes: u64,
+        /// Total plaintext size of the file.
+        total_size: u64,
+        /// Previously visited byte offsets.
+        history: Vec<u64>,
+        /// Current vertical scroll position and maximum for keyboard scrolling.
+        scroll_y: f32,
+        scroll_max_y: f32,
+        /// Text of the "jump to byte offset" field.
+        goto_input: String,
     },
     /// Lazily rendered PDF document; only the current page texture is kept.
     Pdf {
@@ -257,6 +291,10 @@ pub struct SetupUiState {
     pub recovery_reveal_until: Option<Instant>,
     /// User confirmed that the recovery code was saved.
     pub recovery_saved: bool,
+    /// The first-run wizard is on the verification-only screen: the code is
+    /// no longer displayed and cannot be reopened; only the saved code can be
+    /// typed back.
+    pub recovery_verify_only: bool,
     /// Recovery code typed back from the saved copy.
     pub recovery_input: ProtectedText,
     /// When the user first revealed, copied or successfully saved the code.
@@ -285,6 +323,7 @@ impl Default for SetupUiState {
             totp_code: ProtectedText::new(),
             recovery_reveal_until: None,
             recovery_saved: false,
+            recovery_verify_only: false,
             recovery_input: ProtectedText::new(),
             recovery_started_at: None,
             recovery_notice: None,
@@ -487,8 +526,9 @@ pub struct CipherSneakerApp {
     pub status_message: Option<String>,
     /// Whether new imports enable per-block compression when beneficial.
     pub compress_imports: bool,
-    /// Optional TTL for new imports, entered as a number of days (empty = never).
-    pub import_ttl_days: String,
+    /// Default TTL expression for new imports: compound duration, local date,
+    /// or empty/0/never. Files in the import preview can override it.
+    pub(crate) import_ttl: String,
     /// Reason shown on the lock screen.
     pub lock_reason: Option<String>,
     /// Warning about pending mounted files discarded during locking. Kept on
@@ -497,6 +537,7 @@ pub struct CipherSneakerApp {
     pub(crate) recovery: recovery::Panel,
     pub(crate) daily: daily::Daily,
     pub(crate) backups: backup::BackupUi,
+    pub(crate) audit: audit::AuditState,
     pub(crate) doctor: doctor_ui::Doctor,
     range_cache: RangeCache,
     pub(crate) job: Option<jobs::Job>,
@@ -538,8 +579,6 @@ impl CipherSneakerApp {
         vault_dir: PathBuf,
         session_events: SessionEvents,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-
         let hwnd = match cc.window_handle() {
             Ok(handle) => match handle.as_raw() {
                 RawWindowHandle::Win32(win32) => {
@@ -590,6 +629,7 @@ impl CipherSneakerApp {
             });
 
         let (preferences, preferences_warning) = preferences::load(&vault_dir);
+        crate::ui::apply_theme(&cc.egui_ctx, preferences.theme);
         let mut cleanup_warnings = Vec::new();
         let pending_cleanup = crate::storage::pending_cleanup_directory();
         if let Some(directory) = &pending_cleanup {
@@ -664,12 +704,13 @@ impl CipherSneakerApp {
             monitor_error,
             status_message: None,
             compress_imports: true,
-            import_ttl_days: String::new(),
+            import_ttl: String::new(),
             lock_reason: None,
             mount_lock_warning: None,
             recovery: Default::default(),
             daily: Default::default(),
             backups: Default::default(),
+            audit: Default::default(),
             doctor: Default::default(),
             range_cache: RangeCache::default(),
             job: None,
@@ -727,8 +768,6 @@ impl CipherSneakerApp {
 
         let metadata = entry.metadata.clone();
         let title = metadata.original_name.clone();
-        let mime = metadata.mime_type.to_ascii_lowercase();
-
         let content = match viewer_kind(&metadata) {
             Some(kind @ ("image" | "pdf")) => {
                 let key = key.clone();
@@ -746,6 +785,8 @@ impl CipherSneakerApp {
                     &entry.disk_path,
                     metadata.original_size,
                     0,
+                    TextEncoding::Auto,
+                    true,
                 ) {
                     Ok(content) => content,
                     Err(error) => {
@@ -771,24 +812,38 @@ impl CipherSneakerApp {
                         }
                     }
                 };
-                if !looks_like_text_prefix(&prefix) {
-                    self.status_message = Some(format!(
-                        "Preview is not supported for {} ({mime}). Export it to open it.",
-                        title
-                    ));
-                    return;
-                }
-                match open_text_viewer(
-                    &mut self.range_cache,
-                    key,
-                    &entry.disk_path,
-                    metadata.original_size,
-                    0,
-                ) {
-                    Ok(content) => content,
-                    Err(error) => {
-                        self.status_message = Some(format!("Could not open file: {error}"));
-                        return;
+                let utf16_bom = (prefix.starts_with(&[0xff, 0xfe])
+                    && !prefix.starts_with(&[0xff, 0xfe, 0x00, 0x00]))
+                    || prefix.starts_with(&[0xfe, 0xff]);
+                if looks_like_text_prefix(&prefix) || utf16_bom {
+                    match open_text_viewer(
+                        &mut self.range_cache,
+                        key,
+                        &entry.disk_path,
+                        metadata.original_size,
+                        0,
+                        TextEncoding::Auto,
+                        false,
+                    ) {
+                        Ok(content) => content,
+                        Err(error) => {
+                            self.status_message = Some(format!("Could not open file: {error}"));
+                            return;
+                        }
+                    }
+                } else {
+                    match open_hex_viewer(
+                        &mut self.range_cache,
+                        key,
+                        &entry.disk_path,
+                        metadata.original_size,
+                        0,
+                    ) {
+                        Ok(content) => content,
+                        Err(error) => {
+                            self.status_message = Some(format!("Could not open file: {error}"));
+                            return;
+                        }
                     }
                 }
             }
@@ -800,6 +855,119 @@ impl CipherSneakerApp {
             hidden: false,
             expires_at: metadata.expires_at,
         });
+    }
+
+    /// Opens any explorer file in the read-only hexadecimal viewer.
+    pub(crate) fn open_hex_entry(&mut self, index: usize) {
+        self.clear_private();
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        if entry.metadata.is_directory {
+            self.status_message =
+                Some("This is a directory entry. Open a file inside it instead.".to_owned());
+            return;
+        }
+        if entry.metadata.is_expired(unix_timestamp_now().unwrap_or(0)) {
+            self.refresh_entries();
+            self.status_message = Some("This file has expired.".to_owned());
+            return;
+        }
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        match open_hex_viewer(
+            &mut self.range_cache,
+            key,
+            &entry.disk_path,
+            entry.metadata.original_size,
+            0,
+        ) {
+            Ok(content) => {
+                self.viewer = Some(SecureViewer {
+                    title: entry.metadata.original_name.clone(),
+                    content,
+                    hidden: false,
+                    expires_at: entry.metadata.expires_at,
+                });
+            }
+            Err(error) => self.status_message = Some(format!("Could not open HEX view: {error}")),
+        }
+    }
+
+    /// Re-decodes the open text viewer from the beginning using a manually
+    /// selected or re-detected character encoding.
+    pub(crate) fn viewer_text_set_encoding(&mut self, selection: TextEncoding) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Text {
+            disk_path,
+            offset,
+            display,
+            encoding,
+            encoding_selection,
+            page_bytes,
+            total_size,
+            first_line,
+            page_newlines,
+            line_count,
+            scroll_y,
+            scroll_max_y,
+            history,
+            ..
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        if selection == *encoding_selection {
+            return;
+        }
+        let resolved = if selection == TextEncoding::Auto {
+            match detect_viewer_encoding(&mut self.range_cache, key, disk_path, *total_size, true) {
+                Ok(encoding) => encoding,
+                Err(error) => {
+                    self.status_message = Some(format!("Could not detect text encoding: {error}"));
+                    return;
+                }
+            }
+        } else {
+            selection
+        };
+        if resolved == *encoding {
+            *encoding_selection = selection;
+            return;
+        }
+        match read_text_page(
+            &mut self.range_cache,
+            key,
+            disk_path,
+            *total_size,
+            0,
+            resolved,
+        ) {
+            Ok((page, new_len)) => {
+                let (new_display, new_newlines, new_lines) = number_text_page(&page, 1);
+                *offset = 0;
+                *page_bytes = new_len;
+                *display = ViewerText::new(new_display);
+                *encoding = resolved;
+                *encoding_selection = selection;
+                *first_line = 1;
+                *page_newlines = new_newlines;
+                *line_count = new_lines;
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
+                history.clear();
+                self.status_message = Some(format!("Text re-decoded as {}.", resolved.label()));
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not change text encoding: {error}"));
+            }
+        }
     }
 
     /// Loads the next text page in the Secure Viewer.
@@ -822,6 +990,8 @@ impl CipherSneakerApp {
             scroll_max_y,
             total_size,
             history,
+            encoding,
+            ..
         } = &mut viewer.content
         else {
             return;
@@ -830,7 +1000,14 @@ impl CipherSneakerApp {
         if *page_bytes == 0 || next >= *total_size {
             return;
         }
-        match read_text_page(&mut self.range_cache, key, disk_path, *total_size, next) {
+        match read_text_page(
+            &mut self.range_cache,
+            key,
+            disk_path,
+            *total_size,
+            next,
+            *encoding,
+        ) {
             Ok((new_page, new_len)) => {
                 let next_first_line = first_line.saturating_add(*page_newlines);
                 let (next_display, next_newlines, next_lines) =
@@ -871,6 +1048,8 @@ impl CipherSneakerApp {
             scroll_max_y,
             total_size,
             history,
+            encoding,
+            ..
         } = &mut viewer.content
         else {
             return;
@@ -878,7 +1057,14 @@ impl CipherSneakerApp {
         let Some(&(previous, previous_first_line)) = history.last() else {
             return;
         };
-        match read_text_page(&mut self.range_cache, key, disk_path, *total_size, previous) {
+        match read_text_page(
+            &mut self.range_cache,
+            key,
+            disk_path,
+            *total_size,
+            previous,
+            *encoding,
+        ) {
             Ok((new_page, new_len)) => {
                 history.pop();
                 *offset = previous;
@@ -894,6 +1080,139 @@ impl CipherSneakerApp {
             }
             Err(error) => {
                 self.status_message = Some(format!("Could not load text page: {error}"));
+            }
+        }
+    }
+
+    /// Loads the next hexadecimal page in the Secure Viewer.
+    pub fn viewer_hex_next(&mut self) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Hex {
+            disk_path,
+            offset,
+            display,
+            page_bytes,
+            total_size,
+            history,
+            scroll_y,
+            scroll_max_y,
+            goto_input,
+            ..
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        let next = offset.saturating_add(*page_bytes);
+        if *page_bytes == 0 || next >= *total_size {
+            return;
+        }
+        match read_hex_page(&mut self.range_cache, key, disk_path, *total_size, next) {
+            Ok((new_display, new_len)) => {
+                history.push(*offset);
+                *offset = next;
+                *page_bytes = new_len;
+                *display = ViewerText::new(new_display);
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
+                *goto_input = format!("{next:#X}");
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not load HEX page: {error}"));
+            }
+        }
+    }
+
+    /// Loads the previous hexadecimal page in the Secure Viewer.
+    pub fn viewer_hex_previous(&mut self) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Hex {
+            disk_path,
+            offset,
+            display,
+            page_bytes,
+            total_size,
+            history,
+            scroll_y,
+            scroll_max_y,
+            goto_input,
+            ..
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        let Some(&previous) = history.last() else {
+            return;
+        };
+        match read_hex_page(&mut self.range_cache, key, disk_path, *total_size, previous) {
+            Ok((new_display, new_len)) => {
+                history.pop();
+                *offset = previous;
+                *page_bytes = new_len;
+                *display = ViewerText::new(new_display);
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
+                *goto_input = format!("{previous:#X}");
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not load HEX page: {error}"));
+            }
+        }
+    }
+
+    /// Jumps the hexadecimal viewer to a row-aligned plaintext byte offset.
+    pub fn viewer_hex_go_to(&mut self, target: u64) {
+        let Some(key) = self.master_key.as_ref() else {
+            return;
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let ViewerContent::Hex {
+            disk_path,
+            offset,
+            display,
+            page_bytes,
+            total_size,
+            history,
+            scroll_y,
+            scroll_max_y,
+            goto_input,
+            ..
+        } = &mut viewer.content
+        else {
+            return;
+        };
+        if *total_size == 0 {
+            return;
+        }
+        let aligned =
+            target.min(total_size.saturating_sub(1)) & !((HEX_ROW_BYTES as u64).saturating_sub(1));
+        if aligned == *offset {
+            *goto_input = format!("{aligned:#X}");
+            return;
+        }
+        match read_hex_page(&mut self.range_cache, key, disk_path, *total_size, aligned) {
+            Ok((new_display, new_len)) => {
+                history.push(*offset);
+                *offset = aligned;
+                *page_bytes = new_len;
+                *display = ViewerText::new(new_display);
+                *scroll_y = 0.0;
+                *scroll_max_y = 0.0;
+                *goto_input = format!("{aligned:#X}");
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Could not jump in HEX view: {error}"));
             }
         }
     }
@@ -979,7 +1298,11 @@ impl CipherSneakerApp {
                 });
                 jobs::DeleteTarget { path, bytes }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        self.audit_record(
+            audit::AuditCategory::Operation,
+            format!("Deletion scheduled: {} container(s).", targets.len()),
+        );
         self.begin_deletion_job(targets);
     }
 }
@@ -991,6 +1314,13 @@ impl Drop for CipherSneakerApp {
             eprintln!("A private clipboard copy could not be cleared before exit");
         }
         self.job.take();
+        if self.master_key.is_some() {
+            self.audit_record(
+                audit::AuditCategory::Session,
+                "Application closed while the vault was unlocked.",
+            );
+            self.audit.clear_after_lock();
+        }
         if let Some(mounted) = self.mount.take() {
             if let Err(error) = mounted.normal_unmount() {
                 eprintln!("Final vault flush failed: {error}");
@@ -1100,29 +1430,41 @@ fn read_text_page(
     disk_path: &Path,
     total_size: u64,
     offset: u64,
+    encoding: TextEncoding,
 ) -> Result<(Zeroizing<String>, u64), String> {
     if total_size == 0 || offset >= total_size {
         return Ok((Zeroizing::new(String::new()), 0));
     }
     let remaining = total_size - offset;
-    // Request a few extra bytes so a UTF-8 code point split at the end of the
-    // window can be completed instead of being cut in half.
+    // Request a few extra bytes so a UTF-8 code point or UTF-16 surrogate
+    // split at the end of the window can be completed or deferred safely.
     let request = remaining.min(TEXT_PAGE_BYTES as u64 + 4);
     let (_, bytes) = cache
         .read(key, disk_path, offset, request)
         .map_err(|error| error.to_string())?;
-    let valid_bytes = match std::str::from_utf8(&bytes) {
-        Ok(_) => bytes.len(),
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => bytes.len(),
-    };
-    let take = if valid_bytes == 0 && !bytes.is_empty() {
-        bytes.len()
-    } else {
-        valid_bytes
-    };
-    let text = String::from_utf8_lossy(&bytes[..take]).into_owned();
-    Ok((Zeroizing::new(text), take as u64))
+    text_encoding::decode_text_page(&bytes, encoding, offset, total_size)
+}
+
+/// Reads a leading plaintext sample and chooses a text encoding for it.
+fn detect_viewer_encoding(
+    cache: &mut RangeCache,
+    key: &MasterKey,
+    disk_path: &Path,
+    total_size: u64,
+    allow_legacy: bool,
+) -> Result<TextEncoding, String> {
+    if total_size == 0 {
+        return Ok(TextEncoding::Utf8);
+    }
+    let request = total_size.min(TEXT_SNIFF_BYTES);
+    let (_, sample) = cache
+        .read(key, disk_path, 0, request)
+        .map_err(|error| error.to_string())?;
+    Ok(text_encoding::detect_encoding(
+        &sample,
+        total_size,
+        allow_legacy,
+    ))
 }
 
 fn open_text_viewer(
@@ -1131,14 +1473,23 @@ fn open_text_viewer(
     disk_path: &Path,
     total_size: u64,
     offset: u64,
+    selection: TextEncoding,
+    allow_legacy: bool,
 ) -> Result<ViewerContent, String> {
-    let (page, page_bytes) = read_text_page(cache, key, disk_path, total_size, offset)?;
+    let encoding = if selection == TextEncoding::Auto {
+        detect_viewer_encoding(cache, key, disk_path, total_size, allow_legacy)?
+    } else {
+        selection
+    };
+    let (page, page_bytes) = read_text_page(cache, key, disk_path, total_size, offset, encoding)?;
     let first_line = 1;
     let (display, page_newlines, line_count) = number_text_page(&page, first_line);
     Ok(ViewerContent::Text {
         disk_path: disk_path.to_path_buf(),
         offset,
         display: ViewerText::new(display),
+        encoding,
+        encoding_selection: selection,
         page_bytes,
         first_line,
         page_newlines,
@@ -1148,6 +1499,119 @@ fn open_text_viewer(
         total_size,
         history: Vec::new(),
     })
+}
+
+/// Reads and formats one hexadecimal page through authenticated range reads.
+fn read_hex_page(
+    cache: &mut RangeCache,
+    key: &MasterKey,
+    disk_path: &Path,
+    total_size: u64,
+    offset: u64,
+) -> Result<(Zeroizing<String>, u64), String> {
+    if total_size == 0 || offset >= total_size {
+        return Ok((Zeroizing::new(String::new()), 0));
+    }
+    let request = total_size.saturating_sub(offset).min(HEX_PAGE_BYTES as u64);
+    let (_, bytes) = cache
+        .read(key, disk_path, offset, request)
+        .map_err(|error| error.to_string())?;
+    let consumed = u64::try_from(bytes.len()).map_err(|_| "HEX page is too large.".to_owned())?;
+    Ok((format_hex_page(&bytes, offset, total_size), consumed))
+}
+
+fn open_hex_viewer(
+    cache: &mut RangeCache,
+    key: &MasterKey,
+    disk_path: &Path,
+    total_size: u64,
+    offset: u64,
+) -> Result<ViewerContent, String> {
+    let (display, page_bytes) = read_hex_page(cache, key, disk_path, total_size, offset)?;
+    Ok(ViewerContent::Hex {
+        disk_path: disk_path.to_path_buf(),
+        offset,
+        display: ViewerText::new(display),
+        page_bytes,
+        total_size,
+        history: Vec::new(),
+        scroll_y: 0.0,
+        scroll_max_y: 0.0,
+        goto_input: format!("{offset:#X}"),
+    })
+}
+
+/// Formats raw bytes as fixed-width offset, hexadecimal and ASCII columns.
+/// Non-printable and non-ASCII bytes appear as `.` in the ASCII column.
+fn format_hex_page(bytes: &[u8], base_offset: u64, total_size: u64) -> Zeroizing<String> {
+    if bytes.is_empty() {
+        return Zeroizing::new(String::new());
+    }
+    let width = format!("{:X}", total_size.saturating_sub(1)).len().max(8);
+    let rows = bytes.len().div_ceil(HEX_ROW_BYTES);
+    let mut display = Zeroizing::new(String::with_capacity(
+        rows.saturating_mul(width.saturating_add(64)),
+    ));
+    use std::fmt::Write as _;
+    for (row_index, row) in bytes.chunks(HEX_ROW_BYTES).enumerate() {
+        if row_index > 0 {
+            display.push('\n');
+        }
+        let offset = base_offset.saturating_add((row_index * HEX_ROW_BYTES) as u64);
+        // Writing to a String is infallible.
+        let _ = write!(&mut *display, "{offset:0width$X}  ");
+        for column in 0..HEX_ROW_BYTES {
+            if column == HEX_ROW_BYTES / 2 {
+                display.push(' ');
+            }
+            if let Some(byte) = row.get(column) {
+                let _ = write!(&mut *display, "{byte:02X} ");
+            } else {
+                display.push_str("   ");
+            }
+        }
+        display.push_str(" |");
+        for column in 0..HEX_ROW_BYTES {
+            let byte = row.get(column).copied();
+            display.push(match byte {
+                Some(value) if (0x20..=0x7e).contains(&value) => char::from(value),
+                Some(_) => '.',
+                None => ' ',
+            });
+        }
+        display.push('|');
+    }
+    display
+}
+
+/// Parses a byte offset entered as decimal or `0x`-prefixed hexadecimal.
+pub(crate) fn parse_hex_offset(text: &str, total_size: u64) -> Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a byte offset.".to_owned());
+    }
+    let value = if let Some(hexadecimal) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hexadecimal.is_empty() {
+            return Err("Enter hexadecimal digits after 0x.".to_owned());
+        }
+        u64::from_str_radix(hexadecimal, 16)
+    } else {
+        trimmed.parse()
+    }
+    .map_err(|_| "Offset must be decimal (4096) or hexadecimal (0x1000).".to_owned())?;
+    if total_size == 0 {
+        return Err("The file is empty.".to_owned());
+    }
+    if value >= total_size {
+        return Err(format!(
+            "Offset {value:#X} is outside the file ({} bytes).",
+            total_size
+        ));
+    }
+    Ok(value)
 }
 
 /// Adds IDE-style line numbers to a page. Line numbers continue from
@@ -1367,8 +1831,15 @@ mod tests {
         let mut collected = String::new();
         let mut pages = 0;
         while offset < metadata.original_size {
-            let (page, page_bytes) =
-                read_text_page(&mut cache, &key, &path, metadata.original_size, offset).unwrap();
+            let (page, page_bytes) = read_text_page(
+                &mut cache,
+                &key,
+                &path,
+                metadata.original_size,
+                offset,
+                TextEncoding::Utf8,
+            )
+            .unwrap();
             assert!(page_bytes > 0);
             collected.push_str(&page);
             offset += page_bytes;
@@ -1411,5 +1882,159 @@ mod tests {
 
         let empty = ViewerText::new(Zeroizing::new(String::new()));
         assert_eq!(empty.as_str(), "");
+    }
+
+    #[test]
+    fn hex_dump_formats_offsets_hex_gaps_and_printable_ascii() {
+        let bytes = [0x00, 0x41, 0x7e, 0x7f, 0xff, 0x0a];
+        let dump = format_hex_page(&bytes, 0x100, 0x200);
+        assert_eq!(
+            dump.as_str(),
+            "00000100  00 41 7E 7F FF 0A                                 |.A~...          |"
+        );
+        let row = [b'X'; 16];
+        let mut two_rows = row.to_vec();
+        two_rows.extend_from_slice(&row[..2]);
+        let dump = format_hex_page(&two_rows, 0xffff_fff0, 0x1_0000_0002);
+        let lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].starts_with("0FFFFFFF0  58 58 58 58 58 58 58 58  58 58 58 58 58 58 58 58  |")
+        );
+        assert!(lines[0].ends_with("|XXXXXXXXXXXXXXXX|"));
+        assert!(lines[1].starts_with("100000000  58 58 "));
+        assert!(lines[1].ends_with("|XX              |"));
+        assert!(format_hex_page(&[], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn hex_offset_input_accepts_decimal_and_hex_and_rejects_out_of_range_values() {
+        assert_eq!(parse_hex_offset("0", 16).unwrap(), 0);
+        assert_eq!(parse_hex_offset("15", 16).unwrap(), 15);
+        assert_eq!(parse_hex_offset("0x0a", 16).unwrap(), 10);
+        assert_eq!(parse_hex_offset(" 0XFF ", 256).unwrap(), 255);
+        assert!(parse_hex_offset("", 16).is_err());
+        assert!(parse_hex_offset("0x", 16).is_err());
+        assert!(parse_hex_offset("-1", 16).is_err());
+        assert!(parse_hex_offset("xyz", 16).is_err());
+        assert!(parse_hex_offset("16", 16).is_err());
+        assert!(parse_hex_offset("0", 0).is_err());
+    }
+
+    #[test]
+    fn hex_viewer_pages_encrypted_binary_files_without_losing_bytes() {
+        let base = std::env::temp_dir().join(format!(
+            "ciphersneaker-hex-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("binary.vault");
+        let key = MasterKey::from_bytes([0x3c; 32]);
+        let bytes: Vec<u8> = (0..HEX_PAGE_BYTES * 2 + 37)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let metadata = VaultMetadata::new(
+            "blob.bin",
+            bytes.len() as u64,
+            1,
+            "application/octet-stream",
+        )
+        .unwrap();
+        let container =
+            encrypt_bytes_with_options(&key, &bytes, &metadata, EncryptOptions::default()).unwrap();
+        crate::vault_format::write_atomic_file(&path, &container).unwrap();
+        let mut cache = RangeCache::default();
+        let mut offset = 0u64;
+        let mut pages = 0;
+        while offset < bytes.len() as u64 {
+            let (display, consumed) =
+                read_hex_page(&mut cache, &key, &path, bytes.len() as u64, offset).unwrap();
+            assert!(consumed > 0);
+            assert!(consumed <= HEX_PAGE_BYTES as u64);
+            assert_eq!(
+                display.lines().count(),
+                consumed.div_ceil(HEX_ROW_BYTES as u64) as usize
+            );
+            assert!(display
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with(&format!("{offset:08X}  ")));
+            offset += consumed;
+            pages += 1;
+        }
+        assert_eq!(offset, bytes.len() as u64);
+        assert_eq!(pages, 3);
+        let opened = open_hex_viewer(&mut cache, &key, &path, bytes.len() as u64, 0).unwrap();
+        let ViewerContent::Hex {
+            display,
+            page_bytes,
+            total_size,
+            ..
+        } = opened
+        else {
+            panic!("expected a HEX viewer");
+        };
+        assert_eq!(
+            display.as_str().lines().count(),
+            (HEX_PAGE_BYTES / HEX_ROW_BYTES)
+        );
+        assert_eq!(page_bytes, HEX_PAGE_BYTES as u64);
+        assert_eq!(total_size, bytes.len() as u64);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_encoded_text_is_detected_and_decoded_from_an_encrypted_container() {
+        let base = std::env::temp_dir().join(format!(
+            "ciphersneaker-encoding-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("legacy.vault");
+        let key = MasterKey::from_bytes([0x4d; 32]);
+        let source = "Съешь же ещё этих мягких французских булок, да выпей чаю.\r\n\
+                      Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.\r\n";
+        let (bytes, _, had_errors) = encoding_rs::WINDOWS_1251.encode(source);
+        assert!(!had_errors);
+        let metadata =
+            VaultMetadata::new("legacy.txt", bytes.len() as u64, 1, "text/plain").unwrap();
+        let container =
+            encrypt_bytes_with_options(&key, &bytes, &metadata, EncryptOptions::default()).unwrap();
+        crate::vault_format::write_atomic_file(&path, &container).unwrap();
+        let mut cache = RangeCache::default();
+        let opened = open_text_viewer(
+            &mut cache,
+            &key,
+            &path,
+            metadata.original_size,
+            0,
+            TextEncoding::Auto,
+            true,
+        )
+        .unwrap();
+        let ViewerContent::Text {
+            display,
+            encoding,
+            encoding_selection,
+            page_bytes,
+            total_size,
+            ..
+        } = opened
+        else {
+            panic!("expected a text viewer");
+        };
+        assert_eq!(encoding, TextEncoding::Windows1251);
+        assert_eq!(encoding_selection, TextEncoding::Auto);
+        assert_eq!(page_bytes, metadata.original_size);
+        assert_eq!(total_size, metadata.original_size);
+        assert!(display.as_str().contains("Съешь же ещё"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

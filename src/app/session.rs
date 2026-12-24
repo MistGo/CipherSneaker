@@ -61,7 +61,9 @@ impl CipherSneakerApp {
         if self.security.screenshot_alert().is_some() {
             if let Some(viewer) = &mut self.viewer {
                 viewer.hidden = true;
-                if let ViewerContent::Text { display, .. } = &mut viewer.content {
+                if let ViewerContent::Text { display, .. } | ViewerContent::Hex { display, .. } =
+                    &mut viewer.content
+                {
                     if let Err(error) = display.seal() {
                         self.lock_now(Some(format!(
                             "Locked because hidden viewer text could not be protected in memory: {error}"
@@ -138,12 +140,22 @@ impl CipherSneakerApp {
     fn handle_security_event(&mut self, event: SecurityEvent) {
         match event {
             SecurityEvent::CaptureAppsChanged(_) => {}
-            SecurityEvent::ScreenshotDetected { .. } => {
+            SecurityEvent::ScreenshotDetected {
+                source,
+                clipboard_cleared,
+            } => {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.hidden = true;
                 }
                 self.status_message = Some("Screenshot attempt detected.".to_owned());
+                self.audit_record(
+                    audit::AuditCategory::Security,
+                    format!(
+                        "Screenshot alarm raised: {source:?}; clipboard image cleared: {clipboard_cleared}."
+                    ),
+                );
             }
+            SecurityEvent::CaptureIgnoredOutside { .. } => {}
             SecurityEvent::MonitorError(message) => {
                 self.monitor_error = Some(message);
             }
@@ -433,6 +445,7 @@ impl CipherSneakerApp {
     /// drive writes and releases the mount, its key material and its directory
     /// lock before showing the lock screen.
     pub fn lock_now(&mut self, reason: Option<String>) {
+        self.audit_before_lock(reason.as_deref());
         let mut mounted = self.mount.take();
         if let Some(mount) = mounted.as_mut() {
             mount.stop_io();
@@ -552,6 +565,7 @@ impl CipherSneakerApp {
                 self.setup.totp_code.zeroize();
                 self.setup.recovery_reveal_until = None;
                 self.setup.recovery_saved = false;
+                self.setup.recovery_verify_only = false;
                 self.setup.recovery_input.zeroize();
                 self.setup.recovery_started_at = None;
                 self.setup.recovery_notice = None;
@@ -647,6 +661,8 @@ impl CipherSneakerApp {
         match outcome {
             Ok(unlocked) => {
                 self.master_key = Some(Arc::new(unlocked.into_master_key()));
+                self.audit_load_after_unlock();
+                self.audit_record(audit::AuditCategory::Session, "Vault unlocked");
                 self.auto_close_armed = true;
                 self.lock.clear_credentials();
                 self.lock.error = None;
@@ -1192,12 +1208,13 @@ mod tests {
             monitor_error: None,
             status_message: Some("Unlocked test vault".to_owned()),
             compress_imports: true,
-            import_ttl_days: String::new(),
+            import_ttl: String::new(),
             lock_reason: None,
             mount_lock_warning: None,
             recovery: Default::default(),
             daily: Default::default(),
             backups: Default::default(),
+            audit: Default::default(),
             doctor: Default::default(),
             range_cache: Default::default(),
             job: None,
@@ -1662,6 +1679,17 @@ mod tests {
         assert!(app.job.is_none());
         assert!(app.master_key.is_none());
         assert_eq!(app.screen, Screen::Lock);
+        assert!(
+            app.audit.entries().is_empty(),
+            "plaintext audit entries must be wiped before the lock screen"
+        );
+        assert!(directory.0.join(crate::app::audit::AUDIT_FILE).is_file());
+        let mut recovered_audit = crate::app::audit::AuditState::default();
+        recovered_audit.load(&directory.0, &key);
+        assert!(recovered_audit
+            .entries()
+            .iter()
+            .any(|entry| entry.message.contains("Vault locked")));
 
         let after_lock = fs::read(&path);
         match after_lock {

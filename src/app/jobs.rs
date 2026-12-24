@@ -179,6 +179,7 @@ impl CipherSneakerApp {
             return;
         }
         let mut job = self.job.take().expect("finished job");
+        let job_label = job.label;
         let joined = job.worker.take().expect("finished worker").join();
         let result = match joined {
             Ok(result) => result,
@@ -202,7 +203,10 @@ impl CipherSneakerApp {
             expires_at: meta.expires_at,
         };
         match result {
-            Ok(Output::Preview(preview)) => self.daily.preview = Some(preview),
+            Ok(Output::Preview(preview)) => {
+                self.daily.preview = Some(preview);
+                self.daily.import_error = None;
+            }
             Ok(Output::Deleted(report)) => {
                 self.range_cache.clear();
                 self.pending_delete = None;
@@ -226,13 +230,31 @@ impl CipherSneakerApp {
                         report.errors.join("; ")
                     ));
                 }
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label}: {message}"),
+                );
                 self.status_message = Some(message);
             }
             Ok(Output::Message(message)) | Err(message) if self.backups.open => {
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label}: {message}"),
+                );
                 self.backups.message = message
             }
-            Ok(Output::Message(message)) => self.status_message = Some(message),
+            Ok(Output::Message(message)) => {
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label}: {message}"),
+                );
+                self.status_message = Some(message);
+            }
             Err(message) => {
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label} failed: {message}"),
+                );
                 if let Some(SecureViewer {
                     content: ViewerContent::Pdf { error, .. },
                     ..
@@ -244,10 +266,18 @@ impl CipherSneakerApp {
                 }
             }
             _ if job.progress.check().is_err() => {
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label}: cancelled"),
+                );
                 self.status_message = Some("Operation cancelled.".into())
             }
             Ok(Output::Imported(message, candidates)) => {
                 self.refresh_entries();
+                self.audit_record(
+                    audit::AuditCategory::Operation,
+                    format!("{job_label}: {message}"),
+                );
                 self.status_message = Some(message);
                 self.pending_source_delete = (!candidates.is_empty()).then_some(candidates);
             }

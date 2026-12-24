@@ -87,7 +87,7 @@ impl CipherSneakerApp {
             ui.label(entry.metadata.relative_path_str());
             ui.label("10 versions • 32 MiB total per document • oldest versions including checkpoints rotate out. Restoring replaces the current contents and keeps the current path.");
             if entry.metadata.original_size > 32 * 1024 * 1024 {
-                ui.colored_label(egui::Color32::YELLOW,"Current document exceeds the limit. Restoring will replace it without an automatic version.");
+                ui.colored_label(crate::ui::warning_color(ui),"Current document exceeds the limit. Restoring will replace it without an automatic version.");
             }
             if !ro {
                 ui.horizontal_wrapped(|ui| {

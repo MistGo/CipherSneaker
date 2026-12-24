@@ -37,6 +37,31 @@ pub enum AutoCloseDelay {
     Never,
 }
 
+/// Theme preference stored in the plaintext app preferences file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    /// Follow the Windows app theme and react to live system theme changes.
+    #[default]
+    System,
+    /// Always use light visuals.
+    Light,
+    /// Always use dark visuals.
+    Dark,
+}
+
+impl ThemeChoice {
+    pub(crate) const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::System => "Follow Windows",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 impl AutoCloseDelay {
     /// Choices shown in the interface, in increasing order of delay.
     pub const ALL: [Self; 6] = [
@@ -84,6 +109,8 @@ pub struct Preferences {
     /// AEAD suite selected for newly created containers; existing files remain
     /// readable regardless of this preference.
     pub new_file_suite: CipherSuite,
+    /// Window/control theme. `System` follows Windows and updates live.
+    pub theme: ThemeChoice,
 }
 
 impl Default for Preferences {
@@ -91,6 +118,7 @@ impl Default for Preferences {
         Self {
             auto_close: AutoCloseDelay::ThirtyMinutes,
             new_file_suite: CipherSuite::XChaCha20Poly1305,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -180,6 +208,7 @@ mod tests {
         assert_eq!(loaded, Preferences::default());
         assert_eq!(loaded.auto_close, AutoCloseDelay::ThirtyMinutes);
         assert_eq!(loaded.new_file_suite, CipherSuite::XChaCha20Poly1305);
+        assert_eq!(loaded.theme, ThemeChoice::System);
         assert!(warning.is_none());
     }
 
@@ -225,7 +254,23 @@ mod tests {
         let (loaded, warning) = load(&directory.0);
         assert_eq!(loaded.auto_close, AutoCloseDelay::OneMinute);
         assert_eq!(loaded.new_file_suite, CipherSuite::XChaCha20Poly1305);
+        assert_eq!(loaded.theme, ThemeChoice::System);
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn every_theme_choice_roundtrips() {
+        let directory = Directory::new("theme-roundtrip");
+        for theme in ThemeChoice::ALL {
+            let preferences = Preferences {
+                theme,
+                ..Preferences::default()
+            };
+            save(&directory.0, &preferences).unwrap();
+            let (loaded, warning) = load(&directory.0);
+            assert_eq!(loaded, preferences);
+            assert!(warning.is_none());
+        }
     }
 
     #[test]
