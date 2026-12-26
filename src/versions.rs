@@ -244,7 +244,7 @@ pub(crate) fn restore(target: &Path, key: &MasterKey, v: &Version) -> Result<()>
     write(target, key, &encoded)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Record {
     file: String,
     path: String,
@@ -262,6 +262,7 @@ pub(crate) enum Status {
     Conflict,
 }
 
+#[derive(Clone)]
 pub(crate) struct Recovery {
     pub target: PathBuf,
     pub path: String,

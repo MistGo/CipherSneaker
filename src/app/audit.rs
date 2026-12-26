@@ -71,6 +71,8 @@ pub(crate) struct AuditState {
     /// A damaged log is not overwritten automatically; the user must reset it.
     blocked: bool,
     pub(crate) warning: Option<String>,
+    loading: bool,
+    pending: Vec<(AuditCategory, String)>,
 }
 
 impl Drop for AuditState {
@@ -89,9 +91,43 @@ impl AuditState {
             entry.message.zeroize();
         }
         self.entries.clear();
+        for (_, message) in &mut self.pending {
+            message.zeroize();
+        }
+        self.pending.clear();
         self.confirm_clear = false;
     }
 
+    fn append(&mut self, category: AuditCategory, message: String) -> Option<Vec<AuditEntry>> {
+        if self.blocked || self.loading {
+            return None;
+        }
+        let time = unix_timestamp_now().unwrap_or(0);
+        self.entries.push(AuditEntry {
+            time,
+            category,
+            message,
+        });
+        if self.entries.len() > MAX_AUDIT_ENTRIES {
+            let excess = self.entries.len() - MAX_AUDIT_ENTRIES;
+            for mut entry in self.entries.drain(..excess) {
+                entry.message.zeroize();
+            }
+        }
+        Some(self.entries.clone())
+    }
+
+    fn queue_pending(&mut self, category: AuditCategory, message: String) {
+        self.pending.push((category, message));
+        if self.pending.len() > MAX_AUDIT_ENTRIES {
+            let excess = self.pending.len() - MAX_AUDIT_ENTRIES;
+            for (_, mut message) in self.pending.drain(..excess) {
+                message.zeroize();
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn load(&mut self, vault_dir: &Path, master: &MasterKey) {
         self.clear_memory();
         match read_audit_entries(vault_dir, master) {
@@ -109,6 +145,7 @@ impl AuditState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn record(
         &mut self,
         vault_dir: &Path,
@@ -144,6 +181,7 @@ impl AuditState {
     pub(crate) fn clear_after_lock(&mut self) {
         self.clear_memory();
         self.confirm_clear = false;
+        self.loading = false;
     }
 }
 
@@ -216,7 +254,32 @@ impl CipherSneakerApp {
         let Some(key) = self.master_key.as_ref().map(Arc::clone) else {
             return;
         };
-        self.audit.load(&self.vault_dir, &key);
+        let directory = self.vault_dir.clone();
+        self.audit.loading = true;
+        self.begin_job("Loading audit log", 0, move |progress| {
+            progress.check()?;
+            let result = read_audit_entries(&directory, &key);
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.audit.loading = false;
+                match result {
+                    Ok(entries) => {
+                        app.audit.entries = entries;
+                        app.audit.blocked = false;
+                        app.audit.warning = None;
+                    }
+                    Err(error) => {
+                        app.audit.blocked = true;
+                        app.audit.warning = Some(format!(
+                            "Audit log could not be loaded: {error}. It will not be overwritten automatically; you can reset it from the Audit log panel."
+                        ));
+                    }
+                }
+                let pending = std::mem::take(&mut app.audit.pending);
+                for (category, message) in pending {
+                    app.audit_record(category, message);
+                }
+            })))
+        });
     }
 
     pub(crate) fn audit_record(&mut self, category: AuditCategory, message: impl Into<String>) {
@@ -226,21 +289,52 @@ impl CipherSneakerApp {
         let Some(key) = self.master_key.as_ref().map(Arc::clone) else {
             return;
         };
-        self.audit
-            .record(&self.vault_dir, &key, category, message.into());
+        let message = message.into();
+        if self.audit.loading {
+            self.audit.queue_pending(category, message);
+            return;
+        }
+        let Some(entries) = self.audit.append(category, message) else {
+            return;
+        };
+        let directory = self.vault_dir.clone();
+        self.begin_job("Saving audit log", 0, move |progress| {
+            progress.check()?;
+            let result = write_audit_entries(&directory, &key, &entries);
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(()) => app.audit.warning = None,
+                Err(error) => {
+                    app.audit.warning = Some(format!(
+                        "Audit log could not be saved: {error}. Recent entries remain in memory until lock and may be lost."
+                    ));
+                }
+            })))
+        });
     }
 
     pub(crate) fn audit_before_lock(&mut self, reason: Option<&str>) {
-        if self.master_key.is_none() {
+        let Some(key) = self.master_key.as_ref().map(Arc::clone) else {
             return;
-        }
-        self.audit_record(
-            AuditCategory::Session,
-            format!(
-                "Vault locked: {}",
-                reason.unwrap_or("manual lock or window close")
-            ),
+        };
+        let message = format!(
+            "Vault locked: {}",
+            reason.unwrap_or("manual lock or window close")
         );
+        // Any active loading job has already been joined by `lock_now`.
+        // Publish the final marker from the in-memory entries that remain.
+        self.audit.loading = false;
+        if let Some(entries) = self.audit.append(AuditCategory::Session, message) {
+            // Locking immediately wipes the master key and joins all workers.
+            // Flush this final marker at the security boundary so it cannot be
+            // lost with a queued background write.
+            if let Err(error) = write_audit_entries(&self.vault_dir, &key, &entries) {
+                self.audit.warning = Some(format!(
+                    "Audit log could not be saved: {error}. Recent entries remain in memory until lock and may be lost."
+                ));
+            } else {
+                self.audit.warning = None;
+            }
+        }
         self.audit.clear_after_lock();
     }
 
@@ -325,44 +419,37 @@ impl CipherSneakerApp {
             self.audit.confirm_clear = false;
         }
         if confirm_clear {
-            let Some(key) = self.master_key.as_ref().map(Arc::clone) else {
-                return;
-            };
             self.audit.clear_memory();
-            match write_audit_entries(&self.vault_dir, &key, &self.audit.entries) {
-                Ok(()) => {
-                    self.audit.warning = None;
-                    self.audit_record(
-                        AuditCategory::Session,
-                        "Audit log cleared by the user.".to_owned(),
-                    );
-                }
-                Err(error) => {
-                    self.audit.warning = Some(format!("Audit log could not be cleared: {error}"));
-                }
-            }
+            self.audit.warning = None;
+            self.audit_record(
+                AuditCategory::Session,
+                "Audit log cleared by the user.".to_owned(),
+            );
         }
         if reset_damaged {
             let path = self.vault_dir.join(AUDIT_FILE);
-            let remove_result = match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.to_string()),
-            };
-            match remove_result {
-                Ok(()) => {
-                    self.audit.blocked = false;
-                    self.audit.clear_memory();
-                    self.audit.warning = None;
-                    self.audit_record(
-                        AuditCategory::Security,
-                        "Damaged audit log was reset by the user.".to_owned(),
-                    );
-                }
-                Err(error) => {
-                    self.audit.warning = Some(format!("Audit log could not be reset: {error}"));
-                }
-            }
+            self.begin_job("Resetting audit log", 0, move |progress| {
+                progress.check()?;
+                let result = match fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                };
+                Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                    Ok(()) => {
+                        app.audit.blocked = false;
+                        app.audit.clear_memory();
+                        app.audit.warning = None;
+                        app.audit_record(
+                            AuditCategory::Security,
+                            "Damaged audit log was reset by the user.".to_owned(),
+                        );
+                    }
+                    Err(error) => {
+                        app.audit.warning = Some(format!("Audit log could not be reset: {error}"));
+                    }
+                })))
+            });
         }
         if close {
             self.audit.open = false;

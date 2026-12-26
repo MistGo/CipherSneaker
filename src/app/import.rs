@@ -501,31 +501,29 @@ impl CipherSneakerApp {
         let Some(paths) = self.pending_source_delete.take() else {
             return;
         };
-        let mut deleted_files = 0usize;
-        let mut deleted_dirs = 0usize;
-        let mut errors = Vec::new();
-        let Some(key) = self.master_key.as_deref() else {
+        let Some(key) = self.master_key.clone() else {
             return;
         };
-        for (path, snapshot) in &paths {
-            secure_delete_source_path(
-                key,
-                path,
-                snapshot,
-                &mut deleted_files,
-                &mut deleted_dirs,
-                &mut errors,
-            );
-        }
-        self.status_message = Some(if errors.is_empty() {
-            format!(
-                "Deleted original plaintext: {deleted_files} file(s), {deleted_dirs} folder(s) (best-effort overwrite with zeros)."
-            )
-        } else {
-            format!(
-                "Deleted original {deleted_files} file(s), {deleted_dirs} folder(s). Errors: {}",
-                errors.join("; ")
-            )
+        self.begin_job("Deleting imported originals", 0, move |progress| {
+            let mut deleted_files = 0usize;
+            let mut deleted_dirs = 0usize;
+            let mut errors = Vec::new();
+            for (path, snapshot) in &paths {
+                progress.check()?;
+                secure_delete_source_path(
+                    &key,
+                    path,
+                    snapshot,
+                    &mut deleted_files,
+                    &mut deleted_dirs,
+                    &mut errors,
+                );
+            }
+            Ok(jobs::Output::Message(if errors.is_empty() {
+                format!("Deleted original plaintext: {deleted_files} file(s), {deleted_dirs} folder(s) (best-effort overwrite with zeros).")
+            } else {
+                format!("Deleted original {deleted_files} file(s), {deleted_dirs} folder(s). Errors: {}", errors.join("; "))
+            }))
         });
     }
 

@@ -60,41 +60,34 @@ impl CipherSneakerApp {
             self.status_message = Some("This file has expired.".to_owned());
             return;
         }
-        let Some(key) = &self.master_key else {
+        let Some(key) = self.master_key.clone() else {
             return;
         };
-        let decrypted = match decrypt_file(key, &entry.disk_path) {
-            Ok(decrypted) => decrypted,
-            Err(error) => {
-                self.status_message = Some(format!("Could not open file for editing: {error}"));
-                return;
+        let disk_path = entry.disk_path.clone();
+        let metadata = entry.metadata.clone();
+        let path_input = metadata.relative_path_str().to_owned();
+        self.begin_job("Opening editor", metadata.original_size, move |progress| {
+            progress.check()?;
+            let decrypted = decrypt_file(&key, &disk_path).map_err(|error| error.to_string())?;
+            progress.advance(metadata.original_size as usize);
+            if !looks_like_text(decrypted.plaintext()) {
+                return Err("File is not UTF-8 text (or contains binary control bytes); binary editing is not supported.".into());
             }
-        };
-        if !looks_like_text(decrypted.plaintext()) {
-            self.status_message = Some(
-                "File is not UTF-8 text (or contains binary control bytes); binary editing is not supported."
-                    .to_owned(),
-            );
-            return;
-        }
-        let (_, plaintext) = decrypted.into_parts();
-        let text = match ProtectedText::from_buffer(plaintext) {
-            Ok(text) => text,
-            Err(_) => {
-                self.status_message =
-                    Some("File is not valid UTF-8 text; export it to edit externally.".to_owned());
-                return;
-            }
-        };
-        self.viewer = None;
-        self.editor = Some(TextEditorState {
-            disk_path: Some(entry.disk_path),
-            metadata: Some(entry.metadata.clone()),
-            path_input: entry.metadata.relative_path_str().to_owned(),
-            text,
-            dirty: false,
-            error: None,
-            message: None,
+            let (_, plaintext) = decrypted.into_parts();
+            let text = ProtectedText::from_buffer(plaintext)
+                .map_err(|_| "File is not valid UTF-8 text; export it to edit externally.".to_owned())?;
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.viewer = None;
+                app.editor = Some(TextEditorState {
+                    disk_path: Some(disk_path),
+                    metadata: Some(metadata),
+                    path_input,
+                    text,
+                    dirty: false,
+                    error: None,
+                    message: None,
+                });
+            })))
         });
     }
 
@@ -114,68 +107,69 @@ impl CipherSneakerApp {
             suite: self.preferences.new_file_suite,
             ..EncryptOptions::default()
         };
-        let outcome: Result<(PathBuf, VaultMetadata), String> = {
-            let Some(editor) = self.editor.as_mut() else {
-                return;
-            };
-            editor.error = None;
-            editor.message = None;
-            if let Some(disk_path) = editor.disk_path.clone() {
-                match editor.metadata.clone() {
-                    Some(metadata) => {
-                        update_text_entry(&key, &disk_path, &metadata, &editor.text, options)
-                            .map(|metadata| (disk_path, metadata))
-                    }
-                    None => Err("Existing file metadata is missing.".to_owned()),
-                }
-            } else {
-                let normalized = match normalize_editor_path(&editor.path_input) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        editor.error = Some(error);
-                        return;
-                    }
-                };
-                let collision = self.entries.iter().any(|entry| {
-                    entry
-                        .metadata
-                        .relative_path_str()
-                        .eq_ignore_ascii_case(&normalized)
-                });
-                if collision {
-                    Err(format!(
-                        "A file or directory named {normalized} already exists."
-                    ))
-                } else {
-                    create_text_entry(&key, &self.vault_dir, &normalized, &editor.text, options)
-                }
-            }
-        };
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        match outcome {
-            Ok((disk_path, metadata)) => {
-                let saved_path = metadata.relative_path_str().to_owned();
-                editor.disk_path = Some(disk_path);
-                editor.path_input = metadata.relative_path_str().to_owned();
-                editor.metadata = Some(metadata);
-                editor.dirty = false;
-                editor.error = None;
-                editor.message = Some(
-                    "Saved directly into the encrypted vault (AEAD and SHA-256 verified)."
-                        .to_owned(),
-                );
-                let message = editor.message.clone();
-                self.status_message = message;
-                self.audit_record(
-                    audit::AuditCategory::Operation,
-                    format!("Document saved: {saved_path}"),
-                );
-                self.refresh_entries();
-            }
-            Err(error) => editor.error = Some(error),
-        }
+        editor.error = None;
+        editor.message = Some("Saving encrypted document in the background…".to_owned());
+        let editor_path = editor.disk_path.clone();
+        let editor_metadata = editor.metadata.clone();
+        let editor_input = editor.path_input.clone();
+        let editor_text = editor.text.clone();
+        let entries = self.entries.clone();
+        let vault_dir = self.vault_dir.clone();
+        self.begin_job(
+            "Saving encrypted document",
+            editor_text.as_str().len() as u64,
+            move |progress| {
+                progress.check()?;
+                let outcome = if let Some(disk_path) = editor_path {
+                    match editor_metadata {
+                        Some(metadata) => {
+                            update_text_entry(&key, &disk_path, &metadata, &editor_text, options)
+                                .map(|metadata| (disk_path, metadata))
+                        }
+                        None => Err("Existing file metadata is missing.".to_owned()),
+                    }
+                } else {
+                    let normalized = normalize_editor_path(&editor_input)?;
+                    if entries.iter().any(|entry| {
+                        entry
+                            .metadata
+                            .relative_path_str()
+                            .eq_ignore_ascii_case(&normalized)
+                    }) {
+                        Err(format!(
+                            "A file or directory named {normalized} already exists."
+                        ))
+                    } else {
+                        create_text_entry(&key, &vault_dir, &normalized, &editor_text, options)
+                    }
+                }?;
+                progress.advance(editor_text.as_str().len());
+                Ok(jobs::Output::Apply(Box::new(move |app| {
+                    let Some(editor) = app.editor.as_mut() else {
+                        return;
+                    };
+                    let saved_path = outcome.1.relative_path_str().to_owned();
+                    editor.disk_path = Some(outcome.0);
+                    editor.path_input = outcome.1.relative_path_str().to_owned();
+                    editor.metadata = Some(outcome.1);
+                    editor.dirty = false;
+                    editor.error = None;
+                    editor.message = Some(
+                        "Saved directly into the encrypted vault (AEAD and SHA-256 verified)."
+                            .to_owned(),
+                    );
+                    app.status_message = editor.message.clone();
+                    app.audit_record(
+                        audit::AuditCategory::Operation,
+                        format!("Document saved: {saved_path}"),
+                    );
+                    app.refresh_entries();
+                })))
+            },
+        );
     }
 
     /// Closes the internal text editor and wipes its plaintext buffer.

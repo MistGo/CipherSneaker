@@ -288,7 +288,7 @@ impl CipherSneakerApp {
             return self.exit_requested;
         }
         if let Some(job) = self.job.as_mut() {
-            if !job.stop() {
+            if !job.stop(&mut self.config, &mut self.mount) {
                 self.lock_now(Some(
                     "Auto-close stopped background cleanup, but its temporary plaintext could not be removed. Review the destination before closing."
                         .into(),
@@ -354,25 +354,25 @@ impl CipherSneakerApp {
             self.status_message = Some("Unlock the writable vault first.".into());
             return;
         };
-        match MountedVault::mount_locked_with_suite(
-            key,
-            &self.vault_dir,
-            lock,
-            self.daily.read_only(),
-            self.preferences.new_file_suite,
-        ) {
-            Ok(mounted) => {
-                let info = mounted.info().clone();
-                self.status_message = Some(format!(
-                    "Mounted at {} using {}. External programs on this drive are not protected from screenshots.",
-                    info.drive_path, info.engine
-                ));
-                self.mount = Some(mounted);
-            }
-            Err(error) => {
-                self.status_message = Some(format!("Mount failed: {error}"));
-            }
-        }
+        let root = self.vault_dir.clone();
+        let read_only = self.daily.read_only();
+        let suite = self.preferences.new_file_suite;
+        self.begin_job("Mounting vault drive", 0, move |progress| {
+            progress.check()?;
+            let result = MountedVault::mount_locked_with_suite(key, &root, lock, read_only, suite)
+                .map_err(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(mounted) => {
+                    let info = mounted.info().clone();
+                    app.status_message = Some(format!(
+                        "Mounted at {} using {}. External programs on this drive are not protected from screenshots.",
+                        info.drive_path, info.engine
+                    ));
+                    app.mount = Some(mounted);
+                }
+                Err(error) => app.status_message = Some(format!("Mount failed: {error}")),
+            })))
+        });
     }
 
     pub(crate) fn panic_lock(&mut self) {
@@ -388,13 +388,12 @@ impl CipherSneakerApp {
     /// drive writes and releases the mount, its key material and its directory
     /// lock before showing the lock screen.
     pub fn lock_now(&mut self, reason: Option<String>) {
-        self.audit_before_lock(reason.as_deref());
         let mut mounted = self.mount.take();
         if let Some(mount) = mounted.as_mut() {
             mount.stop_io();
         }
         let mut reason = if let Some(mut job) = self.job.take() {
-            if job.stop() {
+            if job.stop(&mut self.config, &mut self.mount) {
                 reason
             } else {
                 Some(format!("Locked. {}", job.interruption_warning()))
@@ -402,8 +401,21 @@ impl CipherSneakerApp {
         } else {
             reason
         };
+        self.audit_before_lock(reason.as_deref());
         self.range_cache.clear();
         self.save_daily();
+        if let Some(mut save_job) = self.job.take() {
+            let completed = if save_job.is_secure_notes_save() {
+                save_job.finish_and_apply(self)
+            } else {
+                save_job.stop(&mut self.config, &mut self.mount)
+            };
+            if !completed {
+                reason = Some(
+                    "Could not finish saving pending notes or favorites before locking.".into(),
+                );
+            }
+        }
         reason = if self.daily.dirty.is_some() {
             Some("Could not save pending notes or favorites before locking.".into())
         } else {
@@ -465,19 +477,63 @@ impl CipherSneakerApp {
 
     /// Generates a fresh key file and writes it to the selected path.
     pub fn setup_create_keyfile(&mut self, path: PathBuf) {
-        match Keyfile::generate().and_then(|keyfile| {
-            keyfile.write_new_file(&path)?;
-            Ok(keyfile)
-        }) {
-            Ok(keyfile) => {
-                self.setup.keyfile = Some(keyfile);
-                self.setup.keyfile_path = Some(path);
-                self.setup.error = None;
-                self.setup.message =
-                    Some("Key file written. Keep it on a separate drive.".to_owned());
-            }
-            Err(error) => self.setup.error = Some(format!("Could not write key file: {error}")),
-        }
+        self.setup.error = None;
+        self.begin_job("Creating key file", 0, move |progress| {
+            progress.check()?;
+            let result = Keyfile::generate()
+                .and_then(|keyfile| {
+                    keyfile.write_new_file(&path)?;
+                    Ok(keyfile)
+                })
+                .map_err(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(keyfile) => {
+                    app.setup.keyfile = Some(keyfile);
+                    app.setup.keyfile_path = Some(path);
+                    app.setup.error = None;
+                    app.setup.message =
+                        Some("Key file written. Keep it on a separate drive.".to_owned());
+                }
+                Err(error) => {
+                    app.setup.error = Some(format!("Could not write key file: {error}"));
+                }
+            })))
+        });
+    }
+
+    pub(crate) fn save_recovery_file_background(
+        &mut self,
+        path: PathBuf,
+        code: String,
+        setup: bool,
+    ) {
+        let display_path = path.display().to_string();
+        let code = Zeroizing::new(code);
+        self.begin_job("Saving recovery file", 0, move |progress| {
+            progress.check()?;
+            let result = write_recovery_file(&path, &code).map_err(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(()) if setup => {
+                    app.setup.recovery_notice = Some(format!(
+                        "Recovery code saved to {display_path} (plaintext file!)."
+                    ));
+                }
+                Ok(()) => {
+                    app.lock
+                        .reset_recovery_started_at
+                        .get_or_insert_with(Instant::now);
+                    app.lock.reset_recovery_notice = Some(format!(
+                        "New recovery code saved to {display_path} (plaintext file!)."
+                    ));
+                }
+                Err(error) if setup => {
+                    app.setup.error = Some(format!("Could not save recovery file: {error}"));
+                }
+                Err(error) => {
+                    app.lock.error = Some(format!("Could not save recovery file: {error}"));
+                }
+            })))
+        });
     }
 
     /// Creates the pending setup (master key wraps, TOTP secret, recovery code)
@@ -495,37 +551,47 @@ impl CipherSneakerApp {
             return;
         }
         let keyfile = if self.setup.use_keyfile {
-            self.setup.keyfile.as_ref()
+            self.setup
+                .keyfile
+                .as_ref()
+                .map(|keyfile| Keyfile::from_bytes(*keyfile.expose_secret()))
         } else {
             None
         };
-        match VaultSetup::new_with_totp(
-            self.setup.password.as_bytes(),
-            KdfParams::default(),
-            keyfile,
-            self.setup.totp_enabled,
-        ) {
-            Ok(setup) => {
-                self.setup.pending_setup = Some(setup);
-                self.setup.totp_code.zeroize();
-                self.setup.recovery_reveal_until = None;
-                self.setup.recovery_saved = false;
-                self.setup.recovery_verify_only = false;
-                self.setup.recovery_input.zeroize();
-                self.setup.recovery_started_at = None;
-                self.setup.recovery_notice = None;
-                self.setup.message = None;
-                self.setup.step = SetupStep::Totp;
-            }
-            Err(error) => {
-                self.setup.error = Some(match error {
-                    AuthError::WeakPassword => {
-                        "The master password must have at least 12 characters.".to_owned()
-                    }
-                    other => other.to_string(),
-                });
-            }
-        }
+        let password = self.setup.password.as_str().to_owned();
+        let totp_enabled = self.setup.totp_enabled;
+        self.begin_job("Preparing vault credentials", 0, move |progress| {
+            progress.check()?;
+            let result = VaultSetup::new_with_totp(
+                password.as_bytes(),
+                KdfParams::default(),
+                keyfile.as_ref(),
+                totp_enabled,
+            );
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(setup) => {
+                    app.setup.pending_setup = Some(setup);
+                    app.setup.totp_code.zeroize();
+                    app.setup.recovery_reveal_until = None;
+                    app.setup.recovery_saved = false;
+                    app.setup.recovery_verify_only = false;
+                    app.setup.recovery_input.zeroize();
+                    app.setup.recovery_started_at = None;
+                    app.setup.recovery_notice = None;
+                    app.setup.message = None;
+                    app.setup.error = None;
+                    app.setup.step = SetupStep::Totp;
+                }
+                Err(error) => {
+                    app.setup.error = Some(match error {
+                        AuthError::WeakPassword => {
+                            "The master password must have at least 12 characters.".to_owned()
+                        }
+                        other => other.to_string(),
+                    });
+                }
+            })))
+        });
     }
 
     /// Confirms the first TOTP code and saves the vault settings.
@@ -538,36 +604,55 @@ impl CipherSneakerApp {
         let Some(mut setup) = self.setup.pending_setup.take() else {
             return;
         };
-        if let Err(error) = setup.confirm_totp_now(&self.setup.totp_code) {
-            self.setup.error = Some(format!("TOTP confirmation failed: {error}"));
-            self.setup.pending_setup = Some(setup);
-            return;
-        }
-        match setup.save_to_dir(&self.vault_dir) {
-            Ok(()) => match load_config_with_attempts(&self.vault_dir) {
-                Ok(mut config) => {
-                    let totp_enabled = config.totp_enabled();
-                    config.reset_attempts();
-                    let _ = config.save_attempts_to_dir(&self.vault_dir);
-                    self.config = Some(config);
-                    self.setup.reset();
-                    self.screen = Screen::Lock;
-                    self.lock.error = None;
-                    self.lock.notice = Some(if totp_enabled {
-                        "Vault created. Unlock with your password and authenticator.".to_owned()
-                    } else {
-                        "Vault created with TOTP disabled. Unlock with your password.".to_owned()
-                    });
-                }
-                Err(error) => {
-                    self.setup.error =
-                        Some(format!("Vault saved but could not be reloaded: {error}"));
-                }
-            },
-            Err(error) => {
-                self.setup.error = Some(format!("Could not save vault settings: {error}"));
+        let code = Zeroizing::new(self.setup.totp_code.clone());
+        let root = self.vault_dir.clone();
+        self.begin_job("Saving vault settings", 0, move |progress| {
+            progress.check()?;
+            let confirmation = setup.confirm_totp_now(&code);
+            if let Err(error) = confirmation {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.setup.error = Some(format!("TOTP confirmation failed: {error}"));
+                    app.setup.pending_setup = Some(setup);
+                })));
             }
-        }
+            if let Err(error) = setup.config().save_to_dir(&root) {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.setup.error = Some(format!("Could not save vault settings: {error}"));
+                    app.setup.pending_setup = Some(setup);
+                })));
+            }
+            let mut config = match load_config_with_attempts(&root) {
+                Ok(config) => config,
+                Err(error) => {
+                    return Ok(jobs::Output::Apply(Box::new(move |app| {
+                        app.setup.error =
+                            Some(format!("Vault saved but could not be reloaded: {error}"));
+                        app.setup.pending_setup = Some(setup);
+                    })));
+                }
+            };
+            let totp_enabled = config.totp_enabled();
+            config.reset_attempts();
+            if let Err(error) = config.save_attempts_to_dir(&root) {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.setup.error = Some(format!(
+                        "Vault was saved, but attempts could not be reset: {error}"
+                    ));
+                    app.setup.pending_setup = Some(setup);
+                })));
+            }
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.config = Some(config);
+                app.setup.reset();
+                app.screen = Screen::Lock;
+                app.lock.error = None;
+                app.lock.notice = Some(if totp_enabled {
+                    "Vault created. Unlock with your password and authenticator.".to_owned()
+                } else {
+                    "Vault created with TOTP disabled. Unlock with your password.".to_owned()
+                });
+            })))
+        });
     }
 
     /// Unlocks the vault from the lock screen. The password is tried once,
@@ -583,26 +668,40 @@ impl CipherSneakerApp {
             return;
         }
         let whitespace_present = has_outer_whitespace(&self.lock.password);
-
-        let outcome = {
-            let Some(config) = self.config.as_mut() else {
-                self.lock.error = Some("Vault settings are not loaded.".to_owned());
-                return;
-            };
-            config.unlock(
-                self.lock.password.as_bytes(),
-                self.lock.keyfile.as_ref(),
-                &self.lock.totp_code,
-            )
+        let Some(config) = self.config.clone() else {
+            self.lock.error = Some("Vault settings are not loaded.".to_owned());
+            return;
         };
-        // Attempt state lives in its own .vault-state.json file, separate from
-        // the cryptographic settings, so the backoff survives restarts without
-        // rewriting .vault-config.json.
-        let persist_error = self
-            .config
+        let password = self.lock.password.as_str().to_owned();
+        let totp = self.lock.totp_code.as_str().to_owned();
+        let keyfile = self
+            .lock
+            .keyfile
             .as_ref()
-            .and_then(|config| config.save_attempts_to_dir(&self.vault_dir).err());
+            .map(|keyfile| Keyfile::from_bytes(*keyfile.expose_secret()));
+        let root = self.vault_dir.clone();
+        self.begin_job("Unlocking vault", 0, move |progress| {
+            progress.check()?;
+            let mut config = config;
+            let outcome = config.unlock(password.as_bytes(), keyfile.as_ref(), &totp);
+            let persist_error = config
+                .save_attempts_to_dir(&root)
+                .err()
+                .map(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.finish_unlock(config, outcome, persist_error, whitespace_present);
+            })))
+        });
+    }
 
+    fn finish_unlock(
+        &mut self,
+        config: VaultConfig,
+        outcome: Result<UnlockedVault, AuthError>,
+        persist_error: Option<String>,
+        whitespace_present: bool,
+    ) {
+        self.config = Some(config);
         match outcome {
             Ok(unlocked) => {
                 self.master_key = Some(Arc::new(unlocked.into_master_key()));
@@ -708,13 +807,6 @@ impl CipherSneakerApp {
         config.retry_after_seconds(now)
     }
 
-    fn persist_config_after_attempt(&self) -> Option<String> {
-        self.config
-            .as_ref()
-            .and_then(|config| config.save_attempts_to_dir(&self.vault_dir).err())
-            .map(|error| format!("Warning: attempt counter could not be saved: {error}"))
-    }
-
     /// Disables TOTP for the currently unlocked vault after verifying the
     /// current authenticator code.
     pub fn disable_totp(&mut self) {
@@ -722,10 +814,10 @@ impl CipherSneakerApp {
             return;
         }
         self.totp_settings.error = None;
-        let Some(config) = self.config.as_ref() else {
+        let Some(config) = self.config.clone() else {
             return;
         };
-        let Some(master_key) = self.master_key.as_deref() else {
+        let Some(master_key) = self.master_key.clone() else {
             self.totp_settings.error = Some("Unlock the vault first.".to_owned());
             return;
         };
@@ -736,27 +828,31 @@ impl CipherSneakerApp {
                 return;
             }
         };
-        match config.disable_totp(master_key, &self.totp_settings.code, now) {
-            Ok(new_config) => match new_config.save_to_dir(&self.vault_dir) {
-                Ok(()) => {
-                    self.config = Some(new_config);
-                    self.totp_settings.code.zeroize();
-                    self.totp_settings.error = None;
-                    self.status_message =
-                        Some("TOTP two-factor authentication disabled for this vault.".to_owned());
-                }
-                Err(error) => {
-                    self.totp_settings.error =
-                        Some(format!("Could not save vault settings: {error}"));
-                }
-            },
-            Err(error) => {
-                self.totp_settings.error = Some(match error {
+        let code = Zeroizing::new(self.totp_settings.code.clone());
+        let root = self.vault_dir.clone();
+        self.begin_job("Updating TOTP settings", 0, move |progress| {
+            progress.check()?;
+            let result = match config.disable_totp(&master_key, &code, now) {
+                Ok(new_config) => new_config
+                    .save_to_dir(&root)
+                    .map(|()| new_config)
+                    .map_err(|error| format!("Could not save vault settings: {error}")),
+                Err(error) => Err(match error {
                     AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
                     other => other.to_string(),
-                });
-            }
-        }
+                }),
+            };
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(new_config) => {
+                    app.config = Some(new_config);
+                    app.totp_settings.code.zeroize();
+                    app.totp_settings.error = None;
+                    app.status_message =
+                        Some("TOTP two-factor authentication disabled for this vault.".to_owned());
+                }
+                Err(error) => app.totp_settings.error = Some(error),
+            })))
+        });
     }
 
     /// Starts enrolling a new TOTP secret for the unlocked vault.
@@ -767,21 +863,23 @@ impl CipherSneakerApp {
         self.totp_settings.error = None;
         self.totp_settings.code.zeroize();
         self.totp_settings.confirm_code.zeroize();
-        let Some(config) = self.config.as_ref() else {
+        let Some(config) = self.config.clone() else {
             return;
         };
-        let Some(master_key) = self.master_key.as_deref() else {
+        let Some(master_key) = self.master_key.clone() else {
             self.totp_settings.error = Some("Unlock the vault first.".to_owned());
             return;
         };
-        match config.prepare_totp_enrollment(master_key) {
-            Ok(enrollment) => {
-                self.totp_settings.enrollment = Some(enrollment);
-            }
-            Err(error) => {
-                self.totp_settings.error = Some(error.to_string());
-            }
-        }
+        self.begin_job("Preparing TOTP enrollment", 0, move |progress| {
+            progress.check()?;
+            let result = config
+                .prepare_totp_enrollment(&master_key)
+                .map_err(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(enrollment) => app.totp_settings.enrollment = Some(enrollment),
+                Err(error) => app.totp_settings.error = Some(error),
+            })))
+        });
     }
 
     /// Confirms the first code of a pending TOTP enrollment and saves settings.
@@ -790,29 +888,36 @@ impl CipherSneakerApp {
             return;
         }
         self.totp_settings.error = None;
-        let Some(enrollment) = self.totp_settings.enrollment.as_ref() else {
+        let Some(enrollment) = self.totp_settings.enrollment.take() else {
             return;
         };
-        match enrollment.confirm_now(&self.totp_settings.confirm_code) {
-            Ok(new_config) => match new_config.save_to_dir(&self.vault_dir) {
-                Ok(()) => {
-                    self.config = Some(new_config);
-                    self.totp_settings.clear();
-                    self.status_message =
+        let code = Zeroizing::new(self.totp_settings.confirm_code.clone());
+        let root = self.vault_dir.clone();
+        self.begin_job("Updating TOTP settings", 0, move |progress| {
+            progress.check()?;
+            let result = match enrollment.confirm_now(&code) {
+                Ok(new_config) => new_config
+                    .save_to_dir(&root)
+                    .map(|()| new_config)
+                    .map_err(|error| format!("Could not save vault settings: {error}")),
+                Err(error) => Err(match error {
+                    AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
+                    other => other.to_string(),
+                }),
+            };
+            Ok(jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(new_config) => {
+                    app.config = Some(new_config);
+                    app.totp_settings.clear();
+                    app.status_message =
                         Some("TOTP two-factor authentication enabled for this vault.".to_owned());
                 }
                 Err(error) => {
-                    self.totp_settings.error =
-                        Some(format!("Could not save vault settings: {error}"));
+                    app.totp_settings.enrollment = Some(enrollment);
+                    app.totp_settings.error = Some(error);
                 }
-            },
-            Err(error) => {
-                self.totp_settings.error = Some(match error {
-                    AuthError::InvalidTotpCode => "Invalid or expired TOTP code.".to_owned(),
-                    other => other.to_string(),
-                });
-            }
-        }
+            })))
+        });
     }
 
     /// Cancels a pending TOTP enrollment.
@@ -828,21 +933,39 @@ impl CipherSneakerApp {
             self.lock.error = Some(message.to_owned());
             return;
         }
+        let Some(config) = self.config.clone() else {
+            return;
+        };
         let totp_enabled = self.lock.reset_totp_enabled;
-        let outcome = {
-            let Some(config) = self.config.as_mut() else {
-                return;
-            };
-            VaultSetup::reset_with_recovery(
-                config,
-                &self.lock.recovery_code,
-                self.lock.new_password.as_bytes(),
+        let recovery_code = self.lock.recovery_code.as_str().to_owned();
+        let new_password = self.lock.new_password.as_str().to_owned();
+        let root = self.vault_dir.clone();
+        self.begin_job("Recovering vault credentials", 0, move |progress| {
+            progress.check()?;
+            let mut config = config;
+            let outcome = VaultSetup::reset_with_recovery(
+                &mut config,
+                &recovery_code,
+                new_password.as_bytes(),
                 None,
                 totp_enabled,
-            )
-        };
-        // Failed recovery guesses use the same persistent attempt counter.
-        let persist_error = self.persist_config_after_attempt();
+            );
+            let persist_error = config
+                .save_attempts_to_dir(&root)
+                .err()
+                .map(|error| error.to_string());
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.config = Some(config);
+                app.finish_recovery_start(outcome, persist_error);
+            })))
+        });
+    }
+
+    fn finish_recovery_start(
+        &mut self,
+        outcome: Result<VaultSetup, AuthError>,
+        persist_error: Option<String>,
+    ) {
         match outcome {
             Ok(setup) => {
                 self.lock.pending_reset = Some(setup);
@@ -884,34 +1007,53 @@ impl CipherSneakerApp {
         let Some(mut setup) = self.lock.pending_reset.take() else {
             return;
         };
-        if let Err(error) = setup.confirm_totp_now(&self.lock.reset_totp_code) {
-            self.lock.error = Some(format!("TOTP confirmation failed: {error}"));
-            self.lock.pending_reset = Some(setup);
-            return;
-        }
-        match setup.save_to_dir(&self.vault_dir) {
-            Ok(()) => match load_config_with_attempts(&self.vault_dir) {
-                Ok(mut config) => {
-                    let totp_enabled = config.totp_enabled();
-                    config.reset_attempts();
-                    let _ = config.save_attempts_to_dir(&self.vault_dir);
-                    self.config = Some(config);
-                    self.lock.clear_credentials();
-                    self.lock.error = None;
-                    self.lock.notice = Some(if totp_enabled {
-                        "Recovery complete. Unlock with the new password, new authenticator and new recovery code."
-                            .to_owned()
-                    } else {
-                        "Recovery complete with TOTP disabled. Unlock with the new password and new recovery code."
-                            .to_owned()
-                    });
-                }
+        let code = Zeroizing::new(self.lock.reset_totp_code.clone());
+        let root = self.vault_dir.clone();
+        self.begin_job("Saving recovery settings", 0, move |progress| {
+            progress.check()?;
+            let confirmation = setup.confirm_totp_now(&code);
+            if let Err(error) = confirmation {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.lock.error = Some(format!("TOTP confirmation failed: {error}"));
+                    app.lock.pending_reset = Some(setup);
+                })));
+            }
+            if let Err(error) = setup.config().save_to_dir(&root) {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.lock.error = Some(format!("Could not save settings: {error}"));
+                    app.lock.pending_reset = Some(setup);
+                })));
+            }
+            let mut config = match load_config_with_attempts(&root) {
+                Ok(config) => config,
                 Err(error) => {
-                    self.lock.error = Some(format!("Settings saved but not reloaded: {error}"))
+                    return Ok(jobs::Output::Apply(Box::new(move |app| {
+                        app.lock.error = Some(format!("Settings saved but not reloaded: {error}"));
+                        app.lock.pending_reset = Some(setup);
+                    })));
                 }
-            },
-            Err(error) => self.lock.error = Some(format!("Could not save settings: {error}")),
-        }
+            };
+            let totp_enabled = config.totp_enabled();
+            config.reset_attempts();
+            if let Err(error) = config.save_attempts_to_dir(&root) {
+                return Ok(jobs::Output::Apply(Box::new(move |app| {
+                    app.lock.error = Some(format!("Settings were saved, but attempts could not be reset: {error}"));
+                    app.lock.pending_reset = Some(setup);
+                })));
+            }
+            Ok(jobs::Output::Apply(Box::new(move |app| {
+                app.config = Some(config);
+                app.lock.clear_credentials();
+                app.lock.error = None;
+                app.lock.notice = Some(if totp_enabled {
+                    "Recovery complete. Unlock with the new password, new authenticator and new recovery code."
+                        .to_owned()
+                } else {
+                    "Recovery complete with TOTP disabled. Unlock with the new password and new recovery code."
+                        .to_owned()
+                });
+            })))
+        });
     }
 
     /// Checks a recovery code typed from the copy saved during setup.
@@ -954,6 +1096,18 @@ impl CipherSneakerApp {
             );
         }
     }
+}
+
+fn write_recovery_file(path: &Path, code: &str) -> std::io::Result<()> {
+    let contents = Zeroizing::new(format!(
+        "CipherSneaker recovery code\n\
+         ============================\n\n\
+         {code}\n\n\
+         Keep this file offline and private.\n\
+         This file is NOT encrypted. Anyone with this code can recover the vault\n\
+         master key and reset the password, authenticator and recovery code.\n"
+    ));
+    fs::write(path, contents.as_bytes())
 }
 
 /// Returns `true` for characters that must never be accepted in a password:

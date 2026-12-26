@@ -19,7 +19,7 @@ pub(crate) struct Progress {
     pub(crate) cancel: AtomicBool,
     pub(crate) cleanup_failed: AtomicBool,
     pub(crate) done: AtomicU64,
-    pub(crate) total: u64,
+    pub(crate) total: AtomicU64,
     journal: Mutex<Option<PathBuf>>,
     temp_paths: Mutex<Vec<TrackedTemp>>,
 }
@@ -153,7 +153,7 @@ pub(crate) fn identify_object(path: &Path) -> std::io::Result<(u32, u64, bool)> 
 impl Progress {
     pub(crate) fn new(total: u64) -> Self {
         Self {
-            total,
+            total: AtomicU64::new(total),
             ..Default::default()
         }
     }

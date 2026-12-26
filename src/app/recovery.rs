@@ -24,39 +24,54 @@ impl Panel {
 
 impl CipherSneakerApp {
     pub(crate) fn scan_recovery(&mut self, manual: bool) {
-        let Some(key) = self.master_key.as_ref() else {
+        let Some(key) = self.master_key.clone() else {
             return;
         };
-        let mut panel = Panel {
+        let panel = Panel {
             open: true,
             ..Default::default()
         };
-        match versions::scan(&self.vault_dir, key) {
-            Ok(rows) => {
-                panel.open = manual || !rows.is_empty();
-                panel.rows = rows;
-            }
-            Err(e) => panel.message = format!("Cannot verify the save journal. {e}"),
-        }
+        let root = self.vault_dir.clone();
         self.recovery = panel;
+        self.begin_job("Scanning crash recovery", 0, move |progress| {
+            progress.check()?;
+            match versions::scan(&root, &key) {
+                Ok(rows) => Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                    app.recovery.open = manual || !rows.is_empty();
+                    app.recovery.rows = rows;
+                }))),
+                Err(error) => Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                    app.recovery.message = format!("Cannot verify the save journal. {error}");
+                    app.recovery.open = manual;
+                }))),
+            }
+        });
     }
     pub(crate) fn history_for(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index) else {
             return;
         };
-        let Some(key) = self.master_key.as_ref() else {
+        let Some(key) = self.master_key.clone() else {
             return;
         };
-        let mut panel = Panel {
+        let panel = Panel {
             open: true,
             target: Some(entry.disk_path.clone()),
             ..Default::default()
         };
-        match versions::list(&entry.disk_path, key) {
-            Ok(list) => panel.history = list,
-            Err(e) => panel.message = e.to_string(),
-        }
         self.recovery = panel;
+        let path = entry.disk_path.clone();
+        self.begin_job("Loading document history", 0, move |progress| {
+            progress.check()?;
+            match versions::list(&path, &key) {
+                Ok(list) => Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                    app.recovery.history = list;
+                }))),
+                Err(error) => Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                    app.recovery.message = error.to_string();
+                }))),
+            }
+        });
     }
     pub(crate) fn crash_panel(&mut self, ui: &mut egui::Ui) {
         if ui.button("Back to explorer").clicked() {
@@ -89,6 +104,7 @@ impl CipherSneakerApp {
             if entry.metadata.original_size > 32 * 1024 * 1024 {
                 ui.colored_label(crate::ui::warning_color(ui),"Current document exceeds the limit. Restoring will replace it without an automatic version.");
             }
+            let mut checkpoint = None;
             if !ro {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
@@ -103,19 +119,32 @@ impl CipherSneakerApp {
                         )
                         .clicked()
                     {
-                        match versions::snapshot(&target, &key, panel.label.trim())
-                            .and_then(|_| versions::list(&target, &key))
-                        {
-                            Ok(list) => {
-                                panel.confirm = None;
-                                panel.history = list;
-                                panel.label.clear();
-                                panel.message = "Checkpoint saved.".into();
-                            }
-                            Err(e) => panel.message = e.to_string(),
-                        }
+                        checkpoint = Some(panel.label.trim().to_owned());
+                        panel.label.clear();
+                        panel.message = "Saving checkpoint in the background…".into();
                     }
                 });
+            }
+            if let Some(label) = checkpoint {
+                let path = target.clone();
+                let background_key = key.clone();
+                let _ = panel;
+                self.begin_job("Saving document checkpoint", 0, move |progress| {
+                    progress.check()?;
+                    let result = versions::snapshot(&path, &background_key, &label)
+                        .and_then(|_| versions::list(&path, &background_key));
+                    Ok(super::jobs::Output::Apply(Box::new(
+                        move |app| match result {
+                            Ok(list) => {
+                                app.recovery.confirm = None;
+                                app.recovery.history = list;
+                                app.recovery.message = "Checkpoint saved.".into();
+                            }
+                            Err(error) => app.recovery.message = error.to_string(),
+                        },
+                    )))
+                });
+                return;
             }
             if panel.history.is_empty() {
                 ui.label("No saved versions.");
@@ -148,15 +177,22 @@ impl CipherSneakerApp {
                 });
             }
             if let Some(i) = selected {
-                match versions::restore(&target, &key, &panel.history[i]) {
-                    Ok(()) => {
-                        self.range_cache.clear();
-                        self.recovery = Panel::default();
-                        self.refresh_entries();
-                        self.status_message = Some("Version restored.".into());
-                    }
-                    Err(e) => panel.message = e.to_string(),
-                }
+                let version = panel.history[i].clone();
+                let path = target.clone();
+                let background_key = key.clone();
+                panel.message = "Restoring version in the background…".into();
+                let _ = panel;
+                self.begin_job("Restoring document version", 0, move |progress| {
+                    progress.check()?;
+                    versions::restore(&path, &background_key, &version)
+                        .map_err(|error| error.to_string())?;
+                    Ok(super::jobs::Output::Apply(Box::new(|app| {
+                        app.range_cache.clear();
+                        app.recovery = Panel::default();
+                        app.refresh_entries();
+                        app.status_message = Some("Version restored.".into());
+                    })))
+                });
             }
             return;
         }
@@ -196,14 +232,27 @@ impl CipherSneakerApp {
             }
         }
         if let Some((i, recover)) = action {
-            match panel.rows[i].resolve(&key, recover) {
-                Ok(()) => {
-                    self.range_cache.clear();
-                    self.refresh_entries();
-                    self.scan_recovery(true);
-                }
-                Err(e) => panel.message = e.to_string(),
-            }
+            let row = panel.rows[i].clone();
+            let background_key = key.clone();
+            panel.message = if recover {
+                "Recovering save in the background…".into()
+            } else {
+                "Dismissing save in the background…".into()
+            };
+            let _ = panel;
+            self.begin_job("Updating crash recovery", 0, move |progress| {
+                progress.check()?;
+                row.resolve(&background_key, recover)
+                    .map_err(|error| error.to_string())?;
+                Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                    app.range_cache.clear();
+                    app.scan_recovery(true);
+                    if recover {
+                        app.refresh_entries();
+                        app.status_message = Some("Version recovered.".into());
+                    }
+                })))
+            });
         }
     }
 }

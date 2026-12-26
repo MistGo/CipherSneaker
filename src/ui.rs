@@ -1,8 +1,7 @@
 //! `eframe`/`egui` user interface for CipherSneaker.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
@@ -135,7 +134,7 @@ impl eframe::App for CipherSneakerApp {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(mut job) = self.job.take() {
-                if !job.stop() {
+                if !job.stop(&mut self.config, &mut self.mount) {
                     self.startup_cleanup_warning = Some(format!(
                         "Close paused: {}. Press Close again to exit anyway; inspect the vault or export destination on the next launch.",
                         job.interruption_warning()
@@ -1382,18 +1381,7 @@ impl CipherSneakerApp {
                         .set_file_name("CipherSneaker-recovery.txt")
                         .save_file()
                     {
-                        match write_recovery_file(&path, &code) {
-                            Ok(()) => {
-                                self.setup.recovery_notice = Some(format!(
-                                    "Recovery code saved to {} (plaintext file!).",
-                                    path.display()
-                                ));
-                            }
-                            Err(error) => {
-                                self.setup.error =
-                                    Some(format!("Could not save recovery file: {error}"));
-                            }
-                        }
+                        self.save_recovery_file_background(path, code, true);
                     }
                 }
             }
@@ -1979,21 +1967,7 @@ impl CipherSneakerApp {
                             .set_file_name("CipherSneaker-recovery.txt")
                             .save_file()
                         {
-                            match write_recovery_file(&path, &code) {
-                                Ok(()) => {
-                                    self.lock
-                                        .reset_recovery_started_at
-                                        .get_or_insert_with(Instant::now);
-                                    self.lock.reset_recovery_notice = Some(format!(
-                                        "New recovery code saved to {} (plaintext file!).",
-                                        path.display()
-                                    ));
-                                }
-                                Err(error) => {
-                                    self.lock.error =
-                                        Some(format!("Could not save recovery file: {error}"));
-                                }
-                            }
+                            self.save_recovery_file_background(path, code, false);
                         }
                     }
                 }
@@ -2331,18 +2305,6 @@ fn draw_keyboard_warnings(ui: &mut egui::Ui) {
             .color(info_color(ui)),
         );
     }
-}
-
-fn write_recovery_file(path: &Path, code: &str) -> std::io::Result<()> {
-    let contents = format!(
-        "CipherSneaker recovery code\n\
-         ============================\n\n\
-         {code}\n\n\
-         Keep this file offline and private.\n\
-         This file is NOT encrypted. Anyone with this code can recover the vault\n\
-         master key and reset the password, authenticator and recovery code.\n"
-    );
-    fs::write(path, contents)
 }
 
 enum TotpAction {

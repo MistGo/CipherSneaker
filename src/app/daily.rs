@@ -28,7 +28,7 @@ pub(crate) enum Mode {
     Work,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Note {
     draft: ProtectedText,
     history: Vec<(u64, ProtectedText)>,
@@ -44,7 +44,7 @@ impl Note {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Book {
     pub(crate) favorites: BTreeSet<String>,
     notes: Vec<Note>,
@@ -153,44 +153,84 @@ impl Daily {
 
 impl CipherSneakerApp {
     pub(super) fn load_daily(&mut self) {
-        let Some(key) = self.master_key.as_ref() else {
+        let Some(key) = self.master_key.clone() else {
             return;
         };
         let path = self.vault_dir.join(FILE);
-        match path
-            .try_exists()
-            .map_err(|e| e.to_string())
-            .and_then(|exists| {
-                if exists {
-                    read_book(&path, key)
-                } else {
-                    Ok(Book::default())
-                }
-            }) {
-            Ok(book) => self.daily.book = book,
-            Err(e) => {
-                self.daily.unavailable = true;
-                self.daily.message = format!("Cannot open notes and favorites. {e}");
-            }
-        }
+        self.begin_job("Loading secure notes", 0, move |progress| {
+            progress.check()?;
+            let result = path
+                .try_exists()
+                .map_err(|error| error.to_string())
+                .and_then(|exists| {
+                    if exists {
+                        read_book(&path, &key)
+                    } else {
+                        Ok(Book::default())
+                    }
+                });
+            Ok(super::jobs::Output::Apply(Box::new(
+                move |app| match result {
+                    Ok(book) => {
+                        app.daily.book = book;
+                        app.daily.unavailable = false;
+                    }
+                    Err(error) => {
+                        app.daily.unavailable = true;
+                        app.daily.message = format!("Cannot open notes and favorites. {error}");
+                    }
+                },
+            )))
+        });
     }
     pub(super) fn save_daily(&mut self) {
         if self.daily.read_only() || self.daily.unavailable || self.daily.dirty.is_none() {
             return;
         }
-        let Some(key) = self.master_key.as_ref() else {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(key) = self.master_key.clone() else {
             return;
         };
-        match backup::seal(&self.vault_dir.join(FILE), key, LABEL, &self.daily.book) {
-            Ok(()) => {
-                self.daily.dirty = None;
-                self.daily.message = "Encrypted and saved".into();
-            }
-            Err(e) => {
-                self.daily.message = format!("Save failed. {e}");
-                self.daily.dirty = Some(Instant::now());
-            }
-        }
+        let path = self.vault_dir.join(FILE);
+        let book = self.daily.book.clone();
+        let dirty_at = self.daily.dirty;
+        self.begin_job("Saving secure notes", 0, move |progress| {
+            progress.check()?;
+            let result = backup::seal(&path, &key, LABEL, &book);
+            Ok(super::jobs::Output::Apply(Box::new(
+                move |app| match result {
+                    Ok(()) => {
+                        if app.daily.dirty == dirty_at {
+                            app.daily.dirty = None;
+                        }
+                        app.daily.message = "Encrypted and saved".into();
+                    }
+                    Err(error) => {
+                        app.daily.message = format!("Save failed. {error}");
+                        app.daily.dirty.get_or_insert_with(Instant::now);
+                    }
+                },
+            )))
+        });
+    }
+
+    fn save_preferences_background(&mut self) {
+        let directory = self.vault_dir.clone();
+        let preferences = self.preferences;
+        self.begin_job("Saving preferences", 0, move |progress| {
+            progress.check()?;
+            let result = super::preferences::save(&directory, &preferences);
+            Ok(super::jobs::Output::Apply(Box::new(move |app| match result {
+                Ok(()) => app.preferences_warning = None,
+                Err(error) => {
+                    app.preferences_warning = Some(format!(
+                        "Could not save app preferences: {error}. This choice applies until exit only."
+                    ));
+                }
+            })))
+        });
     }
     pub(crate) fn toggle_favorite(&mut self, path: String) {
         if self.daily.read_only() || self.daily.unavailable {
@@ -260,14 +300,7 @@ impl CipherSneakerApp {
             if auto_close != self.preferences.auto_close {
                 self.preferences.auto_close = auto_close;
                 self.auto_close_blocked = false;
-                match super::preferences::save(&self.vault_dir, &self.preferences) {
-                    Ok(()) => self.preferences_warning = None,
-                    Err(error) => {
-                        self.preferences_warning = Some(format!(
-                            "Could not save app preferences: {error}. This choice applies until exit only."
-                        ));
-                    }
-                }
+                self.save_preferences_background();
                 self.audit_record(
                     audit::AuditCategory::Setting,
                     format!("Auto-close preference changed to {}.", auto_close.label()),
@@ -290,14 +323,7 @@ impl CipherSneakerApp {
             );
             if new_file_suite != self.preferences.new_file_suite {
                 self.preferences.new_file_suite = new_file_suite;
-                match super::preferences::save(&self.vault_dir, &self.preferences) {
-                    Ok(()) => self.preferences_warning = None,
-                    Err(error) => {
-                        self.preferences_warning = Some(format!(
-                            "Could not save app preferences: {error}. This choice applies until exit only."
-                        ));
-                    }
-                }
+                self.save_preferences_background();
                 self.audit_record(
                     audit::AuditCategory::Setting,
                     format!("New-file cipher preference changed to {}.", new_file_suite.label()),
@@ -323,14 +349,7 @@ impl CipherSneakerApp {
             if theme != self.preferences.theme {
                 self.preferences.theme = theme;
                 crate::ui::apply_theme(ui.ctx(), theme);
-                match super::preferences::save(&self.vault_dir, &self.preferences) {
-                    Ok(()) => self.preferences_warning = None,
-                    Err(error) => {
-                        self.preferences_warning = Some(format!(
-                            "Could not save app preferences: {error}. This choice applies until exit only."
-                        ));
-                    }
-                }
+                self.save_preferences_background();
                 self.audit_record(
                     audit::AuditCategory::Setting,
                     format!("Theme preference changed to {}.", theme.label()),
@@ -537,6 +556,7 @@ impl CipherSneakerApp {
             }
             return true;
         }
+        let mut password_change = None;
         if let Some(pass) = &mut self.daily.password {
             ui.heading("Change password and keyfile");
             ui.label("Use the existing keyfile to keep it. Older backups still require their original credentials.");
@@ -566,41 +586,30 @@ impl CipherSneakerApp {
                 );
             }
             if ui.button("Apply changes").clicked() {
-                let result = (|| -> Result<_, String> {
-                    validate_new_password_input(&pass.new, &pass.confirm)?;
-                    let key = if pass.remove {
-                        None
-                    } else {
-                        pass.next.as_ref().or(pass.current.as_ref())
-                    };
-                    let config = self
-                        .config
-                        .as_ref()
-                        .ok_or("Locked")?
-                        .change_password(
-                            pass.old.as_bytes(),
-                            pass.current.as_ref(),
-                            pass.new.as_bytes(),
-                            key,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    config
-                        .save_to_dir(&self.vault_dir)
-                        .map_err(|e| e.to_string())?;
-                    Ok(config)
-                })();
-                match result {
-                    Ok(config) => {
-                        self.config = Some(config);
-                        self.daily.password = None;
-                        self.daily.message = "Credentials updated. Create a fresh backup.".into();
+                match validate_new_password_input(&pass.new, &pass.confirm) {
+                    Ok(()) => {
+                        let clone_key = |key: &Option<Keyfile>| {
+                            key.as_ref()
+                                .map(|key| Keyfile::from_bytes(*key.expose_secret()))
+                        };
+                        password_change = Some((
+                            pass.old.as_str().to_owned(),
+                            pass.new.as_str().to_owned(),
+                            pass.confirm.as_str().to_owned(),
+                            clone_key(&pass.current),
+                            clone_key(&pass.next),
+                            pass.remove,
+                        ));
                     }
-                    Err(e) => self.daily.message = e,
+                    Err(error) => self.daily.message = error.to_owned(),
                 }
             }
             ui.label(&self.daily.message);
             if ui.button("Back").clicked() {
                 self.daily.password = None;
+            }
+            if let Some((old, new, confirm, current, next, remove)) = password_change {
+                self.start_password_change(old, new, confirm, current, next, remove);
             }
             return true;
         }
@@ -632,6 +641,42 @@ impl CipherSneakerApp {
             ui.label(&d.message);
         }
         d.busy()
+    }
+
+    fn start_password_change(
+        &mut self,
+        old: String,
+        new: String,
+        confirm: String,
+        current: Option<Keyfile>,
+        next: Option<Keyfile>,
+        remove: bool,
+    ) {
+        let Some(config) = self.config.clone() else {
+            self.daily.message = "Vault is locked.".into();
+            return;
+        };
+        let root = self.vault_dir.clone();
+        self.begin_job("Changing vault credentials", 0, move |progress| {
+            progress.check()?;
+            let key = if remove {
+                None
+            } else {
+                next.as_ref().or(current.as_ref())
+            };
+            let updated = config
+                .change_password(old.as_bytes(), current.as_ref(), new.as_bytes(), key)
+                .map_err(|error| error.to_string())?;
+            updated
+                .save_to_dir(&root)
+                .map_err(|error| error.to_string())?;
+            Ok(super::jobs::Output::Apply(Box::new(move |app| {
+                app.config = Some(updated);
+                app.daily.password = None;
+                app.daily.message = "Credentials updated. Create a fresh backup.".into();
+            })))
+        });
+        let _ = confirm;
     }
 
     fn notes_panel(&mut self, ui: &mut egui::Ui) {
