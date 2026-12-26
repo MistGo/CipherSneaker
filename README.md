@@ -39,10 +39,10 @@ or Chromium.
 - **Format version 2, AES choice and metadata concealment.** New containers are
   written with canonical size-class padding, an authenticated final-block
   marker, and a fixed external timestamp. The **New files** menu chooses
-  XChaCha20-Poly1305 (suite 1, default) or AES-256-GCM (suite 2); an existing
-  file stays readable under either choice and is rewritten with the selected
-  suite on its next successful save. See [FORMAT.md](FORMAT.md) for the exact
-  wire format.
+  XChaCha20-Poly1305 (suite 1, default), AES-256-GCM (suite 2) or
+  Kuznyechik-MGM (suite 3). Existing files are read using the suite recorded
+  in each authenticated header. See [FORMAT.md](FORMAT.md) for the exact wire
+  format.
 - **Read-only and Work sessions.** Choose Built-in explorer (default),
   Read-only drive or Work session before unlocking. Read-only mode blocks
   mutations and hides expired entries without purging them.
@@ -156,9 +156,10 @@ or Chromium.
   and separate `header_key`, `body_key` and `footer_key` derived with
   HKDF-SHA256. The authenticated cipher suite ID is appended to every HKDF
   label and bound into all AAD. **Suite 1** is XChaCha20-Poly1305 (24-byte
-  nonces, default); **suite 2** is AES-256-GCM (12-byte nonces, selectable for
-  new files). Only one suite is used for each container; both are implemented
-  and tested, and unknown suites are rejected before decryption.
+  nonces, default); **suite 2** is AES-256-GCM (12-byte nonces); **suite 3** is
+  Kuznyechik-MGM (16-byte nonces). Only one suite is used for each container.
+  All three are implemented and tested, and unknown suites are rejected before
+  decryption.
 - **Block format.** Plaintext is split into independent 64 KiB blocks. Each
   block is compressed with Zstandard only if that makes it smaller, then
   encrypted with the file's selected suite using its own counter nonce and AAD.
@@ -446,7 +447,7 @@ state remains separate.
 
 ```text
 src/
-├── crypto.rs          # Argon2id, HKDF-SHA256, XChaCha20-Poly1305, AES-256-GCM, key types
+├── crypto.rs          # Argon2id, HKDF-SHA256, XChaCha20-Poly1305, AES-256-GCM, Kuznyechik-MGM, key types
 ├── protected.rs       # growable VirtualLock-backed plaintext buffers and DPAPI sealing
 ├── vault_format/      # block container: mod, header, block, footer, reader,
 │                      # writer, verification, range_cache, concealment

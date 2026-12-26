@@ -235,7 +235,11 @@ mod tests {
     #[test]
     fn both_cipher_choices_roundtrip_and_old_preferences_keep_the_default() {
         let directory = Directory::new("suite-roundtrip");
-        for choice in [CipherSuite::XChaCha20Poly1305, CipherSuite::Aes256Gcm] {
+        for choice in [
+            CipherSuite::XChaCha20Poly1305,
+            CipherSuite::Aes256Gcm,
+            CipherSuite::KuznyechikMgm,
+        ] {
             let preferences = Preferences {
                 new_file_suite: choice,
                 ..Preferences::default()

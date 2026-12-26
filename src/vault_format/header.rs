@@ -4,6 +4,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{
     self, FileKeys, MasterKey, SecretKey, AEAD_NONCE_LEN, AEAD_TAG_LEN, AES_GCM_NONCE_LEN,
+    KUZNYECHIK_MGM_NONCE_LEN,
 };
 
 use super::{
@@ -36,6 +37,10 @@ impl Prefix {
         crypto::fill_random(&mut prefix.file_salt)?;
         crypto::fill_random(&mut prefix.header_nonce[..suite.nonce_len()])?;
         crypto::fill_random(&mut prefix.block_nonce_prefix[..suite.block_nonce_prefix_len()])?;
+        if suite == CipherSuite::KuznyechikMgm {
+            prefix.header_nonce[0] &= 0x7f;
+            prefix.block_nonce_prefix[0] &= 0x7f;
+        }
         Ok(prefix)
     }
 
@@ -63,6 +68,8 @@ impl Prefix {
             || prefix_slice[suite.block_nonce_prefix_len()..]
                 .iter()
                 .any(|byte| *byte != 0)
+            || (suite == CipherSuite::KuznyechikMgm
+                && ((header_nonce_slice[0] | prefix_slice[0]) & 0x80) != 0)
         {
             return Err(VaultError::InvalidHeader(
                 "unused suite nonce bytes are not zero",
@@ -171,6 +178,16 @@ impl HeaderContext {
                     associated_data,
                 )?)
             }
+            CipherSuite::KuznyechikMgm => {
+                let nonce =
+                    copy_array::<KUZNYECHIK_MGM_NONCE_LEN>(&nonce[..KUZNYECHIK_MGM_NONCE_LEN]);
+                Ok(crypto::seal_kuznyechik_mgm(
+                    key,
+                    &nonce,
+                    plaintext,
+                    associated_data,
+                )?)
+            }
         }
     }
 
@@ -189,6 +206,12 @@ impl HeaderContext {
             CipherSuite::Aes256Gcm => {
                 let nonce = copy_array::<AES_GCM_NONCE_LEN>(&nonce[..AES_GCM_NONCE_LEN]);
                 crypto::open_aes256_gcm(key, &nonce, ciphertext, associated_data)
+                    .map_err(map_open_crypto_error)
+            }
+            CipherSuite::KuznyechikMgm => {
+                let nonce =
+                    copy_array::<KUZNYECHIK_MGM_NONCE_LEN>(&nonce[..KUZNYECHIK_MGM_NONCE_LEN]);
+                crypto::open_kuznyechik_mgm(key, &nonce, ciphertext, associated_data)
                     .map_err(map_open_crypto_error)
             }
         }

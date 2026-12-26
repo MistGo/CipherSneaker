@@ -239,8 +239,11 @@ fn cipher_suite_id_is_authenticated_and_unknown_suites_are_rejected() {
     assert_eq!(CipherSuite::XChaCha20Poly1305.id(), 1);
     assert_eq!(CipherSuite::from_id(2).unwrap(), CipherSuite::Aes256Gcm);
     assert_eq!(CipherSuite::Aes256Gcm.id(), 2);
+    assert_eq!(CipherSuite::from_id(3).unwrap(), CipherSuite::KuznyechikMgm);
+    assert_eq!(CipherSuite::KuznyechikMgm.id(), 3);
     assert_eq!(CipherSuite::XChaCha20Poly1305.nonce_len(), 24);
     assert_eq!(CipherSuite::Aes256Gcm.nonce_len(), 12);
+    assert_eq!(CipherSuite::KuznyechikMgm.nonce_len(), 16);
     assert_eq!(u16::from_be_bytes(container[64..66].try_into().unwrap()), 1);
     let layout = parse_layout(&container);
     assert_eq!(read_metadata_from_bytes(&master, &container).unwrap(), meta);
@@ -251,7 +254,7 @@ fn cipher_suite_id_is_authenticated_and_unknown_suites_are_rejected() {
 
     // An unknown suite identifier is rejected before any key derivation or
     // decryption is attempted. Flipping other suite bytes also fails.
-    for unknown in [0u16, 3, 99, u16::MAX] {
+    for unknown in [0u16, 4, 99, u16::MAX] {
         assert!(matches!(
             CipherSuite::from_id(unknown),
             Err(VaultError::UnsupportedCipherSuite(id)) if id == unknown

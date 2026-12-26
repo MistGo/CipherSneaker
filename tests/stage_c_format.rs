@@ -83,7 +83,11 @@ fn is_canonical_size(length: usize) -> bool {
 #[test]
 fn both_cipher_suites_roundtrip_every_read_write_path() {
     let master = MasterKey::from_bytes([0x2c; 32]);
-    for suite in [CipherSuite::XChaCha20Poly1305, CipherSuite::Aes256Gcm] {
+    for suite in [
+        CipherSuite::XChaCha20Poly1305,
+        CipherSuite::Aes256Gcm,
+        CipherSuite::KuznyechikMgm,
+    ] {
         for (case, size) in [0usize, 1, 4093, 65_535, 65_536, 65_537, 131_073]
             .into_iter()
             .enumerate()
@@ -108,6 +112,15 @@ fn both_cipher_suites_roundtrip_every_read_write_path() {
                 assert!(container[24 + 12..48].iter().all(|byte| *byte == 0));
                 assert!(container[48 + 4..64].iter().all(|byte| *byte == 0));
             }
+            if suite == CipherSuite::KuznyechikMgm {
+                assert_eq!(container[24] & 0x80, 0);
+                assert_eq!(container[48] & 0x80, 0);
+                assert!(container[24 + 16..48].iter().all(|byte| *byte == 0));
+                assert!(container[48 + 8..64].iter().all(|byte| *byte == 0));
+                let mut invalid_nonce = container.clone();
+                invalid_nonce[24] |= 0x80;
+                assert!(read_metadata_from_bytes(&master, &invalid_nonce).is_err());
+            }
             let blocks = block_offsets(&container);
             let expected_blocks = size.div_ceil(BLOCK_PLAIN_SIZE);
             assert_eq!(blocks.len(), expected_blocks);
@@ -120,6 +133,12 @@ fn both_cipher_suites_roundtrip_every_read_write_path() {
             let decrypted = decrypt_bytes(&master, &container).unwrap();
             assert_eq!(decrypted.metadata(), &meta);
             assert_eq!(decrypted.plaintext(), plaintext.as_slice());
+
+            if let Some(first_block) = blocks.first() {
+                let mut tampered = container.clone();
+                tampered[first_block + 20] ^= 0x80;
+                assert!(decrypt_bytes(&master, &tampered).is_err());
+            }
 
             for (offset, length) in [
                 (0, 0),

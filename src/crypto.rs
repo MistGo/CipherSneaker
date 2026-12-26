@@ -1,10 +1,10 @@
 //! Cryptographic building blocks for CipherSneaker.
 //!
-//! Only audited RustCrypto primitives are used:
+//! Established RustCrypto primitives are used throughout this module:
 //!
 //! * Argon2id (RFC 9106) for password stretching;
 //! * HKDF-SHA256 (RFC 5869) for domain-separated key derivation;
-//! * XChaCha20-Poly1305 and AES-256-GCM for authenticated encryption of
+//! * XChaCha20-Poly1305, AES-256-GCM and Kuznyechik-MGM for authenticated encryption of
 //!   per-file headers, blocks and footers;
 //! * XChaCha20-Poly1305 for small secrets and non-file-container ciphertexts.
 //!
@@ -22,6 +22,11 @@ use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
+use kuznyechik::Kuznyechik;
+use mgm::aead::{
+    generic_array::GenericArray as MgmArray, AeadInPlace as MgmAeadInPlace, NewAead as MgmNewAead,
+};
+use mgm::Mgm;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -39,6 +44,9 @@ pub const AEAD_NONCE_LEN: usize = 24;
 
 /// Length of an AES-256-GCM nonce, in bytes.
 pub const AES_GCM_NONCE_LEN: usize = 12;
+
+/// Length of a Kuznyechik-MGM nonce, in bytes.
+pub const KUZNYECHIK_MGM_NONCE_LEN: usize = 16;
 
 /// Length of a Poly1305 authentication tag, in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -605,5 +613,77 @@ pub fn open_aes256_gcm(
     cipher
         .decrypt_in_place(AesNonce::from_slice(nonce), associated_data, &mut buffer)
         .map_err(|_| CryptoError::AuthenticationFailed)?;
+    Ok(buffer)
+}
+
+/// Encrypts and authenticates data with Kuznyechik in MGM mode.
+///
+/// MGM uses a 128-bit Kuznyechik block and emits a 128-bit authentication tag.
+/// The first nonce bit must be zero as required by the MGM construction.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or [`CryptoError::EncryptionFailed`].
+pub fn seal_kuznyechik_mgm(
+    key: &SecretKey,
+    nonce: &[u8; KUZNYECHIK_MGM_NONCE_LEN],
+    plaintext: &[u8],
+    associated_data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let capacity = plaintext
+        .len()
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or(CryptoError::AllocationFailed)?;
+    let mut buffer = ProtectedBuffer::try_zeroed(plaintext.len())?;
+    buffer.copy_from_slice(plaintext);
+
+    let cipher = Mgm::<Kuznyechik>::new(MgmArray::from_slice(key.expose_secret()));
+    let tag = MgmAeadInPlace::encrypt_in_place_detached(
+        &cipher,
+        MgmArray::from_slice(nonce),
+        associated_data,
+        &mut buffer,
+    )
+    .map_err(|_| CryptoError::EncryptionFailed)?;
+
+    let mut ciphertext = Vec::new();
+    ciphertext
+        .try_reserve_exact(capacity)
+        .map_err(|_| CryptoError::AllocationFailed)?;
+    ciphertext.extend_from_slice(&buffer);
+    ciphertext.extend_from_slice(&tag);
+    Ok(ciphertext)
+}
+
+/// Decrypts and authenticates data with Kuznyechik in MGM mode.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AllocationFailed`] or
+/// [`CryptoError::AuthenticationFailed`] for a short ciphertext, a wrong key
+/// or nonce, modified associated data, or a modified ciphertext/tag.
+pub fn open_kuznyechik_mgm(
+    key: &SecretKey,
+    nonce: &[u8; KUZNYECHIK_MGM_NONCE_LEN],
+    ciphertext: &[u8],
+    associated_data: &[u8],
+) -> Result<ProtectedBuffer, CryptoError> {
+    if ciphertext.len() < AEAD_TAG_LEN {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    let plaintext_len = ciphertext.len() - AEAD_TAG_LEN;
+    let mut buffer = ProtectedBuffer::try_zeroed(plaintext_len)?;
+    buffer.copy_from_slice(&ciphertext[..plaintext_len]);
+    let tag = MgmArray::clone_from_slice(&ciphertext[plaintext_len..]);
+
+    let cipher = Mgm::<Kuznyechik>::new(MgmArray::from_slice(key.expose_secret()));
+    MgmAeadInPlace::decrypt_in_place_detached(
+        &cipher,
+        MgmArray::from_slice(nonce),
+        associated_data,
+        &mut buffer,
+        &tag,
+    )
+    .map_err(|_| CryptoError::AuthenticationFailed)?;
     Ok(buffer)
 }

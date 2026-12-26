@@ -14,9 +14,9 @@
 //! |---:|---:|---|
 //! | 0 | 8 | Magic `VAULT\0\x02\0` |
 //! | 8 | 16 | Random per-file salt for HKDF-SHA256 |
-//! | 24 | 24 | Header nonce slot (suite 1 uses 24 bytes; suite 2 uses 12 and the rest must be zero) |
+//! | 24 | 24 | Header nonce slot (suite 1 uses 24 bytes; suite 2 uses 12, suite 3 uses 16 and the rest must be zero) |
 //! | 48 | 16 | Random prefix slot for per-block and footer nonces (unused bytes are zero) |
-//! | 64 | 2 | Cipher suite identifier (`u16`; 1 = XChaCha20-Poly1305, 2 = AES-256-GCM) |
+//! | 64 | 2 | Cipher suite identifier (`u16`; 1 = XChaCha20-Poly1305, 2 = AES-256-GCM, 3 = Kuznyechik-MGM) |
 //! | 66 | 4 | `u32` length of the encrypted header (ciphertext + tag) |
 //! | 70 | `N` | Encrypted JSON metadata header |
 //! | ... | ... | Blocks (see below) |
@@ -30,7 +30,7 @@
 //!   part of the prefix and of every HKDF key label.
 //! * Block nonce: the suite's nonce prefix followed by the 8-byte block
 //!   index. Suite 1 uses a 16-byte prefix (24-byte nonce); suite 2 uses a
-//!   4-byte prefix (12-byte nonce). Each block is a 20-byte record header
+//!   4-byte prefix (12-byte nonce), suite 3 uses an 8-byte prefix (16-byte nonce). Each block is a 20-byte record header
 //!   followed by the AEAD
 //!   ciphertext (with 16-byte tag):
 //!   `[u64 index][u8 flags][3 reserved zero bytes][u32 stored_len][u32 plaintext_len]`.
@@ -174,6 +174,9 @@ pub enum CipherSuite {
     /// Suite 2: AES-256-GCM for new version 2 containers.
     #[serde(rename = "aes-256-gcm")]
     Aes256Gcm = 2,
+    /// Suite 3: Kuznyechik-MGM.
+    #[serde(rename = "kuznyechik-mgm")]
+    KuznyechikMgm = 3,
 }
 
 impl CipherSuite {
@@ -189,6 +192,7 @@ impl CipherSuite {
         match self {
             Self::XChaCha20Poly1305 => AEAD_NONCE_LEN,
             Self::Aes256Gcm => crate::crypto::AES_GCM_NONCE_LEN,
+            Self::KuznyechikMgm => crate::crypto::KUZNYECHIK_MGM_NONCE_LEN,
         }
     }
 
@@ -204,6 +208,7 @@ impl CipherSuite {
         match self {
             Self::XChaCha20Poly1305 => "XChaCha20-Poly1305 (suite 1)",
             Self::Aes256Gcm => "AES-256-GCM (suite 2)",
+            Self::KuznyechikMgm => "Kuznyechik-MGM (suite 3)",
         }
     }
 
@@ -216,6 +221,7 @@ impl CipherSuite {
         match id {
             1 => Ok(Self::XChaCha20Poly1305),
             2 => Ok(Self::Aes256Gcm),
+            3 => Ok(Self::KuznyechikMgm),
             other => Err(VaultError::UnsupportedCipherSuite(other)),
         }
     }

@@ -3,8 +3,8 @@
 //!
 //! # Modules
 //!
-//! * [`crypto`] — Argon2id, HKDF-SHA256, XChaCha20-Poly1305 and zeroizing key
-//!   types.
+//! * [`crypto`] — Argon2id, HKDF-SHA256, XChaCha20-Poly1305, AES-256-GCM,
+//!   Kuznyechik-MGM and zeroizing key types.
 //! * [`vault_format`] — block-based authenticated `.vault` container, random
 //!   range reads, header-only metadata reads and best-effort secure deletion.
 //! * [`auth`] — vault settings with wrapped envelope keys, key file support,

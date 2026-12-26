@@ -316,6 +316,7 @@ impl CipherSneakerApp {
                     for suite in [
                         CipherSuite::XChaCha20Poly1305,
                         CipherSuite::Aes256Gcm,
+                        CipherSuite::KuznyechikMgm,
                     ] {
                         ui.radio_value(&mut new_file_suite, suite, suite.label());
                     }
