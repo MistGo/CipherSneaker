@@ -39,7 +39,8 @@ fn write_encrypted<R: Read, W: Write + ?Sized>(
     let mut stored_block_bytes = 0u64;
     let mut raw_block_bytes = 0u64;
 
-    let mut buffer = ProtectedBuffer::zeroed(BLOCK_PLAIN_SIZE);
+    let mut buffer =
+        ProtectedBuffer::try_zeroed(BLOCK_PLAIN_SIZE).map_err(|_| VaultError::AllocationFailed)?;
     loop {
         let filled = read_up_to(reader, &mut buffer[..]).map_err(VaultError::Io)?;
         if filled == 0 {
@@ -373,13 +374,9 @@ pub fn encrypt_file_with_options(
 ) -> Result<EncryptReport, VaultError> {
     metadata.validate()?;
 
-    let source_metadata = fs::metadata(source_path)?;
-    if !source_metadata.is_file() {
-        return Err(VaultError::NotRegularFile(source_path.to_path_buf()));
-    }
     encrypt_open_file(
         master_key,
-        File::open(source_path)?,
+        super::open_regular_read(source_path)?,
         destination_path,
         metadata,
         options,

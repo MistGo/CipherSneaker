@@ -461,13 +461,14 @@ impl VaultFs {
         if let Some(data) = &node.data {
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             if start >= data.len() {
-                return Ok(ProtectedBuffer::zeroed(0));
+                return Ok(ProtectedBuffer::empty());
             }
             let end = start.saturating_add(length).min(data.len());
-            return Ok(ProtectedBuffer::from_slice(&data[start..end]));
+            return ProtectedBuffer::try_from_slice(&data[start..end])
+                .map_err(|error| MountError::Io(std::io::Error::other(error)));
         }
         let Some(disk_path) = &node.disk_path else {
-            return Ok(ProtectedBuffer::zeroed(0));
+            return Ok(ProtectedBuffer::empty());
         };
         let disk_path = disk_path.clone();
         let (_, data) = state.cache.read(
@@ -530,9 +531,10 @@ impl VaultFs {
         if end > max_size {
             return Err(MountError::InvalidPath);
         }
-        let data = node.data.get_or_insert_with(|| ProtectedBuffer::zeroed(0));
+        let data = node.data.get_or_insert_with(ProtectedBuffer::empty);
         if end > data.len() {
-            data.resize(end, 0);
+            data.resize(end, 0)
+                .map_err(|error| MountError::Io(std::io::Error::other(error)))?;
         }
         data[start..end].copy_from_slice(&bytes[..write_len]);
         node.metadata.original_size = data.len() as u64;
@@ -566,8 +568,9 @@ impl VaultFs {
             return Err(MountError::InvalidPath);
         }
         ensure_data_loaded(&master_key, node)?;
-        let data = node.data.get_or_insert_with(|| ProtectedBuffer::zeroed(0));
-        data.resize(new_size, 0);
+        let data = node.data.get_or_insert_with(ProtectedBuffer::empty);
+        data.resize(new_size, 0)
+            .map_err(|error| MountError::Io(std::io::Error::other(error)))?;
         node.metadata.original_size = new_size as u64;
         node.dirty = true;
         if node.dirty_since.is_none() {
@@ -639,7 +642,7 @@ impl VaultFs {
             data: if is_directory {
                 None
             } else {
-                Some(ProtectedBuffer::zeroed(0))
+                Some(ProtectedBuffer::empty())
             },
             dirty: !is_directory,
             dirty_since: if is_directory {
@@ -856,9 +859,10 @@ impl VaultFs {
             };
             metadata.validate()?;
             let data = if node.is_directory {
-                ProtectedBuffer::zeroed(0)
+                ProtectedBuffer::empty()
             } else if let Some(data) = &node.data {
-                ProtectedBuffer::from_slice(data)
+                ProtectedBuffer::try_from_slice(data)
+                    .map_err(|error| MountError::Io(std::io::Error::other(error)))?
             } else {
                 let Some(disk_path) = &node.disk_path else {
                     return Err(MountError::NotFound);
@@ -1169,7 +1173,7 @@ fn ensure_data_loaded(master_key: &MasterKey, node: &mut Node) -> Result<(), Mou
     let data = if let Some(disk_path) = &node.disk_path {
         decrypt_file(master_key, disk_path)?.into_parts().1
     } else {
-        ProtectedBuffer::zeroed(0)
+        ProtectedBuffer::empty()
     };
     node.data = Some(data);
     Ok(())

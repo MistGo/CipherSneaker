@@ -812,7 +812,7 @@ impl CipherSneakerApp {
                 // when it looks like UTF-8 text (for example JSON with a
                 // non-standard extension).
                 let prefix = if metadata.original_size == 0 {
-                    ProtectedBuffer::zeroed(0)
+                    ProtectedBuffer::empty()
                 } else {
                     let length = metadata.original_size.min(TEXT_SNIFF_BYTES + 4);
                     match self.range_cache.read(key, &entry.disk_path, 0, length) {
@@ -1429,7 +1429,7 @@ fn decode_image(bytes: &[u8]) -> Result<ProtectedImage, String> {
     let pixels = Zeroizing::new(rgba.into_raw());
     Ok(ProtectedImage {
         size,
-        pixels: ProtectedBuffer::from_slice(&pixels),
+        pixels: ProtectedBuffer::try_from_slice(&pixels).map_err(|error| error.to_string())?,
         premultiplied: false,
     })
 }
@@ -1680,7 +1680,8 @@ fn render_pdf_page(
     if width == 0 || height == 0 {
         return Ok(None);
     }
-    let pixels = ProtectedBuffer::from_slice(pixmap.data_as_u8_slice());
+    let pixels = ProtectedBuffer::try_from_slice(pixmap.data_as_u8_slice())
+        .map_err(|error| error.to_string())?;
     pixmap.data_as_u8_slice_mut().zeroize();
     Ok(Some(ProtectedImage {
         size: [width, height],

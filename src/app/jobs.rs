@@ -534,8 +534,8 @@ fn load_entries_with_hook(
     }))
 }
 
-/// Deletes complete containers in order. Cancellation is observed only before
-/// starting the next file, never in the middle of zero-overwriting a container.
+/// Deletes complete containers in order. Cancellation is checked between each
+/// secure-overwrite chunk so a long deletion can stop promptly.
 fn delete_targets(targets: &[DeleteTarget], progress: &Progress) -> DeleteReport {
     delete_targets_with_hook(targets, progress, &mut |_| {})
 }
@@ -559,10 +559,19 @@ fn delete_targets_with_hook(
             break;
         }
         let result = crate::versions::delete_with_progress(&target.path, &mut |bytes| {
+            progress
+                .check()
+                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "deletion cancelled"))?;
             progress.advance(bytes);
+            Ok(())
         });
         match result {
             Ok(()) => report.deleted += 1,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                report.cancelled = true;
+                report.skipped = targets.len().saturating_sub(index + 1);
+                break;
+            }
             Err(error) => {
                 report.failed += 1;
                 report
@@ -602,7 +611,7 @@ pub(super) fn preview(
     kind: &str,
     progress: &Progress,
 ) -> Result<Output, String> {
-    let mut bytes = crate::protected::ProtectedBuffer::zeroed(0);
+    let mut bytes = crate::protected::ProtectedBuffer::empty();
     stream(&key, &entry, &mut bytes, progress)?;
     drop(key);
     let output = if kind == "image" {

@@ -43,14 +43,16 @@ fn name(p: &Path) -> Result<String, MountError> {
 }
 
 fn digest(p: &Path) -> Result<Option<Hash>, MountError> {
-    match fs::symlink_metadata(p) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-        Ok(m) if !m.is_file() => return Err(conflict()),
-        Ok(_) => {}
-    }
+    let mut file = match vault_format::open_regular_read(p) {
+        Ok(file) => file,
+        Err(vault_format::VaultError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(vault_format::VaultError::NotRegularFile(_)) => return Err(conflict()),
+        Err(error) => return Err(io::Error::other(error).into()),
+    };
     let mut hash = Sha256::new();
-    io::copy(&mut fs::File::open(p)?, &mut hash)?;
+    io::copy(&mut file, &mut hash)?;
     Ok(Some(hash.finalize().into()))
 }
 

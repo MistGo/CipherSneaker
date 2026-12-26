@@ -34,6 +34,22 @@ pub(crate) fn success_color(ui: &egui::Ui) -> Color32 {
     }
 }
 
+/// Removes egui's persistent undo snapshots for a text widget. Passwords and
+/// editor content are already held in protected application buffers, so an
+/// additional `String` history is unnecessary plaintext retention.
+pub(crate) fn clear_text_edit_history(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
+pub(crate) fn secure_text_edit(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let response = ui.add(edit);
+    clear_text_edit_history(ui.ctx(), response.id);
+    response
+}
+
 pub(crate) fn warning_color(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(251, 191, 36)
@@ -857,7 +873,8 @@ impl CipherSneakerApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Go to byte offset (decimal or 0x-hex):");
-                        ui.add(
+                        secure_text_edit(
+                            ui,
                             egui::TextEdit::singleline(goto_input)
                                 .hint_text("0x1000 or 4096")
                                 .desired_width(160.0),
@@ -1043,7 +1060,8 @@ impl CipherSneakerApp {
                 if is_new {
                     ui.horizontal(|ui| {
                         ui.label("Virtual path:");
-                        ui.add(
+                        secure_text_edit(
+                            ui,
                             egui::TextEdit::singleline(&mut editor.path_input)
                                 .hint_text("note.txt or Docs/note.md")
                                 .desired_width(360.0),
@@ -1075,6 +1093,7 @@ impl CipherSneakerApp {
                     })
                     .hint_text("Write text here...")
                     .show(ui);
+                clear_text_edit_history(ui.ctx(), output.response.id);
                 if output.response.changed() {
                     editor.dirty = true;
                 }
@@ -1172,7 +1191,8 @@ impl CipherSneakerApp {
         let mut password_changed = false;
         let mut confirm_changed = false;
         ui.horizontal(|ui| {
-            let response = ui.add(
+            let response = secure_text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut self.setup.password)
                     .password(!self.setup.show_password)
                     .hint_text("Master password (at least 12 characters)")
@@ -1185,7 +1205,8 @@ impl CipherSneakerApp {
             sanitize_password_field(&mut self.setup.password);
         }
         ui.horizontal(|ui| {
-            let response = ui.add(
+            let response = secure_text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut self.setup.confirm_password)
                     .password(!self.setup.show_confirm_password)
                     .hint_text("Repeat master password")
@@ -1413,7 +1434,8 @@ impl CipherSneakerApp {
         {
             let setup = &mut self.setup;
             ui.label("The recovery code is hidden and cannot be reopened in this setup. Type it from your saved copy to prove that the copy is usable.");
-            ui.add(
+            secure_text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut setup.recovery_input)
                     .password(true)
                     .hint_text("Recovery code from your saved copy")
@@ -1432,7 +1454,8 @@ impl CipherSneakerApp {
             if totp_enabled {
                 ui.add_space(8.0);
                 ui.label("Confirm the first 6-digit code from your authenticator:");
-                ui.add(
+                secure_text_edit(
+                    ui,
                     egui::TextEdit::singleline(&mut setup.totp_code)
                         .hint_text("000000")
                         .desired_width(180.0),
@@ -1534,8 +1557,7 @@ impl CipherSneakerApp {
             ui.label("Master password");
             let mut password_changed = false;
             ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.lock.password)
+                let response = secure_text_edit(ui, egui::TextEdit::singleline(&mut self.lock.password)
                         .password(!self.lock.show_password)
                         .desired_width(360.0),
                 );
@@ -1594,8 +1616,7 @@ impl CipherSneakerApp {
             ui.add_space(6.0);
             if totp_enabled {
                 ui.label("Authenticator code (6 digits)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.lock.totp_code)
+                secure_text_edit(ui, egui::TextEdit::singleline(&mut self.lock.totp_code)
                         .hint_text("000000")
                         .desired_width(180.0),
                 );
@@ -1649,7 +1670,8 @@ impl CipherSneakerApp {
         ui.label("Recovery sets a new password, optionally enrolls a new authenticator and issues a new recovery code. Existing files remain readable.");
         ui.add_space(8.0);
         ui.label("Recovery code");
-        ui.add(
+        secure_text_edit(
+            ui,
             egui::TextEdit::singleline(&mut self.lock.recovery_code)
                 .hint_text("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
                 .desired_width(420.0),
@@ -1658,22 +1680,22 @@ impl CipherSneakerApp {
         let mut new_changed = false;
         let mut confirm_changed = false;
         ui.horizontal(|ui| {
-            new_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.lock.new_password)
-                        .password(true)
-                        .desired_width(360.0),
-                )
-                .changed();
-        });
-        confirm_changed |= ui
-            .add(
-                egui::TextEdit::singleline(&mut self.lock.confirm_new_password)
+            new_changed |= secure_text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut self.lock.new_password)
                     .password(true)
-                    .hint_text("Repeat new password")
                     .desired_width(360.0),
             )
             .changed();
+        });
+        confirm_changed |= secure_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut self.lock.confirm_new_password)
+                .password(true)
+                .hint_text("Repeat new password")
+                .desired_width(360.0),
+        )
+        .changed();
         if new_changed {
             sanitize_password_field(&mut self.lock.new_password);
         }
@@ -1856,8 +1878,7 @@ impl CipherSneakerApp {
                                     )
                                     .strong(),
                                 );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut lock.reset_recovery_input)
+                                secure_text_edit(ui, egui::TextEdit::singleline(&mut lock.reset_recovery_input)
                                         .password(true)
                                         .hint_text("New recovery code from your saved copy")
                                         .desired_width(360.0),
@@ -1889,7 +1910,8 @@ impl CipherSneakerApp {
                     });
                 ui.add_space(8.0);
                 if totp_enabled {
-                    ui.add(
+                    secure_text_edit(
+                        ui,
                         egui::TextEdit::singleline(&mut lock.reset_totp_code)
                             .hint_text("6-digit code from the new authenticator")
                             .desired_width(320.0),
@@ -2060,7 +2082,8 @@ impl CipherSneakerApp {
             if totp_enabled {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("TOTP two-factor authentication: ON").strong());
-                    ui.add(
+                    secure_text_edit(
+                        ui,
                         egui::TextEdit::singleline(&mut self.totp_settings.code)
                             .hint_text("current 6-digit code")
                             .desired_width(130.0),
@@ -2094,7 +2117,8 @@ impl CipherSneakerApp {
                         ui.label(format!("Manual secret: {}", provisioning.secret_base32()));
                         ui.label(format!("otpauth URI: {}", provisioning.otpauth_uri()));
                         ui.horizontal(|ui| {
-                            ui.add(
+                            secure_text_edit(
+                                ui,
                                 egui::TextEdit::singleline(&mut state.confirm_code)
                                     .hint_text("6-digit code")
                                     .desired_width(130.0),
@@ -2141,7 +2165,8 @@ impl CipherSneakerApp {
                     "Compress new files when it saves space",
                 );
                 ui.label("Default TTL for new imports:");
-                ui.add(
+                secure_text_edit(
+                    ui,
                     egui::TextEdit::singleline(&mut self.import_ttl)
                         .hint_text("never — or 2d 3h 10s — or 2026-12-31 23:59")
                         .desired_width(330.0),

@@ -33,6 +33,27 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::mem::size_of;
+
+#[cfg(windows)]
+pub(crate) fn delete_file_handle(file: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the handle belongs to `file`, the disposition structure is
+    // initialized, and its size matches the selected information class.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle() as _),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(io::Error::other)
+}
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,10 +112,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetForegroundWindow,
     GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW, CREATESTRUCTW,
-    DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
-    PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
-    WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_NCCREATE,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
+    DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA, MSG, PBT_APMQUERYSUSPEND, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMECRITICAL, PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_NCCREATE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
     WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -593,7 +614,7 @@ fn request_for_message(message: &MSG) -> Option<u32> {
     let code = u32::try_from(message.wParam.0).ok()?;
     match message.message {
         WM_POWERBROADCAST => match code {
-            PBT_APMSUSPEND => Some(REQUEST_SUSPEND),
+            PBT_APMQUERYSUSPEND | PBT_APMSUSPEND => Some(REQUEST_SUSPEND),
             PBT_APMRESUMEAUTOMATIC
             | PBT_APMRESUMECRITICAL
             | PBT_APMRESUMESUSPEND
@@ -666,6 +687,8 @@ unsafe extern "system" fn session_notification_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    let deny_transition = message == WM_QUERYENDSESSION
+        || (message == WM_POWERBROADCAST && wparam.0 == PBT_APMQUERYSUSPEND as usize);
     if message == WM_NCCREATE {
         // SAFETY: Windows supplies a valid CREATESTRUCTW as lParam for
         // WM_NCCREATE. `lpCreateParams` points to the session events' inner
@@ -712,7 +735,16 @@ unsafe extern "system" fn session_notification_window_proc(
     }
     // SAFETY: `hwnd`, `message`, `wparam` and `lparam` are the values supplied
     // by Windows for this window procedure invocation.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    if deny_transition {
+        // A query is denied until the next UI tick has stopped workers,
+        // unmounted WinFsp and wiped private state. Windows can retry the
+        // transition after the application has locked successfully.
+        windows::Win32::Foundation::LRESULT(0)
+    } else {
+        // SAFETY: `hwnd`, `message`, `wparam` and `lparam` are the values
+        // supplied by Windows for this window procedure invocation.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
 }
 
 impl SessionNotificationRegistration {
@@ -2590,6 +2622,8 @@ mod tests {
 
         let suspend = message(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
         assert_eq!(request_for_message(&suspend), Some(REQUEST_SUSPEND));
+        let suspend_query = message(WM_POWERBROADCAST, PBT_APMQUERYSUSPEND as usize, 0);
+        assert_eq!(request_for_message(&suspend_query), Some(REQUEST_SUSPEND));
 
         for resume in [
             PBT_APMRESUMEAUTOMATIC,
@@ -2615,7 +2649,7 @@ mod tests {
 
         let unrelated = message(WM_WTSSESSION_CHANGE, 5, 0);
         assert_eq!(request_for_message(&unrelated), None);
-        let unrelated = message(WM_POWERBROADCAST, 0, 0);
+        let unrelated = message(WM_POWERBROADCAST, 99, 0);
         assert_eq!(request_for_message(&unrelated), None);
     }
 

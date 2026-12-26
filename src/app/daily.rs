@@ -4,6 +4,7 @@ use super::{
     unix_timestamp_now, validate_new_password_input, win_security, CipherSneakerApp,
 };
 use crate::storage::backup;
+use crate::ui::secure_text_edit;
 use crate::vault_format::CipherSuite;
 use crate::{auth::Keyfile, crypto::MasterKey};
 use eframe::egui;
@@ -436,7 +437,8 @@ impl CipherSneakerApp {
                     ui.label("Enter a compound duration such as 2d 3h 15m 10s, or a local date such as 2026-12-31 23:59. Days, hours, minutes and seconds can be combined. Empty, 0 or never = no expiry.");
                     ui.horizontal(|ui| {
                         ui.label("Default TTL:");
-                        ui.add(
+                        secure_text_edit(
+                            ui,
                             egui::TextEdit::singleline(&mut self.import_ttl)
                                 .hint_text("never — or 2d 3h 15m 10s — or 2026-12-31 23:59")
                                 .desired_width(430.0),
@@ -473,7 +475,8 @@ impl CipherSneakerApp {
                                             egui::Label::new(file.label.as_str()).truncate(),
                                         );
                                         ui.label(format_size(file.bytes));
-                                        ui.add(
+                                        secure_text_edit(
+                                            ui,
                                             egui::TextEdit::singleline(&mut file.expiry_text)
                                                 .hint_text("Use default")
                                                 .desired_width(220.0),
@@ -543,7 +546,7 @@ impl CipherSneakerApp {
                 ("Confirm new password", &mut pass.confirm),
             ] {
                 ui.label(label);
-                ui.add(egui::TextEdit::singleline(&mut *value).password(true));
+                secure_text_edit(ui, egui::TextEdit::singleline(&mut *value).password(true));
             }
             if self.config.as_ref().is_some_and(|c| c.keyfile_enabled()) {
                 select_key(
@@ -607,7 +610,8 @@ impl CipherSneakerApp {
         }
         let d = &mut self.daily;
         ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
+            let field = secure_text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut d.search)
                     .hint_text("Search paths (Ctrl+F)")
                     .desired_width(180.0),
@@ -666,14 +670,14 @@ impl CipherSneakerApp {
         ui.checkbox(&mut d.render, "Markdown preview");
         if d.render || ro {
             markdown(ui, &note.draft);
-        } else if ui
-            .add(
-                egui::TextEdit::multiline(&mut note.draft)
-                    .desired_rows(10)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(65536),
-            )
-            .changed()
+        } else if secure_text_edit(
+            ui,
+            egui::TextEdit::multiline(&mut note.draft)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .char_limit(65536),
+        )
+        .changed()
         {
             d.dirty = Some(Instant::now());
             d.message = "Draft pending".into();

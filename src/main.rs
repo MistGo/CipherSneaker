@@ -3,10 +3,20 @@
 use std::path::PathBuf;
 
 use ciphersneaker::app::CipherSneakerApp;
-use ciphersneaker::win_security::{observe_window_message, SessionEvents};
+use ciphersneaker::win_security::{
+    apply_process_mitigations, observe_window_message, SessionEvents,
+};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 fn main() -> eframe::Result {
+    let mitigations = apply_process_mitigations();
+    if !mitigations.all_applied() {
+        eprintln!(
+            "Required process mitigations are unavailable (dynamic code blocked: {}, extension points disabled: {})",
+            mitigations.dynamic_code_blocked, mitigations.extension_points_disabled
+        );
+        return Ok(());
+    }
     let vault_dir = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)

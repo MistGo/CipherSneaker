@@ -204,8 +204,11 @@ impl TextBuffer for ProtectedText {
 
     fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
         let byte_index = byte_index_from_char_index(Self::as_str(self), char_index).into();
-        self.buffer.insert(byte_index, text.as_bytes());
-        text.chars().count()
+        if self.buffer.insert(byte_index, text.as_bytes()).is_ok() {
+            text.chars().count()
+        } else {
+            0
+        }
     }
 
     fn delete_char_range(&mut self, char_range: Range<CharIndex>) {
@@ -224,8 +227,9 @@ impl TextBuffer for ProtectedText {
     }
 
     fn replace_with(&mut self, text: &str) {
-        self.buffer.truncate(0);
-        self.buffer.extend_from_slice(text.as_bytes());
+        if let Ok(replacement) = ProtectedBuffer::try_from_slice(text.as_bytes()) {
+            self.buffer = replacement;
+        }
     }
 
     fn type_id(&self) -> TypeId {

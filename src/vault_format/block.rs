@@ -149,7 +149,8 @@ pub(super) fn read_block<R: Read + ?Sized>(
     let plaintext = context.open(context.keys.body_key(), &nonce, &ciphertext, &aad)?;
 
     let block = if record_header.flags & BLOCK_FLAG_COMPRESSED != 0 {
-        let mut decompressed = ProtectedBuffer::zeroed(expected_len);
+        let mut decompressed =
+            ProtectedBuffer::try_zeroed(expected_len).map_err(|_| VaultError::AllocationFailed)?;
         let written = zstd::bulk::decompress_to_buffer(&plaintext, &mut decompressed)
             .map_err(|_| VaultError::DecompressionFailed)?;
         if written != expected_len {

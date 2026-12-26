@@ -21,12 +21,14 @@ impl CipherSneakerApp {
         if self.exit_requested {
             return;
         }
-        self.maintain_capture_protection();
-        self.refresh_display_topology();
+        // Drain synchronous power/session notifications before capture checks,
+        // refresh work, or any other operation that could touch private data.
         if let Some(trigger) = self.session_events.take_lock_trigger() {
             self.lock_now(Some(trigger.message().to_owned()));
             return;
         }
+        self.maintain_capture_protection();
+        self.refresh_display_topology();
         if self
             .daily
             .dirty

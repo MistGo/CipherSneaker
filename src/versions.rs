@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Error, Result, Write},
+    io::{self, Error, Read, Result, Write},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -40,26 +40,18 @@ pub(crate) fn is_history(s: &str) -> bool {
         .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn regular(path: &Path) -> Result<u64> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_file() {
-        return Err(invalid());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return Err(invalid());
-        }
-    }
-    Ok(m.len())
+    Ok(vf::open_regular_read(path)
+        .map_err(Error::other)?
+        .metadata()?
+        .len())
 }
 fn digest(path: &Path) -> Result<Option<Hash>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    regular(path)?;
+    let mut file = vf::open_regular_read(path).map_err(Error::other)?;
     let mut sha = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut sha)?;
+    io::copy(&mut file, &mut sha)?;
     Ok(Some(sha.finalize().into()))
 }
 
@@ -80,11 +72,13 @@ fn encode(path: &Path, key: &MasterKey, data: &[u8]) -> Result<Vec<u8>> {
     vf::encrypt_bytes(&subkey(key, name(path)?)?, data, &meta).map_err(Error::other)
 }
 fn decode(path: &Path, id: &str, key: &MasterKey, max: u64) -> Result<ProtectedBuffer> {
-    if regular(path)? > max + 1024 * 1024 {
+    let mut file = vf::open_regular_read(path).map_err(Error::other)?;
+    if file.metadata()?.len() > max + 1024 * 1024 {
         return Err(invalid());
     }
     let key = subkey(key, id)?;
-    let raw = fs::read(path)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
     if vf::read_metadata_from_bytes(&key, &raw)
         .map_err(Error::other)?
         .original_size
@@ -214,19 +208,25 @@ pub(crate) fn move_history(old: &Path, new: &Path, key: &MasterKey, replace: boo
     Ok(())
 }
 pub(crate) fn delete(target: &Path) -> Result<()> {
-    delete_with_progress(target, &mut |_| {})
+    delete_with_progress(target, &mut |_| Ok(()))
 }
 
 /// Deletes a container and its history sidecar. Progress is reported only for
 /// bytes actually overwritten in the live container; the sidecar is unlinked
 /// as before.
-pub(crate) fn delete_with_progress(target: &Path, progress: &mut dyn FnMut(usize)) -> Result<()> {
+pub(crate) fn delete_with_progress(
+    target: &Path,
+    progress: &mut dyn FnMut(usize) -> io::Result<()>,
+) -> Result<()> {
+    vf::secure_delete_file_with_progress(target, progress).map_err(|error| match error {
+        vf::VaultError::Io(error) => error,
+        other => Error::other(other),
+    })?;
     let history = side(target, HISTORY)?;
     if history.try_exists()? {
-        regular(&history)?;
-        fs::remove_file(history)?;
+        vf::unlink_regular_file(&history).map_err(Error::other)?;
     }
-    vf::secure_delete_file_with_progress(target, progress).map_err(Error::other)
+    Ok(())
 }
 
 pub(crate) fn restore(target: &Path, key: &MasterKey, v: &Version) -> Result<()> {

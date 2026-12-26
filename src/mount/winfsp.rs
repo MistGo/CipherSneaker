@@ -17,6 +17,9 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use libloading::os::windows::{
+    Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+};
 use libloading::Library;
 
 use super::{MountError, NodeAttr, NodeId, VaultFs};
@@ -408,23 +411,36 @@ impl WinFspApi {
     }
 }
 
-fn load_winfsp_library() -> Result<Library, MountError> {
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("winfsp-x64.dll")];
+fn winfsp_library_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Ok(base) = std::env::var(variable) {
-            candidates.push(
-                Path::new(&base)
-                    .join("WinFsp")
-                    .join("bin")
-                    .join("winfsp-x64.dll"),
-            );
+            let candidate = Path::new(&base)
+                .join("WinFsp")
+                .join("bin")
+                .join("winfsp-x64.dll");
+            if candidate.is_absolute() {
+                candidates.push(candidate);
+            }
         }
     }
-    for candidate in candidates {
-        // SAFETY: loading a dynamic library can run its initializer; WinFsp's
-        // DLL is a trusted system component installed by the user.
-        if let Ok(library) = unsafe { Library::new(&candidate) } {
-            return Ok(library);
+    candidates
+}
+
+fn load_winfsp_library() -> Result<Library, MountError> {
+    for candidate in winfsp_library_candidates() {
+        // SAFETY: the candidate is an absolute installation path and the
+        // restricted search flags prevent the current working directory from
+        // supplying a DLL or a dependency. WinFsp's initializers are trusted
+        // because the path is under the configured Program Files directory.
+        let result = unsafe {
+            WindowsLibrary::load_with_flags(
+                &candidate,
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            )
+        };
+        if let Ok(library) = result {
+            return Ok(library.into());
         }
     }
     Err(MountError::WinFspMissing)
@@ -472,14 +488,14 @@ fn wide_to_string(pointer: PWSTR) -> Option<String> {
     }
     let mut length = 0usize;
     // SAFETY: WinFsp passes NUL-terminated UTF-16 strings.
-    while unsafe { *pointer.add(length) } != 0 {
-        length += 1;
-        if length > 32_768 {
-            return None;
+    while length < 32_768 {
+        if unsafe { *pointer.add(length) } == 0 {
+            let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
+            return Some(String::from_utf16_lossy(slice));
         }
+        length += 1;
     }
-    let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
-    Some(String::from_utf16_lossy(slice))
+    None
 }
 
 fn to_wide(value: &str) -> Vec<u16> {
@@ -520,17 +536,24 @@ fn build_default_security_descriptor() -> Result<Vec<u8>, String> {
             let _ = CloseHandle(token);
             return Err("GetTokenInformation size query failed".to_owned());
         }
-        let mut user_buffer = vec![0u8; needed as usize];
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut user_buffer = vec![0u64; word_count];
+        let user_bytes = std::slice::from_raw_parts_mut(
+            user_buffer.as_mut_ptr().cast::<u8>(),
+            word_count * std::mem::size_of::<u64>(),
+        );
         let result = GetTokenInformation(
             token,
             TokenUser,
-            Some(user_buffer.as_mut_ptr().cast()),
+            Some(user_bytes.as_mut_ptr().cast()),
             needed,
             &mut needed,
         );
         let _ = CloseHandle(token);
         result.map_err(|error| format!("GetTokenInformation: {error}"))?;
 
+        // `Vec<u64>` gives the variable-length token buffer at least the
+        // alignment required by TOKEN_USER while retaining room for the SID.
         let token_user = &*user_buffer.as_ptr().cast::<TOKEN_USER>();
         let mut sid_pointer = windows::core::PWSTR::null();
         ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pointer)
@@ -1172,7 +1195,12 @@ unsafe extern "system" fn cb_read_directory(
         let Ok(size_u16) = u16::try_from(size) else {
             continue;
         };
-        let mut raw = vec![0u8; size];
+        let word_count = size.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; word_count];
+        let raw = std::slice::from_raw_parts_mut(
+            storage.as_mut_ptr().cast::<u8>(),
+            word_count * std::mem::size_of::<u64>(),
+        );
         let header = FspFsctlDirInfo {
             Size: size_u16,
             FileInfo: entry.info,
@@ -1333,8 +1361,8 @@ unsafe impl Send for WinFspDriver {}
 impl WinFspDriver {
     pub(super) fn mount(fs: Arc<VaultFs>) -> Result<(Self, String), MountError> {
         let api = Arc::new(WinFspApi::load()?);
-        set_active_api(Some(Arc::clone(&api)));
         let drive = choose_free_drive()?;
+        set_active_api(Some(Arc::clone(&api)));
         let now = crate::vault_format::unix_timestamp_now().unwrap_or(0);
         let mut params = make_volume_params(now);
         if fs.read_only {
@@ -1362,8 +1390,17 @@ impl WinFspDriver {
             )));
         }
         let context_key = file_system as usize;
-        if let Ok(mut map) = contexts().lock() {
-            map.insert(context_key, fs);
+        match contexts().lock() {
+            Ok(mut map) => {
+                map.insert(context_key, fs);
+            }
+            Err(_) => {
+                // SAFETY: the filesystem was created successfully and has
+                // not been exposed to a dispatcher yet.
+                unsafe { (api.delete)(file_system) };
+                set_active_api(None);
+                return Err(MountError::Unsupported);
+            }
         }
         // SAFETY: valid file_system pointer; coarse guard serializes callbacks.
         unsafe {
@@ -1462,3 +1499,29 @@ impl std::fmt::Debug for WinFspDriver {
 const _: NTSTATUS = STATUS_OBJECT_PATH_NOT_FOUND;
 #[allow(dead_code)]
 const _: NTSTATUS = STATUS_NOT_IMPLEMENTED;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winfsp_loader_never_considers_a_working_directory_dll() {
+        assert!(winfsp_library_candidates()
+            .iter()
+            .all(|candidate| candidate.is_absolute()));
+        assert!(!winfsp_library_candidates()
+            .iter()
+            .any(|candidate| candidate == Path::new("winfsp-x64.dll")));
+    }
+
+    #[test]
+    fn wide_string_parser_checks_the_bound_before_dereferencing() {
+        let mut valid = vec![b'x' as u16; 32_767];
+        valid.push(0);
+        assert_eq!(wide_to_string(valid.as_mut_ptr()).unwrap().len(), 32_767);
+
+        let mut too_long = vec![b'x' as u16; 32_768];
+        too_long.push(0);
+        assert!(wide_to_string(too_long.as_mut_ptr()).is_none());
+    }
+}

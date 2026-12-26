@@ -26,7 +26,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::protected::ProtectedBuffer;
+use crate::protected::{ProtectedBuffer, ProtectedError};
 
 /// Length of every symmetric key produced by this module, in bytes.
 pub const KEY_LEN: usize = 32;
@@ -112,6 +112,12 @@ impl fmt::Display for CryptoError {
 }
 
 impl std::error::Error for CryptoError {}
+
+impl From<ProtectedError> for CryptoError {
+    fn from(_: ProtectedError) -> Self {
+        Self::AllocationFailed
+    }
+}
 
 /// Validated Argon2id parameters.
 ///
@@ -490,7 +496,7 @@ pub fn seal(
         .checked_add(AEAD_TAG_LEN)
         .ok_or(CryptoError::AllocationFailed)?;
 
-    let mut buffer = ProtectedBuffer::zeroed(plaintext.len());
+    let mut buffer = ProtectedBuffer::try_zeroed(plaintext.len())?;
     buffer.copy_from_slice(plaintext);
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
@@ -526,7 +532,7 @@ pub fn open(
         return Err(CryptoError::AuthenticationFailed);
     }
 
-    let mut buffer = ProtectedBuffer::zeroed(ciphertext.len());
+    let mut buffer = ProtectedBuffer::try_zeroed(ciphertext.len())?;
     buffer.copy_from_slice(ciphertext);
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.expose_secret()));
@@ -557,7 +563,7 @@ pub fn seal_aes256_gcm(
         .len()
         .checked_add(AEAD_TAG_LEN)
         .ok_or(CryptoError::AllocationFailed)?;
-    let mut buffer = ProtectedBuffer::zeroed(plaintext.len());
+    let mut buffer = ProtectedBuffer::try_zeroed(plaintext.len())?;
     buffer.copy_from_slice(plaintext);
 
     let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(key.expose_secret()));
@@ -592,7 +598,7 @@ pub fn open_aes256_gcm(
     if ciphertext.len() < AEAD_TAG_LEN {
         return Err(CryptoError::AuthenticationFailed);
     }
-    let mut buffer = ProtectedBuffer::zeroed(ciphertext.len());
+    let mut buffer = ProtectedBuffer::try_zeroed(ciphertext.len())?;
     buffer.copy_from_slice(ciphertext);
 
     let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(key.expose_secret()));

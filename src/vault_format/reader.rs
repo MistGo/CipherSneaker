@@ -72,7 +72,7 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
     }
     let wanted = length.min(total_size - offset);
     let wanted_usize = usize::try_from(wanted).map_err(|_| VaultError::AllocationFailed)?;
-    let mut output = ProtectedBuffer::zeroed(0);
+    let mut output = ProtectedBuffer::empty();
     if wanted_usize == 0 {
         return Ok((metadata, output));
     }
@@ -124,7 +124,9 @@ pub(super) fn decrypt_range_reader<R: Read + Seek + ?Sized>(
         if copy_start < copy_end {
             let from = (copy_start - block_start) as usize;
             let to = (copy_end - block_start) as usize;
-            output.extend_from_slice(&block[from..to]);
+            output
+                .extend_from_slice(&block[from..to])
+                .map_err(|_| VaultError::AllocationFailed)?;
         }
     }
 
@@ -150,9 +152,11 @@ pub fn decrypt_bytes(
     master_key: &MasterKey,
     container: &[u8],
 ) -> Result<DecryptedVault, VaultError> {
-    let mut plaintext = ProtectedBuffer::zeroed(0);
+    let mut plaintext = ProtectedBuffer::empty();
     let (metadata, _) = decrypt_stream(master_key, Cursor::new(container), |chunk| {
-        plaintext.extend_from_slice(chunk);
+        plaintext
+            .extend_from_slice(chunk)
+            .map_err(|_| VaultError::AllocationFailed)?;
         Ok(())
     })?;
     Ok(DecryptedVault {
@@ -194,9 +198,11 @@ pub fn decrypt_file(
     vault_path: &Path,
 ) -> Result<DecryptedVault, VaultError> {
     let file = File::open(vault_path)?;
-    let mut plaintext = ProtectedBuffer::zeroed(0);
+    let mut plaintext = ProtectedBuffer::empty();
     let (metadata, _) = decrypt_stream(master_key, file, |chunk| {
-        plaintext.extend_from_slice(chunk);
+        plaintext
+            .extend_from_slice(chunk)
+            .map_err(|_| VaultError::AllocationFailed)?;
         Ok(())
     })?;
     Ok(DecryptedVault {

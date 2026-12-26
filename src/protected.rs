@@ -20,6 +20,29 @@ use crate::win_security;
 
 static PINNED_FALLBACK_USED: AtomicBool = AtomicBool::new(false);
 
+/// Errors returned when protected storage cannot grow safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedError {
+    /// The requested allocation or length arithmetic could not be completed.
+    AllocationFailed,
+    /// The buffer is sealed and cannot be changed.
+    Sealed,
+    /// The requested length overflowed `usize`.
+    LengthOverflow,
+}
+
+impl fmt::Display for ProtectedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllocationFailed => formatter.write_str("protected memory allocation failed"),
+            Self::Sealed => formatter.write_str("protected memory is DPAPI-sealed"),
+            Self::LengthOverflow => formatter.write_str("protected memory length overflow"),
+        }
+    }
+}
+
+impl std::error::Error for ProtectedError {}
+
 /// Returns whether any protected buffer in this process had to fall back to
 /// ordinary zeroizing memory because Windows refused `VirtualLock`.
 #[must_use]
@@ -45,38 +68,85 @@ pub struct ProtectedBuffer {
 }
 
 impl ProtectedBuffer {
-    /// Allocates `length` zero bytes.
+    /// Returns an empty protected buffer without allocating.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            backing: Backing::Fallback(Zeroizing::new(Vec::new())),
+            len: 0,
+            sealed_len: None,
+        }
+    }
+
+    /// Allocates `length` zero bytes and aborts on an unrecoverable OOM.
+    ///
+    /// Use [`Self::try_zeroed`] when the caller can propagate an allocation
+    /// error. This wrapper never returns a buffer whose logical length exceeds
+    /// its backing allocation.
     #[must_use]
     pub fn zeroed(length: usize) -> Self {
+        Self::try_zeroed(length).unwrap_or_else(|_| {
+            let layout = std::alloc::Layout::array::<u8>(length)
+                .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+            std::alloc::handle_alloc_error(layout);
+        })
+    }
+
+    /// Allocates `length` zero bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtectedError::AllocationFailed`] when neither locked nor
+    /// zeroizing fallback storage can satisfy the request.
+    pub fn try_zeroed(length: usize) -> Result<Self, ProtectedError> {
+        if length == 0 {
+            return Ok(Self::empty());
+        }
         #[cfg(windows)]
         if let Ok(buffer) = win_security::LockedBuffer::new(length) {
-            return Self {
+            return Ok(Self {
                 backing: Backing::Locked(buffer),
                 len: length,
                 sealed_len: None,
-            };
+            });
         }
         let mut bytes = Zeroizing::new(Vec::new());
-        let _ = bytes.try_reserve_exact(length);
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| ProtectedError::AllocationFailed)?;
         PINNED_FALLBACK_USED.store(true, Ordering::Relaxed);
         // Fallback storage keeps `Vec::len()` equal to its allocation capacity.
         // The logical plaintext length is stored separately; spare zero bytes
         // let the AEAD implementation append a tag without a second copy.
         let capacity = bytes.capacity();
         bytes.resize(capacity, 0);
-        Self {
+        Ok(Self {
             backing: Backing::Fallback(bytes),
             len: length,
             sealed_len: None,
-        }
+        })
+    }
+
+    /// Copies `bytes` into protected storage and aborts on an unrecoverable OOM.
+    #[must_use]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        Self::try_from_slice(bytes).unwrap_or_else(|_| {
+            let layout = std::alloc::Layout::array::<u8>(bytes.len())
+                .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+            std::alloc::handle_alloc_error(layout);
+        })
     }
 
     /// Copies `bytes` into protected storage.
-    #[must_use]
-    pub fn from_slice(bytes: &[u8]) -> Self {
-        let mut buffer = Self::zeroed(bytes.len());
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtectedError::AllocationFailed`] when protected storage
+    /// cannot hold the input.
+    pub fn try_from_slice(bytes: &[u8]) -> Result<Self, ProtectedError> {
+        let mut buffer = Self::try_zeroed(bytes.len())?;
         buffer.as_mut().copy_from_slice(bytes);
-        buffer
+        Ok(buffer)
     }
 
     /// Returns the number of logical plaintext bytes.
@@ -135,61 +205,69 @@ impl ProtectedBuffer {
         }
     }
 
-    fn allocate_larger(&mut self, required: usize) {
-        let new_capacity = required.next_power_of_two().max(64 * 1024);
+    fn allocate_larger(&mut self, required: usize) -> Result<(), ProtectedError> {
+        let new_capacity = required
+            .checked_next_power_of_two()
+            .ok_or(ProtectedError::AllocationFailed)?
+            .max(64 * 1024);
         #[cfg(windows)]
         if let Ok(mut locked) = win_security::LockedBuffer::new(new_capacity) {
             locked.as_mut_slice()[..self.len].copy_from_slice(&self.allocated_slice()[..self.len]);
             self.backing = Backing::Locked(locked);
-            return;
+            return Ok(());
         }
         let mut fallback = Zeroizing::new(Vec::new());
-        let _ = fallback.try_reserve_exact(new_capacity);
+        fallback
+            .try_reserve_exact(new_capacity)
+            .map_err(|_| ProtectedError::AllocationFailed)?;
         PINNED_FALLBACK_USED.store(true, Ordering::Relaxed);
         fallback.extend_from_slice(&self.allocated_slice()[..self.len]);
         let capacity = fallback.capacity();
         fallback.resize(capacity, 0);
         self.backing = Backing::Fallback(fallback);
+        Ok(())
     }
 
-    fn reserve_additional(&mut self, additional: usize) {
-        let Some(required) = self.len.checked_add(additional) else {
-            return;
-        };
+    fn reserve_additional(&mut self, additional: usize) -> Result<(), ProtectedError> {
+        let required = self
+            .len
+            .checked_add(additional)
+            .ok_or(ProtectedError::LengthOverflow)?;
         match &mut self.backing {
             #[cfg(windows)]
             Backing::Locked(buffer) if required <= buffer.len() => {}
             #[cfg(windows)]
-            Backing::Locked(_) => self.allocate_larger(required),
+            Backing::Locked(_) => return self.allocate_larger(required),
             Backing::Fallback(bytes) => {
                 let current = bytes.len();
-                let _ = bytes.try_reserve(required.saturating_sub(current));
+                bytes
+                    .try_reserve(required.saturating_sub(current))
+                    .map_err(|_| ProtectedError::AllocationFailed)?;
                 let capacity = bytes.capacity();
                 bytes.resize(capacity, 0);
             }
         }
+        Ok(())
     }
 
     /// Resizes the logical plaintext, filling new bytes with `value`.
-    pub fn resize(&mut self, new_len: usize, value: u8) {
-        assert!(
-            !self.is_sealed(),
-            "cannot resize DPAPI-encrypted protected memory"
-        );
+    pub fn resize(&mut self, new_len: usize, value: u8) -> Result<(), ProtectedError> {
+        if self.is_sealed() {
+            return Err(ProtectedError::Sealed);
+        }
         if new_len > self.len {
-            self.reserve_additional(new_len - self.len);
+            self.reserve_additional(new_len - self.len)?;
             let old_len = self.len;
             if new_len <= self.allocated_slice().len() {
                 self.allocated_slice_mut()[old_len..new_len].fill(value);
                 self.len = new_len;
-                return;
+                return Ok(());
             }
-            // Fallback allocation failure: grow normally through the shared
-            // allocation routine when memory is available.
-            self.len = old_len;
+            return Err(ProtectedError::AllocationFailed);
         } else {
             self.truncate(new_len);
         }
+        Ok(())
     }
 
     /// Shortens the buffer, zeroizing the removed bytes.
@@ -206,38 +284,42 @@ impl ProtectedBuffer {
     }
 
     /// Appends `bytes`.
-    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
-        assert!(
-            !self.is_sealed(),
-            "cannot extend DPAPI-encrypted protected memory"
-        );
-        self.reserve_additional(bytes.len());
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), ProtectedError> {
+        if self.is_sealed() {
+            return Err(ProtectedError::Sealed);
+        }
+        self.reserve_additional(bytes.len())?;
         let old_len = self.len;
-        let new_len = old_len + bytes.len();
+        let new_len = old_len
+            .checked_add(bytes.len())
+            .ok_or(ProtectedError::LengthOverflow)?;
         if new_len > self.allocated_slice().len() {
-            return;
+            return Err(ProtectedError::AllocationFailed);
         }
         self.allocated_slice_mut()[old_len..new_len].copy_from_slice(bytes);
         self.len = new_len;
+        Ok(())
     }
 
     /// Inserts `bytes` at plaintext byte offset `index`.
-    pub fn insert(&mut self, index: usize, bytes: &[u8]) {
-        assert!(
-            !self.is_sealed(),
-            "cannot edit DPAPI-encrypted protected memory"
-        );
-        assert!(index <= self.len, "insert index is outside the buffer");
-        self.reserve_additional(bytes.len());
-        if self.len + bytes.len() > self.allocated_slice().len() {
-            return;
+    pub fn insert(&mut self, index: usize, bytes: &[u8]) -> Result<(), ProtectedError> {
+        if self.is_sealed() {
+            return Err(ProtectedError::Sealed);
         }
+        assert!(index <= self.len, "insert index is outside the buffer");
+        self.reserve_additional(bytes.len())?;
         let old_len = self.len;
-        let new_len = old_len + bytes.len();
+        let new_len = old_len
+            .checked_add(bytes.len())
+            .ok_or(ProtectedError::LengthOverflow)?;
+        if new_len > self.allocated_slice().len() {
+            return Err(ProtectedError::AllocationFailed);
+        }
         let storage = self.allocated_slice_mut();
         storage.copy_within(index..old_len, index + bytes.len());
         storage[index..index + bytes.len()].copy_from_slice(bytes);
         self.len = new_len;
+        Ok(())
     }
 
     /// Removes plaintext bytes in `[start, end)`, zeroizing the removed span.
@@ -356,8 +438,7 @@ impl AsMut<[u8]> for ProtectedBuffer {
 
 impl chacha20poly1305::aead::Buffer for ProtectedBuffer {
     fn extend_from_slice(&mut self, other: &[u8]) -> Result<(), chacha20poly1305::aead::Error> {
-        ProtectedBuffer::extend_from_slice(self, other);
-        Ok(())
+        ProtectedBuffer::extend_from_slice(self, other).map_err(|_| chacha20poly1305::aead::Error)
     }
 
     fn truncate(&mut self, len: usize) {
@@ -372,8 +453,9 @@ impl Write for ProtectedBuffer {
                 "cannot write into DPAPI-encrypted protected memory",
             ));
         }
-        self.extend_from_slice(bytes);
-        Ok(bytes.len())
+        self.extend_from_slice(bytes)
+            .map(|()| bytes.len())
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -401,17 +483,35 @@ mod tests {
     fn grow_insert_remove_and_drop_are_protected() {
         let mut buffer = ProtectedBuffer::zeroed(3);
         buffer.copy_from_slice(b"abc");
-        buffer.extend_from_slice(b"def");
-        buffer.insert(3, b"-grow-");
+        buffer.extend_from_slice(b"def").unwrap();
+        buffer.insert(3, b"-grow-").unwrap();
         assert_eq!(&*buffer, b"abc-grow-def");
         buffer.remove_range(3, 9);
-        buffer.resize(20, b'.');
+        buffer.resize(20, b'.').unwrap();
         assert_eq!(&buffer[..8], b"abcdef..");
         buffer.truncate(4);
         assert_eq!(&*buffer, b"abcd");
         assert!(buffer.is_memory_locked());
         let debug = format!("{buffer:?}");
         assert!(!debug.contains("abcd"));
+    }
+
+    #[test]
+    fn fallible_constructors_never_report_an_unbacked_length() {
+        let empty = ProtectedBuffer::try_zeroed(0).unwrap();
+        assert!(empty.is_empty());
+        let copied = ProtectedBuffer::try_from_slice(b"secret").unwrap();
+        assert_eq!(copied.as_slice(), b"secret");
+        assert!(ProtectedBuffer::try_zeroed(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn sealed_buffer_rejects_all_mutating_io() {
+        let mut buffer = ProtectedBuffer::zeroed(1);
+        buffer.copy_from_slice(b"x");
+        buffer.sealed_len = Some(buffer.len);
+        assert!(buffer.extend_from_slice(b"y").is_err());
+        assert!(buffer.write_all(b"z").is_err());
     }
 
     #[cfg(windows)]

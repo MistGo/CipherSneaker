@@ -64,7 +64,7 @@ mod verification;
 mod writer;
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -892,27 +892,86 @@ pub fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<(), VaultEr
 /// Returns [`VaultError::NotRegularFile`] for non-regular files, or an I/O
 /// error if opening, overwriting, syncing or removing fails.
 pub fn secure_delete_file(path: &Path) -> Result<(), VaultError> {
-    secure_delete_file_with_progress(path, &mut |_| {})
+    secure_delete_file_with_progress(path, &mut |_| Ok(()))
+}
+
+fn open_regular(path: &Path, write: bool) -> Result<File, VaultError> {
+    // Classify directories, symlinks, and other non-regular directory entries
+    // before requesting regular-file write/delete access. The opened handle is
+    // still validated below, so this check is never used as the security
+    // decision for the object that will be read or overwritten.
+    let link_metadata = fs::symlink_metadata(path)?;
+    if !link_metadata.file_type().is_file() {
+        return Err(VaultError::NotRegularFile(path.to_path_buf()));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself and inspect the resulting handle. A
+        // path swapped after this call cannot redirect the handle to another
+        // file during the overwrite.
+        options.share_mode(0x0000_0007).custom_flags(0x0020_0000);
+        if write {
+            options.access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000);
+        }
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(VaultError::NotRegularFile(path.to_path_buf()));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(VaultError::NotRegularFile(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_regular_read(path: &Path) -> Result<File, VaultError> {
+    open_regular(path, false)
+}
+
+pub(crate) fn unlink_regular_file(path: &Path) -> Result<(), VaultError> {
+    let file = open_regular(path, true)?;
+    delete_open_file(file, path)?;
+    Ok(())
+}
+
+fn open_regular_for_update(path: &Path) -> Result<File, VaultError> {
+    open_regular(path, true)
+}
+
+fn delete_open_file(file: File, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        crate::win_security::delete_file_handle(&file)?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        drop(file);
+        fs::remove_file(path)
+    }
 }
 
 /// Like [`secure_delete_file`], reporting bytes overwritten after each
-/// successful write so a background job can show smooth progress. The callback
-/// does not control cancellation or failure: cancellation is checked only
-/// between files by the caller.
+/// successful write so a background job can show smooth progress. Returning an
+/// I/O error from the callback stops the operation between overwrite chunks.
 ///
 /// # Errors
 ///
 /// See [`secure_delete_file`].
 pub(crate) fn secure_delete_file_with_progress(
     path: &Path,
-    progress: &mut dyn FnMut(usize),
+    progress: &mut dyn FnMut(usize) -> io::Result<()>,
 ) -> Result<(), VaultError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    if !link_metadata.file_type().is_file() {
-        return Err(VaultError::NotRegularFile(path.to_path_buf()));
-    }
-
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut file = open_regular_for_update(path)?;
     let mut remaining = file.metadata()?.len();
     let zeros = vec![0u8; ZERO_BLOCK_LEN];
 
@@ -920,14 +979,12 @@ pub(crate) fn secure_delete_file_with_progress(
         let take = remaining.min(ZERO_BLOCK_LEN as u64);
         let batch = usize::try_from(take).map_err(|_| VaultError::FileTooLarge(remaining))?;
         file.write_all(&zeros[..batch])?;
-        progress(batch);
+        progress(batch).map_err(VaultError::Io)?;
         remaining -= take;
     }
     file.flush()?;
     file.sync_all()?;
-    drop(file);
-
-    fs::remove_file(path)?;
+    delete_open_file(file, path)?;
     Ok(())
 }
 
