@@ -44,7 +44,7 @@ impl super::CipherSneakerApp {
         }
         ui.separator();
         let state = &mut self.backups;
-        if ui.button("Choose a .csbackup folder…").clicked() {
+        if ui.button("Choose a generated .csbackup folder…").clicked() {
             if let Some(path) = FileDialog::new().pick_folder() {
                 state.snapshot = Some(path);
                 state.auth = Credentials::default();

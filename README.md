@@ -10,9 +10,8 @@ application is a single `CipherSneaker.exe`; it needs no browser engine, WebView
 or Chromium.
 
 > **Pre-release status.** No stable release exists yet. Formats and APIs may
-> change until 1.0. The first stable release will freeze the block container
-> format as version 2. See [ROADMAP.md](ROADMAP.md) for the active plan and
-> current status, and [FORMAT.md](FORMAT.md) for the format specification.
+> change until 1.0. No active development plan is published in this snapshot.
+> See [FORMAT.md](FORMAT.md) for the current container format specification.
 
 > [!WARNING]
 > **No independent security audit yet.** CipherSneaker is built for everyday
@@ -107,6 +106,8 @@ or Chromium.
 - **Backup & Restore.** Independent `.csbackup` generations containing wrapped
   settings, an encrypted manifest and verified ciphertext payloads. Verify,
   Test Recovery into a temporary directory, and Restore into a new folder.
+  In the restore dialog choose the generated `.csbackup` folder itself, not its
+  parent directory.
   Test Recovery stages only the encrypted backup artifacts and wrapped settings
   under TEMP for verification; it does not decrypt files into that directory,
   and attempts to remove its staging folder on normal completion, error or
@@ -481,6 +482,18 @@ cargo build --release --locked
 python scripts\seal_exe.py target\release\CipherSneaker.exe
 ```
 
+At the latest local verification on 2026-12-28, formatting, clippy, all-targets
+checking, the full test suite and rustdoc passed. `cargo audit` did not pass: the
+locked transitive `zbus 5.19.0` dependency is reported under
+`RUSTSEC-2026-0724`, and `zbus_names`, `zvariant` and `zvariant_derive` are
+reported as unmaintained. The dependency graph must be updated or the advisory
+must be reviewed before this can be described as a clean audit.
+
+If a Windows workspace or sandbox gives the `target` directory a Low integrity
+label, child test processes can fail with `PermissionDenied` while creating
+temporary files or locked buffers. Normalize the build artifacts before testing
+with `icacls target /setintegritylevel "(OI)(CI)Medium" /T /C`.
+
 The release build produces `target\release\CipherSneaker.exe`; run
 `seal_exe.py` after every release build. Windows ignores the appended PE
 trailer, and the sealed executable stays runnable. When WinFsp 2.x is installed,
@@ -489,8 +502,10 @@ pagination, rename/delete, Git workflow, remount persistence, normal and forced
 unmount); otherwise that test is skipped. The integration suite also includes
 `tests/power_notifications.rs`, which uses a hidden window and the real Windows
 message queue to check the posted-notification hook. The independent
-`tests/vectors_v2.rs` covers both version 2 suites. `tests/stage_c_format.rs`
-covers both suites, final-block flags, size classes and external timestamps.
+`tests/vectors_v2.rs` covers independent complete-container vectors for suites
+1 and 2. RFC 9058 primitive vectors cover Kuznyechik-MGM, while
+`tests/stage_c_format.rs` and `tests/vault_format.rs` cover all three suites,
+final-block flags, size classes and external timestamps.
 Real WinFsp tests return early and count as passed when the driver is absent.
 The mounted roundtrip includes a Git workflow step only when `git` is on
 `PATH`; separate tests cover the native read-only drive and forced unmount.
@@ -512,6 +527,8 @@ and uploads both with `actions/upload-artifact@v6` as
 workflow run's **Artifacts** section. This is an unsigned CI build artifact,
 not a GitHub Release or a signed release; each run has its own retention and
 artifact names are unique per run.
+The audit step is currently expected to report the transitive `zbus` advisory
+listed above until the dependency graph is refreshed.
 
 Release signing helpers use OpenSSH `ssh-keygen` through `scripts/release_sign.py`
 (`keygen`, `sign`, `verify`). Keep the private key outside the repository and
@@ -672,7 +689,10 @@ key, detached signature or checksum set is present in the repository.
   fails.
 - **Not yet hardened for release.** No external security audit, Authenticode
   signature or automatic updater. Process mitigation policies exist as helpers
-  but are not applied by the current application.
+  Process mitigation policies are applied during app initialization, and startup
+  fails if a required policy cannot be enabled. This does not protect against
+  an administrator, a kernel component or a process that already has equivalent
+  access to the user session.
 
 ## License
 

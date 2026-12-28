@@ -8,3 +8,8 @@
 .vault-state.json
 .ciphersneaker-mount.lock
 .ciphersneaker-tree.index
+.ciphersneaker-audit-log
+
+# Local archive of superseded planning documents
+/.archive/
+target-wgpu-build/

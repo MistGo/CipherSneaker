@@ -9,14 +9,6 @@ use ciphersneaker::win_security::{
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 fn main() -> eframe::Result {
-    let mitigations = apply_process_mitigations();
-    if !mitigations.all_applied() {
-        eprintln!(
-            "Required process mitigations are unavailable (dynamic code blocked: {}, extension points disabled: {})",
-            mitigations.dynamic_code_blocked, mitigations.extension_points_disabled
-        );
-        return Ok(());
-    }
     let vault_dir = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -34,6 +26,7 @@ fn main() -> eframe::Result {
             .with_title("CipherSneaker")
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([860.0, 560.0]),
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     options.event_loop_builder = Some(Box::new(move |builder| {
@@ -49,6 +42,14 @@ fn main() -> eframe::Result {
         "CipherSneaker",
         options,
         Box::new(move |cc| {
+            let mitigations = apply_process_mitigations();
+            if !mitigations.all_applied() {
+                eprintln!(
+                    "Required process mitigations are unavailable (dynamic code blocked: {}, extension points disabled: {})",
+                    mitigations.dynamic_code_blocked, mitigations.extension_points_disabled
+                );
+                return Err("required process mitigations are unavailable".into());
+            }
             Ok(Box::new(CipherSneakerApp::new(
                 cc,
                 vault_dir,

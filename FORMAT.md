@@ -4,7 +4,7 @@ This document specifies the only container format currently supported by
 `src/vault_format/`. It is a pre-release candidate: no stable release exists
 yet, and the first stable release will freeze version 2 with independent
 vectors. Containers from earlier pre-release builds (version 1) are not
-supported. See [ROADMAP.md](ROADMAP.md) for the active release plan.
+supported. Version 2 currently supports three authenticated cipher suites.
 
 All integers are big-endian. Every encrypted payload is authenticated with the
 file's AEAD suite. The cleartext prefix is covered as associated data (AAD) by
@@ -16,28 +16,35 @@ the header, every block and the footer.
 |---:|---|---:|---:|---:|
 | `1` | XChaCha20-Poly1305 | 32 bytes | 24 bytes | 16 bytes |
 | `2` | AES-256-GCM | 32 bytes | 12 bytes | 16 bytes |
+| `3` | Kuznyechik-MGM | 32 bytes | 16 bytes | 16 bytes |
 
 Suite 1 is the default for new files. Suite 2 is selectable for new files in
-the application preferences and is never selected automatically. Both suites
-are accepted for writes and reads. Unknown suite IDs are rejected with
+the application preferences and is never selected automatically. Suite 3 is
+also selectable for new files and is never selected automatically. All three
+suites are accepted for writes and reads. Unknown suite IDs are rejected with
 `UnsupportedCipherSuite` before key derivation or decryption.
 
-The fixed prefix reserves nonce slots large enough for either suite. Unused
+The fixed prefix reserves nonce slots large enough for all suites. Unused
 bytes in a slot must be zero:
 
 * Header nonce slot: 24 bytes. Suite 1 uses all 24 random nonce bytes; suite 2
-  uses the first 12 random bytes and the remaining 12 bytes must be zero.
+  uses the first 12 random bytes and the remaining 12 bytes must be zero; suite
+  3 uses the first 16 random bytes and the remaining 8 bytes must be zero.
 * Body nonce-prefix slot: 16 bytes. Suite 1 uses all 16 random prefix bytes;
   suite 2 uses the first 4 random bytes and the remaining 12 bytes must be
+  zero; suite 3 uses the first 8 random bytes and the remaining 8 bytes must be
   zero. The 8-byte big-endian block index completes each body or footer nonce.
+  For suite 3, the most significant bit of the first header-nonce and
+  body-prefix bytes must be clear, as required by MGM.
 
 A non-zero unused byte makes the prefix invalid. Per-file keys are unique
 because a fresh random 16-byte salt is used for every file; within one file
 the block counter is used once for each index and once with `u64::MAX` for the
 footer under a separate footer key. Header encryption uses a separate header
 key and an independently random nonce. Nonces are therefore not reused under
-one key in either suite. The random 4-byte prefix for suite 2 is defence in
-depth, not the source of uniqueness: the per-file key and counter carry it.
+one key in any suite. The random 4-byte prefix for suite 2 is defence in depth,
+not the source of uniqueness: the per-file key and counter carry it. Suite 3's
+MGM nonce restriction is validated in the prefix parser before decryption.
 
 ## Layout
 
@@ -56,7 +63,7 @@ length. The footer plaintext contains the authenticated padding.
 | 8 | 16 | Random per-file HKDF salt |
 | 24 | 24 | Header nonce slot (suite-specific, see above) |
 | 48 | 16 | Random body nonce-prefix slot (suite-specific, see above) |
-| 64 | 2 | Cipher suite ID (`u16`; `1` = XChaCha20-Poly1305, `2` = AES-256-GCM) |
+| 64 | 2 | Cipher suite ID (`u16`; `1` = XChaCha20-Poly1305, `2` = AES-256-GCM, `3` = Kuznyechik-MGM) |
 | 66 | 4 | Encrypted header length `N` (`u32`, ciphertext + 16-byte tag) |
 | 70 | `N` | Encrypted JSON metadata header |
 
@@ -143,8 +150,9 @@ Each block record:
 | 20 | `stored_len` | AEAD ciphertext + tag |
 
 * Block nonce = random body prefix for the suite (16 bytes for suite 1, 4
-  bytes for suite 2) followed by the 8-byte big-endian block index; unused
-  high bytes of the 24-byte in-memory nonce buffer are zero.
+  bytes for suite 2, 8 bytes for suite 3) followed by the 8-byte big-endian
+  block index; unused high bytes of the 24-byte in-memory nonce buffer are
+  zero.
 * Block AAD = 70-byte prefix + encrypted header + 20-byte record header.
   The record header therefore binds the index, flags including finality,
   lengths and the selected suite through the prefix.
@@ -384,6 +392,7 @@ before 1.0.
 | Max MIME type | 255 bytes |
 | Suite 1 | XChaCha20-Poly1305 (implemented, default) |
 | Suite 2 | AES-256-GCM (implemented, selectable for new files) |
+| Suite 3 | Kuznyechik-MGM (implemented, selectable for new files) |
 
 ## Test vectors
 
@@ -394,8 +403,11 @@ derives keys directly with HKDF-SHA256 and literal labels, constructs frame
 headers, JSON metadata, footer and padding itself, and uses only the public
 AEAD primitives. Padding bytes are a fixed byte pattern for reproducibility;
 the production writer uses random padding and therefore produces different
-valid bytes with the same canonical length. Both production reader suites
-must decrypt these vectors.
+valid bytes with the same canonical length. The production reader must decrypt
+these vectors. These complete-container
+vectors currently cover suites 1 and 2. Suite 3 has independent RFC 9058
+primitive vectors in `tests/crypto.rs`; the format and integration suites cover
+its container roundtrips, nonce layout, tampering and suite-selection paths.
 
 Common inputs:
 

@@ -429,6 +429,15 @@ pub(crate) fn recover(
 ) -> Result<String> {
     p.check()?;
     let settings = root.join(SETTINGS);
+    if matches!(
+        fs::symlink_metadata(&settings),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    ) {
+        return Err(
+            "Selected folder is not a CipherSneaker backup. Choose the generated .csbackup folder, not its parent."
+                .into(),
+        );
+    }
     let _guard = regular(&settings)?;
     let key = auth.unlock(&settings)?;
     let (index, manifest) = read_index(root, &key)?;
@@ -637,5 +646,26 @@ mod tests {
         assert!(run(Action::Verify, &pass).is_err());
         fs::remove_file(snapshot.join(SETTINGS)).unwrap();
         assert!(run(Action::Test, &code).is_err());
+    }
+
+    #[test]
+    fn missing_snapshot_settings_explains_which_folder_to_choose() {
+        let root = std::env::temp_dir().join(format!(
+            "ciphersneaker-missing-backup-{}",
+            unique().unwrap()
+        ));
+        let error = recover(
+            &root,
+            &root,
+            &root,
+            Action::Verify,
+            &Credentials::default(),
+            &Progress::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Selected folder is not a CipherSneaker backup. Choose the generated .csbackup folder, not its parent."
+        );
     }
 }

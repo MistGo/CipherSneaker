@@ -40,7 +40,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 libloading = "0.9.1"
 
 # --- Desktop UI and viewers -------------------------------------------------
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu"] }
 raw-window-handle = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
