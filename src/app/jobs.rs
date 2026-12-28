@@ -3,7 +3,12 @@ use super::*;
 use crate::storage::Progress;
 use crate::vault_format::decrypt_stream;
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64},
+    Mutex,
+};
 use std::thread::JoinHandle;
 
 type Apply = Box<dyn FnOnce(&mut CipherSneakerApp) + Send>;
@@ -16,6 +21,7 @@ pub(super) enum Output {
     Imported(String, Vec<(PathBuf, SourceSnapshot)>),
     Deleted(DeleteReport),
     Image(VaultMetadata, ProtectedImage),
+    Media(VaultMetadata, MediaKind, MediaSession),
     Pdf(
         VaultMetadata,
         Arc<hayro::hayro_syntax::Pdf>,
@@ -323,7 +329,7 @@ impl CipherSneakerApp {
                 Err("Background operation failed.".into())
             }
         };
-        let upload = |image: ProtectedImage| {
+        let upload = |image: &ProtectedImage| {
             ctx.load_texture(
                 "secure-document",
                 image.to_color_image(),
@@ -453,7 +459,18 @@ impl CipherSneakerApp {
                     meta,
                     ViewerContent::Image {
                         size: image.resolution(),
-                        texture: upload(image),
+                        texture: upload(&image),
+                        source: image,
+                    },
+                ));
+            }
+            Ok(Output::Media(meta, kind, session)) => {
+                self.viewer = Some(viewer(
+                    meta.clone(),
+                    ViewerContent::Media {
+                        kind,
+                        total_size: meta.original_size,
+                        session,
                     },
                 ));
             }
@@ -467,7 +484,7 @@ impl CipherSneakerApp {
                         error: image
                             .is_none()
                             .then(|| "Page 1 has no renderable content.".to_owned()),
-                        texture: image.map(upload),
+                        texture: image.as_ref().map(upload),
                     },
                 ));
             }
@@ -487,7 +504,7 @@ impl CipherSneakerApp {
                     *error = rendered
                         .is_none()
                         .then(|| format!("Page {} has no renderable content.", target + 1));
-                    *texture = rendered.map(upload);
+                    *texture = rendered.map(|image| upload(&image));
                 }
             }
         }
@@ -696,6 +713,99 @@ pub(super) fn preview(
     };
     progress.check()?;
     Ok(output)
+}
+
+/// Starts a streaming ffplay backend. Plaintext is authenticated and written
+/// to the player's stdin in 64 KiB chunks, so no media file is created on disk
+/// and the application never accumulates the complete plaintext.
+pub(super) fn start_media_stream(
+    key: Arc<MasterKey>,
+    entry: VaultEntry,
+    kind: MediaKind,
+    progress: &Progress,
+) -> Result<Output, String> {
+    progress.check()?;
+    let processed = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let error = Arc::new(Mutex::new(None));
+    let session = MediaSession::new(
+        processed.clone(),
+        finished.clone(),
+        stop.clone(),
+        error.clone(),
+    );
+
+    let mut command = Command::new("ffplay");
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-autoexit",
+            "-nostdin",
+        ])
+        .arg("-i")
+        .arg("pipe:0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if kind == MediaKind::Audio {
+        command.arg("-nodisp");
+    } else {
+        command.args(["-window_title", "CipherSneaker Secure Viewer"]);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        format!("Could not start ffplay. Install ffmpeg and ensure ffplay is on PATH: {error}")
+    })?;
+    let Some(mut input) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("ffplay did not provide a streaming input pipe".to_owned());
+    };
+    let path = entry.disk_path.clone();
+    let expected = entry.metadata.clone();
+    std::thread::spawn(move || {
+        let mut result = (|| -> Result<(), String> {
+            let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+            let (metadata, _) = decrypt_stream(&key, file, |bytes| {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(crate::vault_format::VaultError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "media stream stopped",
+                    )));
+                }
+                input.write_all(bytes)?;
+                processed.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+            if metadata != expected {
+                return Err("Container metadata changed while streaming media".to_owned());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            drop(input);
+            let _ = child.kill();
+            let _ = child.wait();
+        } else {
+            drop(input);
+            match child.wait() {
+                Ok(status)
+                    if status.success() || stop.load(std::sync::atomic::Ordering::Acquire) => {}
+                Ok(status) => result = Err(format!("ffplay exited with status {status}")),
+                Err(error) => result = Err(error.to_string()),
+            }
+        }
+        if let Err(message) = result {
+            if let Ok(mut slot) = error.lock() {
+                *slot = Some(message);
+            }
+        }
+        finished.store(true, std::sync::atomic::Ordering::Release);
+    });
+    Ok(Output::Media(entry.metadata, kind, session))
 }
 
 #[cfg(test)]

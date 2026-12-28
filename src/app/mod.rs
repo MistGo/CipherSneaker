@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,18 @@ pub enum ViewerContent {
         texture: TextureHandle,
         /// Pixel dimensions.
         size: [usize; 2],
+        /// Protected decoded pixels retained for private clipboard copies.
+        source: ProtectedImage,
+    },
+    /// Audio or video streamed to the optional ffplay backend without a
+    /// plaintext file on disk.
+    Media {
+        /// Media category selected from authenticated MIME metadata.
+        kind: MediaKind,
+        /// Total plaintext size of the media stream.
+        total_size: u64,
+        /// Current stream state.
+        session: MediaSession,
     },
     /// Text or source code, loaded one page at a time via range reads.
     Text {
@@ -165,6 +178,63 @@ pub enum ViewerContent {
     },
 }
 
+/// Media category supported by the Secure Viewer stream backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    /// An audio stream.
+    Audio,
+    /// A video stream.
+    Video,
+}
+
+/// Progress and cancellation state for a media stream.
+#[derive(Clone)]
+pub struct MediaSession {
+    processed: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl MediaSession {
+    pub(crate) fn new(
+        processed: Arc<AtomicU64>,
+        finished: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        error: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            processed,
+            finished,
+            stop,
+            error,
+        }
+    }
+
+    /// Returns how many plaintext bytes have been sent to the media backend.
+    #[must_use]
+    pub fn processed(&self) -> u64 {
+        self.processed.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the stream worker has finished.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Returns the backend error, if one occurred.
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|error| error.clone())
+    }
+
+    /// Requests the stream worker and player process to stop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 /// Plaintext prepared for display. Tries to keep the page in a locked buffer
 /// and falls back to a zeroizing heap string if `VirtualLock` is refused.
 pub struct ViewerText {
@@ -217,7 +287,7 @@ impl AsRef<[u8]> for PinnedPdfBytes {
 }
 
 /// Decoded RGBA pixels kept in pinned memory until they are uploaded.
-pub(super) struct ProtectedImage {
+pub struct ProtectedImage {
     size: [usize; 2],
     pixels: ProtectedBuffer,
     premultiplied: bool,
@@ -241,6 +311,20 @@ impl ProtectedImage {
             egui::ColorImage::from_rgba_unmultiplied(self.size, &self.pixels)
         }
     }
+
+    pub(crate) fn to_png(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &self.pixels,
+                self.size[0] as u32,
+                self.size[1] as u32,
+                image::ColorType::Rgba8.into(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Zeroizing::new(bytes))
+    }
 }
 
 /// The built-in Secure Viewer.
@@ -254,6 +338,14 @@ pub struct SecureViewer {
     /// Optional expiry timestamp of the opened entry; the viewer closes itself
     /// when the entry expires.
     pub expires_at: Option<u64>,
+}
+
+impl Drop for SecureViewer {
+    fn drop(&mut self) {
+        if let ViewerContent::Media { session, .. } = &self.content {
+            session.stop();
+        }
+    }
 }
 
 /// Steps of the first-run setup wizard.
@@ -565,7 +657,7 @@ pub struct CipherSneakerApp {
     pub(crate) copy_error: bool,
     pub clipboard_clear_deadline: Option<Instant>,
     /// Native window handle.
-    hwnd: Option<HWND>,
+    pub(crate) hwnd: Option<HWND>,
     /// Last time we refreshed the explorer automatically.
     last_refresh: Instant,
     /// Minimum interval between automatic explorer refreshes. It grows when a
@@ -924,6 +1016,9 @@ pub fn viewer_kind(metadata: &VaultMetadata) -> Option<&'static str> {
     if mime.starts_with("application/pdf") {
         return Some("pdf");
     }
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
+        return Some("media");
+    }
     if mime.starts_with("text/") {
         return Some("text");
     }
@@ -935,11 +1030,40 @@ pub fn viewer_kind(metadata: &VaultMetadata) -> Option<&'static str> {
         Some("png" | "jpg" | "jpeg" | "webp") => Some("image"),
         Some("pdf") => Some("pdf"),
         Some(
+            "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus" | "wma" | "mp4" | "m4v"
+            | "webm" | "mkv" | "avi" | "mov" | "wmv" | "mpeg" | "mpg",
+        ) => Some("media"),
+        Some(
             "txt" | "text" | "log" | "md" | "rst" | "ini" | "cfg" | "conf" | "toml" | "yaml"
             | "yml" | "json" | "xml" | "csv" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c"
             | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "sh" | "ps1" | "bat" | "cmd" | "sql"
             | "html" | "css",
         ) => Some("text"),
+        _ => None,
+    }
+}
+
+/// Maps authenticated metadata to the media category used by the viewer.
+#[must_use]
+pub fn media_kind(metadata: &VaultMetadata) -> Option<MediaKind> {
+    let mime = metadata.mime_type.to_ascii_lowercase();
+    if mime.starts_with("audio/") {
+        return Some(MediaKind::Audio);
+    }
+    if mime.starts_with("video/") {
+        return Some(MediaKind::Video);
+    }
+    let extension = Path::new(&metadata.original_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus" | "wma") => {
+            Some(MediaKind::Audio)
+        }
+        Some("mp4" | "m4v" | "webm" | "mkv" | "avi" | "mov" | "wmv" | "mpeg" | "mpg") => {
+            Some(MediaKind::Video)
+        }
         _ => None,
     }
 }
@@ -1323,6 +1447,12 @@ mod tests {
         assert_eq!(viewer_kind(&pdf), Some("pdf"));
         assert_eq!(viewer_kind(&text), Some("text"));
         assert_eq!(viewer_kind(&binary), None);
+        let audio = VaultMetadata::new("a.mp3", 0, 0, "audio/mpeg").unwrap();
+        let video = VaultMetadata::new("a.mp4", 0, 0, "video/mp4").unwrap();
+        assert_eq!(viewer_kind(&audio), Some("media"));
+        assert_eq!(media_kind(&audio), Some(MediaKind::Audio));
+        assert_eq!(viewer_kind(&video), Some("media"));
+        assert_eq!(media_kind(&video), Some(MediaKind::Video));
     }
 
     #[test]

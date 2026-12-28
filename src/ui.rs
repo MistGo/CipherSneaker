@@ -694,6 +694,7 @@ impl CipherSneakerApp {
         let mut encoding_target: Option<TextEncoding> = None;
         let mut hex_input_error: Option<String> = None;
         let mut pdf_target: Option<usize> = None;
+        let mut copy_image = false;
 
         ui.horizontal(|ui| {
             ui.heading(format!("Secure Viewer ? {}", viewer.title));
@@ -720,7 +721,13 @@ impl CipherSneakerApp {
                 });
         } else {
             match &mut viewer.content {
-                ViewerContent::Image { texture, size } => {
+                ViewerContent::Image { texture, size, .. } => {
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy image to protected clipboard").clicked() {
+                            copy_image = true;
+                        }
+                        ui.label("The copy clears automatically after 30 seconds.");
+                    });
                     let available = ui.available_size();
                     let texture_size = Vec2::new(size[0] as f32, size[1] as f32);
                     let scale = (available.x / texture_size.x.max(1.0))
@@ -733,6 +740,47 @@ impl CipherSneakerApp {
                                 .corner_radius(4.0),
                         );
                     });
+                }
+                ViewerContent::Media {
+                    kind,
+                    total_size,
+                    session,
+                } => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    let label = match kind {
+                        crate::app::MediaKind::Audio => "Audio",
+                        crate::app::MediaKind::Video => "Video",
+                    };
+                    ui.heading(format!("{label} stream"));
+                    let processed = session.processed();
+                    ui.add(
+                        egui::ProgressBar::new(
+                            (processed as f64 / (*total_size).max(1) as f64).min(1.0) as f32,
+                        )
+                        .show_percentage(),
+                    );
+                    ui.label(format!(
+                        "Streamed {} of {} without creating a plaintext file.",
+                        format_size(processed),
+                        format_size(*total_size)
+                    ));
+                    if let Some(error) = session.error() {
+                        ui.colored_label(error_color(ui), error);
+                    } else if session.finished() {
+                        ui.label("Playback finished.");
+                    } else {
+                        ui.label("Playback is running in the ffplay backend.");
+                        if *kind == crate::app::MediaKind::Video {
+                            ui.colored_label(
+                                warning_color(ui),
+                                "The ffplay video window is outside CipherSneaker's capture exclusion.",
+                            );
+                        }
+                    }
+                    if ui.button("Stop playback").clicked() {
+                        session.stop();
+                        close = true;
+                    }
                 }
                 ViewerContent::Text {
                     offset,
@@ -984,8 +1032,16 @@ impl CipherSneakerApp {
         }
 
         if close {
+            if let Some(ViewerContent::Media { session, .. }) =
+                self.viewer.as_ref().map(|viewer| &viewer.content)
+            {
+                session.stop();
+            }
             self.viewer = None;
             return;
+        }
+        if copy_image {
+            self.copy_viewer_image_to_private_clipboard();
         }
         if show_again {
             self.show_again();
@@ -1012,6 +1068,45 @@ impl CipherSneakerApp {
         }
         if let Some(target) = pdf_target {
             self.viewer_pdf_go_to(target, &ctx);
+        }
+    }
+
+    fn copy_viewer_image_to_private_clipboard(&mut self) {
+        let Some(owner) = self.hwnd else {
+            self.copy_error = true;
+            self.status_message =
+                Some("The private clipboard is unavailable without a window handle.".into());
+            return;
+        };
+        let png = match self.viewer.as_ref() {
+            Some(viewer) => match &viewer.content {
+                ViewerContent::Image { source, .. } => match source.to_png() {
+                    Ok(png) => png,
+                    Err(error) => {
+                        self.status_message = Some(format!("Could not encode the image: {error}"));
+                        return;
+                    }
+                },
+                _ => return,
+            },
+            None => return,
+        };
+        match win_security::copy_private_png(owner, &png) {
+            Ok(sequence) => {
+                self.copied_sequence = sequence;
+                self.copy_error = false;
+                self.clipboard_clear_deadline =
+                    Some(Instant::now() + crate::app::daily::PRIVATE_CLIPBOARD_LIFETIME);
+                self.status_message = Some(
+                    "Image copied to the protected clipboard and will clear automatically.".into(),
+                );
+            }
+            Err(error) => {
+                self.copy_error = true;
+                self.status_message = Some(format!(
+                    "Could not copy the image to the protected clipboard: {error}"
+                ));
+            }
         }
     }
 
@@ -1072,8 +1167,19 @@ impl CipherSneakerApp {
                 ui.label(
                     "Plaintext stays in memory. Saving encrypts directly into a .vault container; no plaintext file is created. Copy/paste uses the Windows clipboard.",
                 );
+                let (line_count, character_count, byte_count, changed_lines) =
+                    editor_stats(editor.original_text.as_str(), editor.text.as_str());
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Lines: {line_count} • Characters: {character_count} • Bytes: {byte_count} • Diff lines: {changed_lines}"
+                    ));
+                    if editor.dirty {
+                        ui.colored_label(warning_color(ui), "● Unsaved changes");
+                    } else {
+                        ui.colored_label(success_color(ui), "● Saved");
+                    }
+                });
                 ui.separator();
-                let line_count = editor_line_count(editor.text.as_str());
                 let digits = line_count.to_string().len().max(2);
                 let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                 let digit_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
@@ -2237,9 +2343,15 @@ impl CipherSneakerApp {
                 });
         }
         if !ro {
-            ui.label("Drop files or folders to preview import.");
+            ui.label("Drop files or folders to preview import. Select a file and press Space for Quick Look.");
         }
         ui.separator();
+
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if let Some(index) = self.selected_entry {
+                action = Some(ExplorerAction::Open(index));
+            }
+        }
 
         if self.entries.is_empty() {
             ui.add_space(20.0);
@@ -2252,7 +2364,14 @@ impl CipherSneakerApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    draw_file_tree(ui, &tree, &self.entries, &mut action, &self.daily);
+                    draw_file_tree(
+                        ui,
+                        &tree,
+                        &self.entries,
+                        &mut action,
+                        &mut self.selected_entry,
+                        &self.daily,
+                    );
                 });
         }
 
@@ -2392,6 +2511,7 @@ fn draw_file_tree(
     node: &FileTreeNode,
     entries: &[VaultEntry],
     action: &mut Option<ExplorerAction>,
+    selected_entry: &mut Option<usize>,
     daily: &Daily,
 ) {
     for child in node.ordered() {
@@ -2424,7 +2544,7 @@ fn draw_file_tree(
                             }
                         });
                     }
-                    draw_file_tree(ui, child, entries, action, daily);
+                    draw_file_tree(ui, child, entries, action, selected_entry, daily);
                     if child.children.is_empty() && child.entry_index.is_none() {
                         ui.label(RichText::new("(empty)").weak());
                     }
@@ -2433,7 +2553,12 @@ fn draw_file_tree(
             if let Some(entry) = entries.get(index) {
                 ui.horizontal_wrapped(|ui| {
                     star(ui, action);
-                    ui.label(&child.name);
+                    if ui
+                        .selectable_label(*selected_entry == Some(index), &child.name)
+                        .clicked()
+                    {
+                        *selected_entry = Some(index);
+                    }
                     ui.label(RichText::new(format_size(entry.metadata.original_size)).weak());
                     if ui.button("History").clicked() {
                         *action = Some(ExplorerAction::History(index));
@@ -2493,6 +2618,23 @@ fn editor_line_count(text: &str) -> usize {
     text.split('\n').count().max(1)
 }
 
+fn editor_stats(original: &str, current: &str) -> (usize, usize, usize, usize) {
+    let old_lines = original.split('\n').collect::<Vec<_>>();
+    let new_lines = current.split('\n').collect::<Vec<_>>();
+    let changed = old_lines
+        .iter()
+        .zip(new_lines.iter())
+        .filter(|(old, new)| old != new)
+        .count()
+        + old_lines.len().abs_diff(new_lines.len());
+    (
+        editor_line_count(current),
+        current.chars().count(),
+        current.len(),
+        changed,
+    )
+}
+
 #[cfg(test)]
 mod tree_tests {
     use super::*;
@@ -2518,7 +2660,7 @@ mod tree_tests {
 
 #[cfg(test)]
 mod editor_number_tests {
-    use super::editor_line_count;
+    use super::{editor_line_count, editor_stats};
 
     #[test]
     fn line_count_includes_empty_and_trailing_lines() {
@@ -2528,6 +2670,15 @@ mod editor_number_tests {
         assert_eq!(editor_line_count("one\ntwo\n"), 3);
         assert_eq!(editor_line_count("\n\n"), 3);
         assert_eq!(editor_line_count("one\r\ntwo"), 2);
+    }
+
+    #[test]
+    fn editor_stats_reports_current_size_and_changed_lines() {
+        assert_eq!(
+            editor_stats("one\ntwo", "one\nchanged\nthree"),
+            (3, 17, 17, 2)
+        );
+        assert_eq!(editor_stats("", ""), (1, 0, 0, 0));
     }
 }
 

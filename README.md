@@ -45,8 +45,16 @@ or Chromium.
 - **Read-only and Work sessions.** Choose Built-in explorer (default),
   Read-only drive or Work session before unlocking. Read-only mode blocks
   mutations and hides expired entries without purging them.
-- **Secure Viewer.** Built-in previews cover PNG, JPEG, WebP, PDF, text/source
-  files and a read-only **HEX viewer** for everything else. Opening an unknown
+- **Secure Viewer.** Built-in previews cover PNG, JPEG, WebP, PDF, text/source,
+  audio and video files. Audio and video are authenticated and streamed in
+  64 KiB chunks to the optional `ffplay` backend through stdin, without a
+  plaintext media file on disk. Install `ffmpeg` and keep `ffplay` on `PATH`
+  for media playback. Audio stays headless, while video is shown in the
+  separate ffplay window and therefore is outside CipherSneaker's window
+  capture exclusion. The viewer can copy a decoded image as PNG to the
+  protected clipboard with the same automatic clearing and Windows clipboard
+  exclusions as private text copies.
+  It also includes a read-only **HEX viewer** for everything else. Opening an unknown
   binary file now shows its bytes instead of refusing the preview; the **HEX**
   action in the explorer opens any file in that view. Each 4096-byte page has
   zero-padded offsets, grouped hexadecimal bytes and a printable-ASCII column;
@@ -75,7 +83,9 @@ or Chromium.
   DPAPI while hidden by a screenshot alarm. A visible non-selectable gutter
   shows logical line numbers (wrapped visual rows do not receive extra
   numbers); the editing surface uses the same fixed black code canvas and
-  light text in both themes.
+  light text in both themes. The editor shows line, character, byte and
+  changed-line counters, plus a saved or unsaved indicator. Select a file in
+  the explorer and press **Space** for a Quick Look preview.
 - **Responsive entry loading.** The `.vault` directory is enumerated, then
   encrypted headers are authenticated in a background job instead of blocking
   the unlock frame. Immediately after unlock the explorer shows the **Loading
@@ -97,8 +107,10 @@ or Chromium.
   and normal/forced unmount. Requires `winfsp-x64.dll`; without it the portable
   viewer and explorer still work.
 - **Notes, favorites and private clipboard.** Encrypted `.ciphersneaker-notes`
-  stores Secure Notes (basic Markdown preview for headings, bullets and quotes;
-  autosaved drafts, 10 checkpoints per note) and favorites. Text copied through
+  stores Secure Notes with CommonMark-style Markdown rendering for headings,
+  emphasis, strong text, strikethrough, links, lists, task lists, blockquotes,
+  code blocks, inline code, rules and footnote references;
+  autosaved drafts and 10 checkpoints per note, plus favorites. Text copied through
   the app is marked to opt out of
   clipboard monitoring, clipboard history and cloud clipboard upload where
   Windows supports those formats, and is cleared after 30 seconds or on lock,

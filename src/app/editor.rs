@@ -11,6 +11,8 @@ pub struct TextEditorState {
     pub path_input: String,
     /// Page-locked UTF-8 editor buffer, wiped on drop.
     pub text: ProtectedText,
+    /// Last saved plaintext used for the editor diff counter.
+    pub original_text: ProtectedText,
     /// Whether the buffer changed since open/save.
     pub dirty: bool,
     /// Last editor error.
@@ -26,6 +28,7 @@ impl TextEditorState {
             metadata: None,
             path_input: "note.txt".to_owned(),
             text: ProtectedText::new(),
+            original_text: ProtectedText::new(),
             dirty: false,
             error: None,
             message: None,
@@ -82,6 +85,7 @@ impl CipherSneakerApp {
                     disk_path: Some(disk_path),
                     metadata: Some(metadata),
                     path_input,
+                    original_text: text.clone(),
                     text,
                     dirty: false,
                     error: None,
@@ -155,6 +159,7 @@ impl CipherSneakerApp {
                     editor.disk_path = Some(outcome.0);
                     editor.path_input = outcome.1.relative_path_str().to_owned();
                     editor.metadata = Some(outcome.1);
+                    editor.original_text = editor_text.clone();
                     editor.dirty = false;
                     editor.error = None;
                     editor.message = Some(

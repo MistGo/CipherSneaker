@@ -1,6 +1,6 @@
 //! Authenticated range reads and page layout run on the session worker.
 use super::{
-    detect_viewer_encoding, jobs::Output, looks_like_text_prefix, number_text_page,
+    detect_viewer_encoding, jobs::Output, looks_like_text_prefix, media_kind, number_text_page,
     open_hex_viewer, open_text_viewer, read_text_page, unix_timestamp_now, viewer_kind,
     CipherSneakerApp, MasterKey, RangeCache, SecureViewer, TextEncoding, ViewerContent, ViewerText,
     HEX_ROW_BYTES, TEXT_SNIFF_BYTES,
@@ -48,6 +48,16 @@ impl CipherSneakerApp {
         if let Some(kind @ ("image" | "pdf")) = kind {
             self.begin_job("Opening document", size, move |p| {
                 super::jobs::preview(key, entry, kind, p)
+            });
+            return;
+        }
+        if kind == Some("media") {
+            let Some(media) = media_kind(&entry.metadata) else {
+                self.status_message = Some("The media type is not recognized.".into());
+                return;
+            };
+            self.begin_job("Starting media stream", size, move |p| {
+                super::jobs::start_media_stream(key, entry, media, p)
             });
             return;
         }

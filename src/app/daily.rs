@@ -8,6 +8,9 @@ use crate::ui::secure_text_edit;
 use crate::vault_format::CipherSuite;
 use crate::{auth::Keyfile, crypto::MasterKey};
 use eframe::egui;
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{FontId, TextFormat};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -414,20 +417,240 @@ fn select_key(ui: &mut egui::Ui, label: &str, key: &mut Option<Keyfile>, message
         }
     });
 }
+#[derive(Clone, Copy, Default)]
+struct MarkdownStyle {
+    emphasis: bool,
+    strong: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+}
+
+struct MarkdownInline {
+    text: String,
+    style: MarkdownStyle,
+}
+
+enum MarkdownBlock {
+    Paragraph(Vec<MarkdownInline>),
+    Heading(HeadingLevel, Vec<MarkdownInline>),
+    Quote(Vec<MarkdownInline>),
+    Item(usize, Vec<MarkdownInline>),
+    Code(String),
+    Rule,
+}
+
 fn markdown(ui: &mut egui::Ui, text: &str) {
-    for line in text.lines() {
-        if let Some(title) = line.strip_prefix("# ") {
-            ui.heading(title);
-        } else if let Some(title) = line.strip_prefix("## ") {
-            ui.strong(title);
-        } else if let Some(item) = line.strip_prefix("- ") {
-            ui.label(format!("• {item}"));
-        } else if let Some(quote) = line.strip_prefix("> ") {
-            ui.label(egui::RichText::new(quote).italics());
-        } else {
-            ui.label(line);
+    #[derive(Clone, Copy)]
+    enum MarkdownBlockKind {
+        Paragraph,
+        Heading(HeadingLevel),
+        Quote,
+        Item,
+    }
+
+    let mut blocks = Vec::new();
+    let mut current: Option<Vec<MarkdownInline>> = None;
+    let mut current_kind = None;
+    let mut style = MarkdownStyle::default();
+    let mut list_depth = 0usize;
+    let mut code = None::<String>;
+
+    let flush = |blocks: &mut Vec<MarkdownBlock>,
+                 current: &mut Option<Vec<MarkdownInline>>,
+                 kind,
+                 depth: usize| {
+        let Some(inlines) = current.take() else {
+            return;
+        };
+        blocks.push(match kind {
+            Some(MarkdownBlockKind::Heading(level)) => MarkdownBlock::Heading(level, inlines),
+            Some(MarkdownBlockKind::Quote) => MarkdownBlock::Quote(inlines),
+            Some(MarkdownBlockKind::Item) => MarkdownBlock::Item(depth, inlines),
+            _ => MarkdownBlock::Paragraph(inlines),
+        });
+    };
+
+    for event in Parser::new_ext(text, Options::all()) {
+        match event {
+            Event::Start(Tag::Paragraph) => {
+                flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+                current_kind = Some(MarkdownBlockKind::Paragraph);
+                current = Some(Vec::new());
+            }
+            Event::Start(Tag::Heading { level, .. }) => {
+                flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+                current_kind = Some(MarkdownBlockKind::Heading(level));
+                current = Some(Vec::new());
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+                current_kind = Some(MarkdownBlockKind::Quote);
+                current = Some(Vec::new());
+            }
+            Event::Start(Tag::Item) => {
+                flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+                current_kind = Some(MarkdownBlockKind::Item);
+                current = Some(Vec::new());
+            }
+            Event::Start(Tag::List(_)) => list_depth = list_depth.saturating_add(1),
+            Event::End(TagEnd::List(_)) => list_depth = list_depth.saturating_sub(1),
+            Event::End(TagEnd::Paragraph)
+            | Event::End(TagEnd::Heading(_))
+            | Event::End(TagEnd::BlockQuote(_))
+            | Event::End(TagEnd::Item) => {
+                flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+            }
+            Event::Start(Tag::Emphasis) => style.emphasis = true,
+            Event::End(TagEnd::Emphasis) => style.emphasis = false,
+            Event::Start(Tag::Strong) => style.strong = true,
+            Event::End(TagEnd::Strong) => style.strong = false,
+            Event::Start(Tag::Strikethrough) => style.strike = true,
+            Event::End(TagEnd::Strikethrough) => style.strike = false,
+            Event::Start(Tag::Link { .. }) => style.link = true,
+            Event::End(TagEnd::Link) => style.link = false,
+            Event::Start(Tag::CodeBlock(_)) => code = Some(String::new()),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(code) = code.take() {
+                    blocks.push(MarkdownBlock::Code(code));
+                }
+            }
+            Event::Text(value) | Event::InlineHtml(value) | Event::Html(value) => {
+                if let Some(code) = &mut code {
+                    code.push_str(&value);
+                } else {
+                    current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                        text: value.into_string(),
+                        style,
+                    });
+                }
+            }
+            Event::Code(value) => current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                text: value.into_string(),
+                style: MarkdownStyle {
+                    code: true,
+                    ..style
+                },
+            }),
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(code) = &mut code {
+                    code.push('\n');
+                } else {
+                    current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                        text: "\n".to_owned(),
+                        style,
+                    });
+                }
+            }
+            Event::Rule => blocks.push(MarkdownBlock::Rule),
+            Event::TaskListMarker(checked) => {
+                current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                    text: if checked {
+                        "☑ ".to_owned()
+                    } else {
+                        "☐ ".to_owned()
+                    },
+                    style,
+                })
+            }
+            Event::FootnoteReference(label) => {
+                current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                    text: format!("[^{label}]"),
+                    style,
+                })
+            }
+            Event::InlineMath(value) | Event::DisplayMath(value) => {
+                current.get_or_insert_with(Vec::new).push(MarkdownInline {
+                    text: value.into_string(),
+                    style: MarkdownStyle {
+                        code: true,
+                        ..style
+                    },
+                })
+            }
+            _ => {}
         }
     }
+    flush(&mut blocks, &mut current, current_kind.take(), list_depth);
+
+    for block in blocks {
+        match block {
+            MarkdownBlock::Paragraph(inlines) => render_markdown_inlines(ui, &inlines, 16.0, false),
+            MarkdownBlock::Heading(level, inlines) => {
+                let size = match level {
+                    HeadingLevel::H1 => 26.0,
+                    HeadingLevel::H2 => 22.0,
+                    HeadingLevel::H3 => 19.0,
+                    _ => 17.0,
+                };
+                render_markdown_inlines(ui, &inlines, size, true);
+            }
+            MarkdownBlock::Quote(inlines) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(120, 150, 190), "│");
+                    render_markdown_inlines(ui, &inlines, 16.0, false);
+                });
+            }
+            MarkdownBlock::Item(depth, inlines) => {
+                ui.horizontal(|ui| {
+                    ui.add_space((depth.saturating_sub(1) * 18) as f32);
+                    ui.label("•");
+                    render_markdown_inlines(ui, &inlines, 16.0, false);
+                });
+            }
+            MarkdownBlock::Code(code) => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(code)
+                            .monospace()
+                            .background_color(egui::Color32::from_gray(35)),
+                    )
+                    .wrap(),
+                );
+            }
+            MarkdownBlock::Rule => {
+                ui.separator();
+            }
+        }
+    }
+}
+
+fn render_markdown_inlines(
+    ui: &mut egui::Ui,
+    inlines: &[MarkdownInline],
+    size: f32,
+    heading: bool,
+) {
+    let mut job = LayoutJob::default();
+    let text_color = ui.visuals().text_color();
+    for inline in inlines {
+        let mut format = TextFormat {
+            font_id: if inline.style.code {
+                FontId::monospace(size)
+            } else {
+                FontId::proportional(size)
+            },
+            color: if inline.style.link {
+                egui::Color32::from_rgb(100, 160, 240)
+            } else {
+                text_color
+            },
+            ..Default::default()
+        };
+        format.italics = inline.style.emphasis;
+        if inline.style.link {
+            format.underline = egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 160, 240));
+        }
+        if heading || inline.style.strong {
+            format.font_id = FontId::proportional(size);
+            format.color = text_color;
+        }
+        if inline.style.strike {
+            format.strikethrough = egui::Stroke::new(1.0, format.color);
+        }
+        job.append(&inline.text, 0.0, format);
+    }
+    ui.label(job);
 }
 impl CipherSneakerApp {
     pub(crate) fn daily_panel(&mut self, ui: &mut egui::Ui) -> bool {

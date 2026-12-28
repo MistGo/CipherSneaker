@@ -123,6 +123,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// Fast poll interval of the background threat monitor for `PrintScreen` and
 /// clipboard image checks.
 pub const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
+static PRIVATE_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 /// Interval between process-list scans of the background threat monitor.
 pub const MONITOR_PROCESS_INTERVAL: Duration = Duration::from_millis(1500);
@@ -2026,8 +2027,13 @@ fn monitor_loop(
             pending_capture_for_app = None;
         }
         let sequence = clipboard_sequence();
+        let app_clipboard_sequence = PRIVATE_CLIPBOARD_SEQUENCE.load(Ordering::Acquire);
         let clipboard_kind = clipboard_image_kind();
-        let new_clipboard_image = (sequence != last_clipboard_sequence)
+        let private_image_copy = sequence != 0 && sequence == app_clipboard_sequence;
+        if private_image_copy {
+            PRIVATE_CLIPBOARD_SEQUENCE.store(0, Ordering::Release);
+        }
+        let new_clipboard_image = (!private_image_copy && sequence != last_clipboard_sequence)
             .then_some(clipboard_kind)
             .flatten();
         last_clipboard_sequence = sequence;
@@ -2340,6 +2346,78 @@ pub(crate) fn copy_private(owner: HWND, text: &str) -> windows::core::Result<u32
         }
         return Err(windows::core::Error::empty());
     }
+    PRIVATE_CLIPBOARD_SEQUENCE.store(sequence, Ordering::Release);
+    Ok(sequence)
+}
+
+/// Publishes PNG bytes to the Windows clipboard with the same private-copy
+/// exclusions and timeout handling as protected text copies.
+pub(crate) fn copy_private_png(owner: HWND, png: &[u8]) -> windows::core::Result<u32> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE},
+        System::{
+            DataExchange::{RegisterClipboardFormatW, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    fn put_bytes(format: u32, data: &[u8]) -> windows::core::Result<()> {
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+            let dest = GlobalLock(mem).cast::<u8>();
+            if dest.is_null() {
+                let error = windows::core::Error::from_thread();
+                let _ = GlobalFree(Some(mem));
+                return Err(error);
+            }
+            dest.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            let _ = GlobalUnlock(mem);
+            if let Err(error) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    if png.is_empty() {
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8007_0057u32 as i32),
+            "PNG clipboard data is empty",
+        ));
+    }
+    let published = with_clipboard(Some(owner), || {
+        let exclude =
+            unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+        let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+        let cloud = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
+        let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if exclude == 0 || history == 0 || cloud == 0 || png_format == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        unsafe {
+            EmptyClipboard()?;
+        }
+        let publish = (|| {
+            put_bytes(exclude, &[0, 0])?;
+            put_bytes(history, &[0, 0])?;
+            put_bytes(cloud, &[0, 0])?;
+            put_bytes(png_format, png)?;
+            Ok(())
+        })();
+        match publish {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = unsafe { EmptyClipboard() };
+                Err(error)
+            }
+        }
+    });
+    published?;
+    let sequence = clipboard_sequence();
+    if sequence == 0 {
+        let _ = clear_clipboard(CLIPBOARD_OPEN_RETRIES);
+        return Err(windows::core::Error::empty());
+    }
+    PRIVATE_CLIPBOARD_SEQUENCE.store(sequence, Ordering::Release);
     Ok(sequence)
 }
 
